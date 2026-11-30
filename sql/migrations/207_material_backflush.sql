@@ -345,6 +345,30 @@ BEGIN
 END
 $fn$;
 
+-- ج7 (owner, 2026-11-30): the classifying authority is open until the factory confirms it, so
+-- classification needs an EXPLICIT grant of the key through an active, unexpired role. Unlike
+-- has_permission there is no Org Admin or Super Admin bypass (the M196 rule for issue-setup keys):
+-- with no role holding the key, nobody can classify, even after a valid reason is added. Naming the
+-- authority later is a role grant, which is audited, not a code change.
+CREATE FUNCTION wardah_internal.mfg_issue_require_explicit_207(p_org uuid, p_key text)
+RETURNS void LANGUAGE plpgsql STABLE SET search_path = ''
+AS $fn$
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM public.user_roles ur
+    JOIN public.roles r ON r.id = ur.role_id AND r.org_id = ur.org_id AND r.is_active IS TRUE
+    JOIN public.role_permissions rp ON rp.role_id = r.id
+    JOIN public.permissions p ON p.id = rp.permission_id
+    JOIN public.user_organizations uo ON uo.user_id = ur.user_id AND uo.org_id = ur.org_id AND uo.is_active IS TRUE
+    WHERE ur.user_id = auth.uid() AND ur.org_id = p_org AND p.permission_key = p_key
+      AND (ur.expires_at IS NULL OR ur.expires_at > clock_timestamp())
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'MFG_ISSUE_EXPLICIT_GRANT_REQUIRED: ' || p_key;
+  END IF;
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.mfg_issue_require_explicit_207(uuid, text) FROM PUBLIC, anon, authenticated, service_role;
+
 -- Product of an item at a time, or NULL (the M191 resolver raises; issue reads must not).
 CREATE FUNCTION wardah_internal.mfg_issue_product_of_item_207(p_org uuid, p_item uuid, p_at timestamptz)
 RETURNS uuid LANGUAGE sql STABLE SET search_path = ''
@@ -359,6 +383,46 @@ $fn$;
 
 -- Component lines of an order's approved snapshots, with the stage each line is consumed in. A line without
 -- an operation belongs to the snapshot's first operation (X8). Lines with zero quantity (REFERENCE) are left out.
+-- One snapshot line per (stage, component) (owner review 2026-11-30). The issue balance is kept per
+-- (order, stage, component product): M192 manual issues name the product, not a snapshot line, and a
+-- material keeps one balance across a B4 snapshot change. A snapshot in which the same component
+-- reaches the same stage through two lines would make the per-line split of that balance (explicit
+-- allocation, a substitute approved for one line) ambiguous, so its approval is refused. The same
+-- material in different stages is allowed: each stage is its own key. Lines without an operation
+-- count in the first operation (X8); a line whose product is not resolvable is compared by item.
+CREATE FUNCTION wardah_internal.mfg_issue_snapshot_unique_component_207()
+RETURNS trigger LANGUAGE plpgsql SET search_path = ''
+AS $fn$
+DECLARE
+  v_dup record;
+BEGIN
+  SELECT o.stage_id, COALESCE(l.product_id,
+           wardah_internal.mfg_issue_product_of_item_207(NEW.org_id, l.item_id, COALESCE(NEW.approved_at, now())),
+           l.item_id) AS component, count(*) AS n
+    INTO v_dup
+  FROM wardah_internal.mo_bom_snapshot_lines_206 l
+  JOIN wardah_internal.mo_bom_snapshot_operations_206 o ON o.snapshot_id = l.snapshot_id
+   AND (o.operation_sequence = l.operation_sequence
+        OR (l.operation_sequence IS NULL AND o.operation_sequence =
+            (SELECT min(o2.operation_sequence) FROM wardah_internal.mo_bom_snapshot_operations_206 o2
+             WHERE o2.snapshot_id = l.snapshot_id)))
+  WHERE l.snapshot_id = NEW.id AND l.qty_per_unit <> 0
+  GROUP BY 1, 2
+  HAVING count(*) > 1
+  LIMIT 1;
+  IF FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '23505',
+      MESSAGE = 'MFG_SNAPSHOT_COMPONENT_REPEATED_IN_STAGE: ' || v_dup.component::text || ' in stage ' || v_dup.stage_id::text;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.mfg_issue_snapshot_unique_component_207() FROM PUBLIC, anon, authenticated, service_role;
+CREATE TRIGGER zz_mfg_issue_snapshot_unique_component_207
+  BEFORE UPDATE OF status ON wardah_internal.mo_bom_snapshots_206
+  FOR EACH ROW WHEN (NEW.status = 'approved' AND OLD.status IS DISTINCT FROM 'approved')
+  EXECUTE FUNCTION wardah_internal.mfg_issue_snapshot_unique_component_207();
+
 CREATE FUNCTION wardah_internal.mfg_issue_lines_207(p_mo uuid)
 RETURNS TABLE (snapshot_id uuid, operation_sequence integer, stage_id uuid, product_id uuid, qty_per_unit numeric)
 LANGUAGE sql STABLE SET search_path = ''
@@ -1301,7 +1365,7 @@ DECLARE
   v_id uuid;
 BEGIN
   PERFORM public.wardah_assert_org_member(p_org_id);
-  PERFORM wardah_internal.mfg_issue_require_207(p_org_id, 'manufacturing.material_variances.classify');
+  PERFORM wardah_internal.mfg_issue_require_explicit_207(p_org_id, 'manufacturing.material_variances.classify');
   IF p_idempotency_key IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_ISSUE_IDEMPOTENCY_KEY_REQUIRED';
   END IF;
@@ -1402,6 +1466,13 @@ BEGIN
       WHERE permission_key IN ('manufacturing.material_issue.return','manufacturing.material_issue.allocate',
                                'manufacturing.material_substitutes.approve','manufacturing.material_variances.classify')) <> 4 THEN
     RAISE EXCEPTION 'M207_POSTFLIGHT_PERMISSIONS';
+  END IF;
+  -- ج7: classification has no admin bypass; one snapshot line per (stage, component).
+  IF (SELECT prosrc FROM pg_proc WHERE oid = 'public.rpc_classify_issue_variance_207(uuid,uuid,uuid,uuid,uuid,text,uuid)'::regprocedure)
+       NOT LIKE '%mfg_issue_require_explicit_207(p_org_id, ''manufacturing.material_variances.classify'')%'
+     OR NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'zz_mfg_issue_snapshot_unique_component_207'
+                    AND tgrelid = 'wardah_internal.mo_bom_snapshots_206'::regclass AND tgenabled = 'O') THEN
+    RAISE EXCEPTION 'M207_POSTFLIGHT_C7_OR_SNAPSHOT_GUARD';
   END IF;
   FOR v_sig IN
     SELECT p.oid::regprocedure::text FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace

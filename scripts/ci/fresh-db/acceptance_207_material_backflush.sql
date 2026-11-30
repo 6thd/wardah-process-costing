@@ -81,11 +81,12 @@ INSERT INTO pr_users VALUES
   ('issuer',     '52070207-0000-0000-0000-000000000a05'),  -- material_consumption.consume + issue.return + issue.allocate
   ('settings',   '52070207-0000-0000-0000-000000000a06'),  -- settings.update + material_substitutes.approve
   ('classifier', '52070207-0000-0000-0000-000000000a07'),  -- material_variances.classify
-  ('member',     '52070207-0000-0000-0000-000000000a08');  -- plain member
+  ('member',     '52070207-0000-0000-0000-000000000a08'),   -- plain member
+  ('admin',      '52070207-0000-0000-0000-000000000a09');  -- org admin, no role (has_permission bypass)
 GRANT SELECT ON pr_users TO authenticated;
 INSERT INTO auth.users (id, email) SELECT id, k || '@pr207.example.test' FROM pr_users;
 INSERT INTO public.user_organizations (user_id, org_id, role, is_active, is_org_admin)
-SELECT id, '52070207-0000-0000-0000-0000000000a1', 'user', true, false FROM pr_users;
+SELECT id, '52070207-0000-0000-0000-0000000000a1', CASE WHEN k = 'admin' THEN 'admin' ELSE 'user' END, true, k = 'admin' FROM pr_users;
 INSERT INTO public.roles (id, org_id, name, name_ar, is_active)
 SELECT ('52070207-0000-0000-0000-0000000000c' || n)::uuid, '52070207-0000-0000-0000-0000000000a1', 'PR207 r' || n, 'د' || n, true
 FROM generate_series(1, 7) n;
@@ -101,7 +102,8 @@ SELECT r.role_id::uuid, p.id FROM (VALUES
   ('52070207-0000-0000-0000-0000000000c5', 'manufacturing.material_issue.allocate'),
   ('52070207-0000-0000-0000-0000000000c6', 'manufacturing.settings.update'),
   ('52070207-0000-0000-0000-0000000000c6', 'manufacturing.material_substitutes.approve'),
-  ('52070207-0000-0000-0000-0000000000c7', 'manufacturing.material_variances.classify')
+  -- Role c7 starts with no key: ج7 leaves the classifying authority open; section 7 grants it later.
+  ('52070207-0000-0000-0000-0000000000c6', 'manufacturing.settings.read')
 ) r(role_id, key) JOIN public.permissions p ON p.permission_key = r.key;
 INSERT INTO public.user_roles (user_id, role_id, org_id)
 SELECT u.id, r.role_id::uuid, '52070207-0000-0000-0000-0000000000a1' FROM (VALUES
@@ -114,7 +116,8 @@ SELECT u.id, r.role_id::uuid, '52070207-0000-0000-0000-0000000000a1' FROM (VALUE
 INSERT INTO public.work_centers (id, org_id, code, name, is_active) VALUES
   ('52070207-0000-0000-0000-0000000000d1', '52070207-0000-0000-0000-0000000000a1', 'WC-EXT', 'Extrusion', true);
 INSERT INTO public.manufacturing_stages (id, org_id, code, name, order_sequence, work_center_id, is_active) VALUES
-  ('52070207-0000-0000-0000-0000000000e1', '52070207-0000-0000-0000-0000000000a1', 'ST-1', 'Extrusion', 10, '52070207-0000-0000-0000-0000000000d1', true);
+  ('52070207-0000-0000-0000-0000000000e1', '52070207-0000-0000-0000-0000000000a1', 'ST-1', 'Extrusion', 10, '52070207-0000-0000-0000-0000000000d1', true),
+  ('52070207-0000-0000-0000-0000000000e2', '52070207-0000-0000-0000-0000000000a1', 'ST-2', 'Laminate', 20, '52070207-0000-0000-0000-0000000000d1', true);
 INSERT INTO public.warehouses (id, org_id, code, name) VALUES
   ('52070207-0000-0000-0000-0000000000f1', '52070207-0000-0000-0000-0000000000a1', 'PR207-WH', 'Raw materials');
 INSERT INTO wardah_internal.mfg_cost_policy_versions
@@ -133,22 +136,34 @@ INSERT INTO public.items (id, org_id, code, name) VALUES
   ('52070207-0000-0000-0000-0000000002b1', '52070207-0000-0000-0000-0000000000a1', 'P2', 'Part 2'),
   ('52070207-0000-0000-0000-0000000002c1', '52070207-0000-0000-0000-0000000000a1', 'SUB', 'Substitute film'),
   ('52070207-0000-0000-0000-0000000001a1', '52070207-0000-0000-0000-0000000000a1', 'FG-A', 'Bag A'),
-  ('52070207-0000-0000-0000-0000000001b1', '52070207-0000-0000-0000-0000000000a1', 'FG-B', 'Kit B');
+  ('52070207-0000-0000-0000-0000000001b1', '52070207-0000-0000-0000-0000000000a1', 'FG-B', 'Kit B'),
+  ('52070207-0000-0000-0000-0000000001c1', '52070207-0000-0000-0000-0000000000a1', 'FG-E', 'Laminated bag (film in two stages)'),
+  ('52070207-0000-0000-0000-0000000001d1', '52070207-0000-0000-0000-0000000000a1', 'FG-D', 'Bag with film twice in one stage');
 INSERT INTO public.products (id, org_id, code, name, base_uom_id, valuation_method, is_stockable)
 SELECT i.id, i.org_id, i.code, i.name, (SELECT id FROM public.uoms WHERE code = 'KG' AND org_id IS NULL), 'Weighted Average', true
 FROM public.items i WHERE i.org_id = '52070207-0000-0000-0000-0000000000a1' AND i.code IN ('FILM','P1','P2','SUB');
 
 INSERT INTO public.bom_headers (id, org_id, bom_number, item_id, quantity, bom_version, effective_date, status, is_active) VALUES
   ('52070207-0000-0000-0000-0000000001aa', '52070207-0000-0000-0000-0000000000a1', 'BOM-A', '52070207-0000-0000-0000-0000000001a1', 1, 1, '2026-01-01', 'APPROVED', true),
-  ('52070207-0000-0000-0000-0000000001bb', '52070207-0000-0000-0000-0000000000a1', 'BOM-B', '52070207-0000-0000-0000-0000000001b1', 1, 1, '2026-01-01', 'APPROVED', true);
+  ('52070207-0000-0000-0000-0000000001bb', '52070207-0000-0000-0000-0000000000a1', 'BOM-B', '52070207-0000-0000-0000-0000000001b1', 1, 1, '2026-01-01', 'APPROVED', true),
+  ('52070207-0000-0000-0000-0000000001cc', '52070207-0000-0000-0000-0000000000a1', 'BOM-E', '52070207-0000-0000-0000-0000000001c1', 1, 1, '2026-01-01', 'APPROVED', true),
+  ('52070207-0000-0000-0000-0000000001dd', '52070207-0000-0000-0000-0000000000a1', 'BOM-DUP', '52070207-0000-0000-0000-0000000001d1', 1, 1, '2026-01-01', 'APPROVED', true);
 INSERT INTO public.bom_operations (org_id, bom_id, operation_sequence, operation_code, operation_name, work_center_id) VALUES
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001aa', 10, 'EXT', 'Extrude', '52070207-0000-0000-0000-0000000000d1'),
-  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001bb', 10, 'EXT', 'Extrude', '52070207-0000-0000-0000-0000000000d1');
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001bb', 10, 'EXT', 'Extrude', '52070207-0000-0000-0000-0000000000d1'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001cc', 10, 'EXT', 'Extrude', '52070207-0000-0000-0000-0000000000d1'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001cc', 20, 'LAM', 'Laminate', '52070207-0000-0000-0000-0000000000d1'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001dd', 10, 'EXT', 'Extrude', '52070207-0000-0000-0000-0000000000d1');
 ALTER TABLE public.bom_lines DISABLE TRIGGER USER;
 INSERT INTO public.bom_lines (org_id, bom_id, sequence, item_id, product_id, quantity, quantity_base, scrap_factor, yield_percentage, operation_sequence, line_type) VALUES
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001aa', 1, '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 0.05, 0.05, 0, 100, 10, 'COMPONENT'),
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001bb', 1, '52070207-0000-0000-0000-0000000002a1', '52070207-0000-0000-0000-0000000002a1', 1, 1, 0, 100, 10, 'COMPONENT'),
-  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001bb', 2, '52070207-0000-0000-0000-0000000002b1', '52070207-0000-0000-0000-0000000002b1', 1, 1, 0, 100, 10, 'COMPONENT');
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001bb', 2, '52070207-0000-0000-0000-0000000002b1', '52070207-0000-0000-0000-0000000002b1', 1, 1, 0, 100, 10, 'COMPONENT'),
+  -- BOM-E: the same film in two stages (two keys). BOM-DUP: the same film twice in one stage (refused).
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001cc', 1, '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 0.05, 0.05, 0, 100, 10, 'COMPONENT'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001cc', 2, '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 0.02, 0.02, 0, 100, 20, 'COMPONENT'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001dd', 1, '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 0.05, 0.05, 0, 100, 10, 'COMPONENT'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000001dd', 2, '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 0.01, 0.01, 0, 100, 10, 'COMPONENT');
 ALTER TABLE public.bom_lines ENABLE TRIGGER USER;
 
 -- Orders: A = DX3, B = shortage, C = substitute, D = explicit allocation, X = no policy (all on BOM-A except B).
@@ -157,7 +172,9 @@ INSERT INTO public.manufacturing_orders (id, org_id, order_number, item_id, quan
   ('52070207-0000-0000-0000-0000000003b1', '52070207-0000-0000-0000-0000000000a1', 'PR207-B', '52070207-0000-0000-0000-0000000001b1', 10, 'in_progress'),
   ('52070207-0000-0000-0000-0000000003c1', '52070207-0000-0000-0000-0000000000a1', 'PR207-C', '52070207-0000-0000-0000-0000000001a1', 1000, 'in_progress'),
   ('52070207-0000-0000-0000-0000000003d1', '52070207-0000-0000-0000-0000000000a1', 'PR207-D', '52070207-0000-0000-0000-0000000001a1', 1000, 'in_progress'),
-  ('52070207-0000-0000-0000-0000000003e1', '52070207-0000-0000-0000-0000000000a1', 'PR207-X', '52070207-0000-0000-0000-0000000001a1', 1000, 'in_progress');
+  ('52070207-0000-0000-0000-0000000003e1', '52070207-0000-0000-0000-0000000000a1', 'PR207-X', '52070207-0000-0000-0000-0000000001a1', 1000, 'in_progress'),
+  ('52070207-0000-0000-0000-0000000003f1', '52070207-0000-0000-0000-0000000000a1', 'PR207-F', '52070207-0000-0000-0000-0000000001c1', 1000, 'in_progress'),
+  ('52070207-0000-0000-0000-000000000301', '52070207-0000-0000-0000-0000000000a1', 'PR207-0', '52070207-0000-0000-0000-0000000001d1', 100, 'in_progress');
 ALTER TABLE wardah_internal.mo_cost_policy_pins DISABLE TRIGGER USER;
 UPDATE wardah_internal.mo_cost_policy_pins
 SET pinned_on = (date_trunc('month', now() AT TIME ZONE 'Asia/Riyadh') - interval '2 months')::date + 1
@@ -168,10 +185,14 @@ INSERT INTO public.work_orders (id, org_id, mo_id, work_center_id, work_order_nu
 SELECT ('52070207-0000-0000-0000-0000000004' || substr(m.id::text, 35, 2))::uuid, m.org_id, m.id, '52070207-0000-0000-0000-0000000000d1',
        m.order_number || '-WO10', 10, 'Extrude', m.quantity, 'IN_PROGRESS'
 FROM public.manufacturing_orders m WHERE m.org_id = '52070207-0000-0000-0000-0000000000a1';
+INSERT INTO public.work_orders (id, org_id, mo_id, work_center_id, work_order_number, operation_sequence, operation_name, planned_quantity, status)
+VALUES ('52070207-0000-0000-0000-0000000004f2', '52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003f1',
+        '52070207-0000-0000-0000-0000000000d1', 'PR207-F-WO20', 20, 'Laminate', 1000, 'IN_PROGRESS');
 ALTER TABLE public.work_orders ENABLE TRIGGER USER;
 INSERT INTO public.stage_wip_log (org_id, mo_id, stage_id, period_start, period_end)
-SELECT m.org_id, m.id, '52070207-0000-0000-0000-0000000000e1', CURRENT_DATE - 1, CURRENT_DATE + 1
-FROM public.manufacturing_orders m WHERE m.org_id = '52070207-0000-0000-0000-0000000000a1';
+SELECT m.org_id, m.id, '52070207-0000-0000-0000-0000000000e1'::uuid, CURRENT_DATE - 1, CURRENT_DATE + 1
+FROM public.manufacturing_orders m WHERE m.org_id = '52070207-0000-0000-0000-0000000000a1'
+UNION ALL SELECT '52070207-0000-0000-0000-0000000000a1'::uuid, '52070207-0000-0000-0000-0000000003f1'::uuid, '52070207-0000-0000-0000-0000000000e2'::uuid, CURRENT_DATE - 1, CURRENT_DATE + 1;
 INSERT INTO public.material_reservations (org_id, mo_id, item_id, product_id, quantity_reserved, status) VALUES
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003a1', '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 200, 'reserved'),
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003b1', '52070207-0000-0000-0000-0000000002a1', '52070207-0000-0000-0000-0000000002a1', 10, 'reserved'),
@@ -179,13 +200,15 @@ INSERT INTO public.material_reservations (org_id, mo_id, item_id, product_id, qu
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003c1', '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 100, 'reserved'),
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003c1', '52070207-0000-0000-0000-0000000002c1', '52070207-0000-0000-0000-0000000002c1', 100, 'reserved'),
   ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003d1', '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 100, 'reserved'),
-  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003e1', '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 100, 'reserved');
--- Opening stock (owner): FILM 1000 at 2.00, P1 100 at 1.00, P2 only 1 at 1.00, SUB 100 at 3.00.
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003e1', '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 100, 'reserved'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003f1', '52070207-0000-0000-0000-0000000002f1', '52070207-0000-0000-0000-0000000002f1', 100, 'reserved'),
+  ('52070207-0000-0000-0000-0000000000a1', '52070207-0000-0000-0000-0000000003f1', '52070207-0000-0000-0000-0000000002c1', '52070207-0000-0000-0000-0000000002c1', 20, 'reserved');
+-- Opening stock (owner): FILM 1000 at 2.00, P1 100 at 1.00, P2 only 1 at 1.00, SUB 120 at 3.00 (100 reserved by C, 20 by F).
 SELECT public.wardah_apply_stock_incoming('52070207-0000-0000-0000-0000000000a1', p.id, '52070207-0000-0000-0000-0000000000f1',
        p.q, p.r, 'Opening Stock', gen_random_uuid(), 'PR207-OPEN', CURRENT_DATE, NULL)
 FROM (VALUES ('52070207-0000-0000-0000-0000000002f1'::uuid, 1000::numeric, 2::numeric),
              ('52070207-0000-0000-0000-0000000002a1'::uuid, 100, 1), ('52070207-0000-0000-0000-0000000002b1'::uuid, 1, 1),
-             ('52070207-0000-0000-0000-0000000002c1'::uuid, 100, 3)) p(id, q, r);
+             ('52070207-0000-0000-0000-0000000002c1'::uuid, 120, 3)) p(id, q, r);
 
 CREATE TEMP TABLE pr_ids (k text PRIMARY KEY, id uuid);
 GRANT SELECT, INSERT, UPDATE ON pr_ids TO authenticated;
@@ -282,7 +305,7 @@ SELECT pg_temp.pr('settings', 'calendar', format('public.rpc_add_mfg_period_cale
 DO $snap$
 DECLARE v_mo text; v jsonb;
 BEGIN
-  FOREACH v_mo IN ARRAY ARRAY['a','b','c','d','e'] LOOP
+  FOREACH v_mo IN ARRAY ARRAY['a','b','c','d','e','f'] LOOP
     v := pg_temp.pr('planner', 'snapshot ' || v_mo, format('public.rpc_create_mo_bom_snapshot_206(%L, %L, NULL, NULL, NULL, gen_random_uuid())',
       '52070207-0000-0000-0000-0000000000a1', pg_temp.mo(v_mo)));
     PERFORM pg_temp.pr('snapappr', 'approve snapshot ' || v_mo, format('public.rpc_approve_mo_bom_snapshot_206(%L, %L)',
@@ -537,8 +560,8 @@ BEGIN
   PERFORM pg_temp.eq('C7 order A has none', wardah_internal.mfg_issue_unclassified_count_207(
     '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('a'), '52070207-0000-0000-0000-0000000000e1'), 0);
   -- The list is empty (open pending the factory): nothing can be classified yet.
-  PERFORM pg_temp.pr('classifier', 'no reasons yet', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, gen_random_uuid(), NULL, gen_random_uuid())',
-    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F), 'MFG_VARIANCE_REASON_NOT_FOUND');
+  PERFORM pg_temp.pr('classifier', 'no reasons and no authority yet', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, gen_random_uuid(), NULL, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F), 'MFG_ISSUE_EXPLICIT_GRANT_REQUIRED');
   PERFORM pg_temp.pr('classifier', 'reasons are settings', format('public.rpc_add_issue_variance_reason_207(%L, ''X'', ''surplus'', ''x'')',
     '52070207-0000-0000-0000-0000000000a1'), 'MFG_ISSUE_PERMISSION_DENIED');
   -- Test-only reasons (the real list is the factory's).
@@ -546,8 +569,36 @@ BEGIN
     '52070207-0000-0000-0000-0000000000a1'));
   v_wrong := pg_temp.pr('settings', 'add shortage reason', format('public.rpc_add_issue_variance_reason_207(%L, ''TEST-SHORT'', ''shortage'', ''test only'')',
     '52070207-0000-0000-0000-0000000000a1'));
+  -- ج7 with a valid reason but no named authority (owner review 2026-11-30): no role holds the classify
+  -- key. The org admin passes has_permission for every ordinary key, yet classification is refused;
+  -- the stage-cost approval gate stays closed, and quantity approval with automatic issue continues.
+  PERFORM pg_temp.eq('C7 no role holds the classify key', (SELECT count(*) FROM public.role_permissions rp
+    JOIN public.permissions p ON p.id = rp.permission_id JOIN public.roles r ON r.id = rp.role_id
+    WHERE p.permission_key = 'manufacturing.material_variances.classify' AND r.org_id = '52070207-0000-0000-0000-0000000000a1'), 0);
+  PERFORM set_config('request.jwt.claim.sub', '52070207-0000-0000-0000-000000000a09', true);
+  IF NOT public.has_permission('52070207-0000-0000-0000-000000000a09', '52070207-0000-0000-0000-0000000000a1',
+                               'manufacturing.material_variances.classify') THEN
+    RAISE EXCEPTION 'PR207_C7_PRECONDITION: the org admin should pass has_permission';
+  END IF;
+  PERFORM pg_temp.pr('admin', 'org admin cannot classify without a named authority', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, %L, NULL, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F, v_reason->>'id'), 'MFG_ISSUE_EXPLICIT_GRANT_REQUIRED');
+  PERFORM pg_temp.pr('classifier', 'role without the key', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, %L, NULL, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F, v_reason->>'id'), 'MFG_ISSUE_EXPLICIT_GRANT_REQUIRED');
+  PERFORM pg_temp.eq('C7 nothing classified', (SELECT count(*) FROM wardah_internal.mfg_issue_variance_classifications_207 c
+    JOIN wardah_internal.mfg_issue_keys_207 k ON k.id = c.key_id WHERE k.mo_id = pg_temp.mo('d')), 0);
+  PERFORM pg_temp.eq('C7 stage-cost approval gate still closed', wardah_internal.mfg_issue_unclassified_count_207(
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1'), 1);
+  -- Quantity approval and the automatic issue go on while the variance is unclassified.
+  v := pg_temp.record('RD2', 'd', 100, 0, 150);
+  PERFORM pg_temp.eq('C7 approval still issues (100 x 0.05)', (v->'backflush'->'issued'->0->>'quantity')::numeric, 5);
+  PERFORM pg_temp.eq('C7 the surplus is unchanged', pg_temp.net('d') - pg_temp.expected('d'), 5);
+  -- The owner names the authority later by granting the key to a role (an audited role grant, not code).
+  INSERT INTO public.role_permissions (role_id, permission_id)
+  SELECT '52070207-0000-0000-0000-0000000000c7', id FROM public.permissions WHERE permission_key = 'manufacturing.material_variances.classify';
   PERFORM pg_temp.pr('member', 'classify needs its key', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, %L, NULL, gen_random_uuid())',
-    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F, v_reason->>'id'), 'MFG_ISSUE_PERMISSION_DENIED');
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F, v_reason->>'id'), 'MFG_ISSUE_EXPLICIT_GRANT_REQUIRED');
+  PERFORM pg_temp.pr('admin', 'the admin still needs an explicit grant', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, %L, NULL, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F, v_reason->>'id'), 'MFG_ISSUE_EXPLICIT_GRANT_REQUIRED');
   PERFORM pg_temp.pr('classifier', 'reason kind must match', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, %L, NULL, gen_random_uuid())',
     '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F, v_wrong->>'id'), 'MFG_VARIANCE_REASON_KIND_MISMATCH');
   PERFORM pg_temp.pr('classifier', 'classify', format('public.rpc_classify_issue_variance_207(%L, %L, %L, %L, %L, ''kept for next run'', gen_random_uuid())',
@@ -568,6 +619,73 @@ BEGIN
   RAISE NOTICE 'PR207_C3_C7_OK';
 END
 $c3c7$;
+
+-- ---------------------------------------------------------------------
+-- 7b. The same material on more than one snapshot line (owner review 2026-11-30). The issue balance
+--     is per (order, stage, component). Twice in ONE stage of a snapshot: the approval is refused, so a
+--     balance never has to be split between lines. In two stages (order F: film 0.05 in extrusion and
+--     0.02 in lamination): two keys; a substitute issued in extrusion and an explicit allocation stay on
+--     the extrusion line, and the lamination line keeps its own issue. Policy is explicit allocation here.
+-- ---------------------------------------------------------------------
+DO $lines$
+DECLARE
+  F uuid := '52070207-0000-0000-0000-0000000002f1';
+  S uuid := '52070207-0000-0000-0000-0000000002c1';
+  E1 uuid := '52070207-0000-0000-0000-0000000000e1';
+  E2 uuid := '52070207-0000-0000-0000-0000000000e2';
+  v jsonb; v_rf2 jsonb; v_film numeric; v_sub numeric;
+BEGIN
+  -- Twice in one stage: refused at snapshot approval, naming the component; the snapshot stays a draft.
+  v := pg_temp.pr('planner', 'snapshot with film twice in one stage', format('public.rpc_create_mo_bom_snapshot_206(%L, %L, NULL, NULL, NULL, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('0')));
+  PERFORM pg_temp.pr('snapappr', 'approval refused', format('public.rpc_approve_mo_bom_snapshot_206(%L, %L)',
+    '52070207-0000-0000-0000-0000000000a1', v->>'id'), 'MFG_SNAPSHOT_COMPONENT_REPEATED_IN_STAGE: ' || F::text);
+  PERFORM pg_temp.eq('duplicate snapshot stays draft',
+    (SELECT count(*) FROM wardah_internal.mo_bom_snapshots_206 WHERE id = (v->>'id')::uuid AND status = 'draft'), 1);
+
+  -- Order F, two stages. Substitute issue in extrusion: 10 kg SUB = 5 kg film (approved factor 0.5).
+  v_film := pg_temp.bin(F); v_sub := pg_temp.bin(S);
+  PERFORM pg_temp.manual('MF', 'f', S, 10);
+  PERFORM pg_temp.eq('substitute lands on the extrusion line',
+    (SELECT sum(m.quantity) FROM wardah_internal.mfg_issue_movements_207 m
+     WHERE m.key_id = wardah_internal.mfg_issue_key_id_207(pg_temp.mo('f'), E1, F) AND m.substitute_id IS NOT NULL), 5);
+  PERFORM pg_temp.eq('nothing on the lamination line', (SELECT count(*) FROM wardah_internal.mfg_issue_movements_207 m
+     WHERE m.mo_id = pg_temp.mo('f') AND m.stage_id = E2), 0);
+  -- Records: RF1 extrusion 100 (expects 5 film), RF2 lamination 100 (expects 2 film).
+  PERFORM pg_temp.record('RF1', 'f', 100, 0, 120, false);
+  v_rf2 := pg_temp.pr('recorder', 'RF2 record', format(
+    'public.rpc_record_production_206(%L, %L, 20, %L, 100, 0, now() - interval ''100 minutes'', now() - interval ''99 minutes'', ''RF2'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('f'), '52070207-0000-0000-0000-0000000004f2'));
+  INSERT INTO pr_ids VALUES ('RF2', (v_rf2->>'id')::uuid);
+  PERFORM pg_temp.pr('recorder', 'RF2 submit', format('public.rpc_transition_production_entry_206(%L, ''record'', %L, ''submit'', NULL)',
+    '52070207-0000-0000-0000-0000000000a1', v_rf2->>'id'));
+  -- Explicit allocation of the substitute issue: to the extrusion record only.
+  PERFORM pg_temp.pr('issuer', 'allocate the substitute issue to RF1', format('public.rpc_allocate_material_issue_207(%L, %L, %L, 5, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MF'), pg_temp.id('RF1')));
+  PERFORM pg_temp.pr('issuer', 'not to the lamination record', format('public.rpc_allocate_material_issue_207(%L, %L, %L, 1, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MF'), pg_temp.id('RF2')), 'MFG_ISSUE_ALLOCATION_SCOPE_INVALID');
+  v := pg_temp.approve('RF1');
+  PERFORM pg_temp.eq('RF1 fully covered by the allocated substitute', COALESCE(jsonb_array_length(v->'backflush'->'issued'), 0), 0);
+  v := pg_temp.approve('RF2');
+  PERFORM pg_temp.eq('RF2 issues its own line (100 x 0.02)', (v->'backflush'->'issued'->0->>'quantity')::numeric, 2);
+  -- Per line: expected = net, traceable by key and by allocation; total = the two lines.
+  PERFORM pg_temp.eq('extrusion expected', wardah_internal.mfg_issue_expected_207(pg_temp.mo('f'), E1, F), 5);
+  PERFORM pg_temp.eq('extrusion net', wardah_internal.mfg_issue_net_207(wardah_internal.mfg_issue_key_id_207(pg_temp.mo('f'), E1, F)), 5);
+  PERFORM pg_temp.eq('lamination expected', wardah_internal.mfg_issue_expected_207(pg_temp.mo('f'), E2, F), 2);
+  PERFORM pg_temp.eq('lamination net', wardah_internal.mfg_issue_net_207(wardah_internal.mfg_issue_key_id_207(pg_temp.mo('f'), E2, F)), 2);
+  PERFORM pg_temp.eq('allocation traceable to RF1 on the extrusion line', (SELECT sum(a.quantity) FROM wardah_internal.mfg_issue_allocations_207 a
+    WHERE a.root_record_id = pg_temp.id('RF1') AND a.key_id = wardah_internal.mfg_issue_key_id_207(pg_temp.mo('f'), E1, F)), 5);
+  PERFORM pg_temp.eq('no allocation on the lamination line', (SELECT count(*) FROM wardah_internal.mfg_issue_allocations_207 a
+    WHERE a.key_id = wardah_internal.mfg_issue_key_id_207(pg_temp.mo('f'), E2, F)), 0);
+  PERFORM pg_temp.eq('total film-equivalent issued = 7', (SELECT sum(CASE WHEN kind IN ('manual','backflush') THEN quantity ELSE -quantity END)
+    FROM wardah_internal.mfg_issue_movements_207 WHERE mo_id = pg_temp.mo('f')), 7);
+  PERFORM pg_temp.eq('stock: substitute out 10', v_sub - pg_temp.bin(S), 10);
+  PERFORM pg_temp.eq('stock: film out 2 (lamination only)', v_film - pg_temp.bin(F), 2);
+  PERFORM pg_temp.eq('no variance on either line', (SELECT count(*) FROM wardah_internal.mfg_issue_variances_207(
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('f')) x WHERE x.variance <> 0), 0);
+  RAISE NOTICE 'PR207_SAME_MATERIAL_LINES_OK';
+END
+$lines$;
 
 -- ---------------------------------------------------------------------
 -- 8. Append-only history.
@@ -599,9 +717,6 @@ DECLARE
   c_new CONSTANT text[] := ARRAY['manufacturing.material_issue.allocate', 'manufacturing.material_issue.return',
                                  'manufacturing.material_substitutes.approve', 'manufacturing.material_variances.classify'];
 BEGIN
-  INSERT INTO auth.users (id, email) VALUES ('52070207-0000-0000-0000-000000000a09', 'admin@pr207.example.test');
-  INSERT INTO public.user_organizations (user_id, org_id, role, is_active, is_org_admin)
-  VALUES ('52070207-0000-0000-0000-000000000a09', '52070207-0000-0000-0000-0000000000a1', 'admin', true, true);
   INSERT INTO public.role_templates (id, name, name_ar, description_ar, category, permission_keys, is_active) VALUES
     ('52070207-0000-0000-0000-0000000008a1', 'pr207 production manager', 'مدير إنتاج', 'قالب اختبار', 'manufacturing',
      ARRAY['manufacturing.%'], true),
