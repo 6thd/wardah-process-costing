@@ -188,8 +188,9 @@ SQL
   if [ "$expect" = OK ]; then
     [ "$b_rc" -eq 0 ] || { cat "$OUT/$label.second"; echo "PR207_CONC_${label}_SECOND_FAILED"; exit 1; }
   else
-    [ "$b_rc" -ne 0 ] && grep -q "$expect" "$OUT/$label.second" \
-      || { cat "$OUT/$label.second"; echo "PR207_CONC_${label}_EXPECTED_$expect"; exit 1; }
+    if [ "$b_rc" -eq 0 ] || ! grep -q "$expect" "$OUT/$label.second"; then
+      cat "$OUT/$label.second"; echo "PR207_CONC_${label}_EXPECTED_$expect"; exit 1
+    fi
   fi
   echo "PR207_CONC_${label}_PAIR_OK (second waited ${waited} s on $probe)"
 }
