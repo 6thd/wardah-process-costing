@@ -536,6 +536,7 @@ DECLARE
   v_cal_to wardah_internal.mfg_period_calendars_206;
   v_local date;
   v_local_to date;
+  v_end timestamptz;
   v_entered_local date;
   v_window integer;
   v_late_by integer;
@@ -580,12 +581,15 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '22023',
       MESSAGE = 'MFG_PRODUCTION_EXECUTION_BEFORE_ORDER: pinned on ' || COALESCE(v_pinned_on::text, 'null');
   END IF;
-  v_cal_to := wardah_internal.mfg_period_calendar_at_206(p_org, p_to);
+  -- Codex review (2026-12-01): the interval end is exclusive, so the calendar for the end is the one in
+  -- force at the last instant inside the interval, not at p_to. A new calendar version (possibly in
+  -- another timezone) that starts exactly at p_to was never in force during the execution.
+  v_end := CASE WHEN p_to > p_from THEN p_to - interval '1 microsecond' ELSE p_to END;
+  v_cal_to := wardah_internal.mfg_period_calendar_at_206(p_org, v_end);
   v_local_to := (p_to AT TIME ZONE v_cal_to.timezone)::date;
   -- Review item 3 (B6, owner decision 2026-11-25): like a snapshot change, a local month boundary
   -- must not fall inside the interval (an end exactly at local midnight is inside the month).
-  IF date_trunc('month', ((CASE WHEN p_to > p_from THEN p_to - interval '1 microsecond' ELSE p_to END)
-                           AT TIME ZONE v_cal_to.timezone))::date <> date_trunc('month', v_local)::date THEN
+  IF date_trunc('month', (v_end AT TIME ZONE v_cal_to.timezone))::date <> date_trunc('month', v_local)::date THEN
     RAISE EXCEPTION USING ERRCODE = '22023',
       MESSAGE = 'MFG_PRODUCTION_SPANS_PERIOD: split at local ' || (date_trunc('month', v_local) + interval '1 month')::date::text;
   END IF;

@@ -74,12 +74,24 @@ COMMIT;
 SQL
 SNAP2=$(psql -X -At -c "SELECT id FROM wardah_internal.mo_bom_snapshots_206 WHERE idempotency_key = '52060206-0000-0000-0000-0000000c0aa2'")
 
+# Codex review (2026-12-01): B6 refuses an execution that crosses a local month start, so a fixture
+# relative to now() must not depend on the hour it runs. iv START DURATION prints "from|to": the
+# interval as asked, or, when it would cross a Riyadh month start, the same length ending exactly at that
+# month start (the end is exclusive, so it stays in the previous month). It only ever moves earlier.
+iv() {
+  psql -X -At -c "WITH x AS (SELECT ($1)::timestamptz AS s, interval '$2' AS d),
+    m AS (SELECT s, d, (date_trunc('month', (s + d - interval '1 microsecond') AT TIME ZONE 'Asia/Riyadh')
+                        AT TIME ZONE 'Asia/Riyadh') AS m0 FROM x)
+    SELECT (CASE WHEN m0 > s THEN m0 - d ELSE s END) || '|' || (CASE WHEN m0 > s THEN m0 ELSE s + d END) FROM m"
+}
+
 # ---- Order 0 (review item 5), run first so no earlier record sits in the new version's months: record first (holds the org lock shared), calendar version second ->
 # the calendar waits, then sees the record and refuses instead of re-dating its period.
-NEWCAL=$(psql -X -At -c "SELECT date_trunc('month', (now() - interval '2 hours') AT TIME ZONE 'Asia/Riyadh')::date")
+IFS='|' read -r F0 T0 <<< "$(iv "now() - interval '2 hours'" '1 hour')"
+NEWCAL=$(psql -X -At -c "SELECT date_trunc('month', '$F0'::timestamptz AT TIME ZONE 'Asia/Riyadh')::date")
 ( psql -X -q -v ON_ERROR_STOP=1 > "$OUT/a0.out" 2>&1 <<SQL
 BEGIN; $(as_user "$RECORDER")
-SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 3, 0, now() - interval '2 hours', now() - interval '1 hour', 'conc0', gen_random_uuid());
+SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 3, 0, '$F0', '$T0', 'conc0', gen_random_uuid());
 SELECT pg_sleep(3);
 COMMIT;
 SQL
@@ -108,9 +120,11 @@ COMMIT;
 SQL
 
 # ---- Order 1: record first, approval second -> approval refuses.
+# Orders 1 and 2 record about a day ago, after the change time (two days ago) and before now.
+IFS='|' read -r F12 T12 <<< "$(iv "now() - interval '1 day'" '1 hour')"
 ( psql -X -q -v ON_ERROR_STOP=1 > "$OUT/a1.out" 2>&1 <<SQL
 BEGIN; $(as_user "$RECORDER")
-SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 5, 0, now() - interval '1 day', now() - interval '23 hours', 'conc1', gen_random_uuid());
+SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 5, 0, '$F12', '$T12', 'conc1', gen_random_uuid());
 SELECT pg_sleep(3);
 COMMIT;
 SQL
@@ -150,7 +164,7 @@ B=$!
 sleep 1
 psql -X -q -v ON_ERROR_STOP=1 > "$OUT/a2.out" 2>&1 <<SQL
 BEGIN; $(as_user "$RECORDER")
-SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 7, 0, now() - interval '1 day', now() - interval '23 hours', 'conc2', gen_random_uuid());
+SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 7, 0, '$F12', '$T12', 'conc2', gen_random_uuid());
 COMMIT;
 SQL
 wait $B
@@ -184,9 +198,9 @@ SQL
   fi
   grep -q '"replayed": false' "$OUT/k1-$1.out" || { cat "$OUT/k1-$1.out"; echo "PR206_CONC_ORDER3_FIRST_FAILED: $1"; exit 1; }
 }
-FROM3=$(psql -X -At -c "SELECT date_trunc('second', now()) - interval '5 hours'")
-same_key record "$RECORDER" "public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 2, 0, '$FROM3', '$FROM3'::timestamptz + interval '30 minutes', 'conc3', '52060206-0000-0000-0000-0000000c0ab3')"
-same_key input "$RECORDER" "public.rpc_record_production_input_206('$ORG', '$MO', 10, 'labor_hours', 'run', 2, NULL, '$FROM3', '$FROM3'::timestamptz + interval '30 minutes', 'conc3', '52060206-0000-0000-0000-0000000c0ab4')"
+IFS='|' read -r FROM3 TO3 <<< "$(iv "date_trunc('second', now()) - interval '5 hours'" '30 minutes')"
+same_key record "$RECORDER" "public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 2, 0, '$FROM3', '$TO3', 'conc3', '52060206-0000-0000-0000-0000000c0ab3')"
+same_key input "$RECORDER" "public.rpc_record_production_input_206('$ORG', '$MO', 10, 'labor_hours', 'run', 2, NULL, '$FROM3', '$TO3', 'conc3', '52060206-0000-0000-0000-0000000c0ab4')"
 EFF3=$(psql -X -At -c "SELECT date_trunc('minute', now()) - interval '3 hours'")
 same_key snapshot "$PLANNER" "public.rpc_create_mo_bom_snapshot_206('$ORG', '$MO', '52060206-0000-0000-0000-0000000c0104', '$EFF3', 'conc3 change', '52060206-0000-0000-0000-0000000c0ab5')"
 N3=$(psql -X -At -c "SELECT (SELECT count(*) FROM wardah_internal.mfg_production_records_206 WHERE idempotency_key = '52060206-0000-0000-0000-0000000c0ab3')
@@ -197,6 +211,7 @@ echo 'PR206_CONC_ORDER3_OK (same-key retries waited and replayed: record, input,
 
 # ---- Order 4 (Codex review): the order is completed (row locked FOR UPDATE, held open) while a record
 # is entered -> the record waits on the order row and is marked after_close.
+IFS='|' read -r F4 T4 <<< "$(iv "now() - interval '2 hours'" '30 minutes')"
 ( psql -X -q -v ON_ERROR_STOP=1 > "$OUT/m4.out" 2>&1 <<SQL
 BEGIN;
 UPDATE public.manufacturing_orders SET status = 'done' WHERE id = '$MO';
@@ -208,7 +223,7 @@ M=$!
 sleep 1
 psql -X -q -v ON_ERROR_STOP=1 > "$OUT/r4.out" 2>&1 <<SQL
 BEGIN; $(as_user "$RECORDER")
-SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 4, 0, now() - interval '2 hours', now() - interval '90 minutes', 'conc4', gen_random_uuid());
+SELECT public.rpc_record_production_206('$ORG', '$MO', 10, NULL, 4, 0, '$F4', '$T4', 'conc4', gen_random_uuid());
 COMMIT;
 SQL
 wait $M
