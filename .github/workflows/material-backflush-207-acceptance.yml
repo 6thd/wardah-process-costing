@@ -96,6 +96,20 @@ jobs:
           fi
           grep -q 'M207_ALREADY_APPLIED' /tmp/reapply.out
 
+      - name: Backfill of manual issues posted before 207 (Codex P1)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_pre207 wardah_207_backfill
+          psql -v ON_ERROR_STOP=1 -q -d wardah_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill_seed.sql 2>&1 | tee /tmp/bf_seed.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_SEEDED' /tmp/bf_seed.out
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_207_backfill \
+            -f sql/migrations/207_material_backflush.sql
+          psql -v ON_ERROR_STOP=1 -d wardah_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill.sql 2>&1 | tee /tmp/bf.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_OK' /tmp/bf.out
+
       - name: Run Migration 207 acceptance (X2 corrections, X3 default manual, X5 all-or-nothing, ج7)
         shell: bash
         run: |

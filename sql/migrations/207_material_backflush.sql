@@ -483,6 +483,35 @@ AS $fn$
   FROM wardah_internal.mfg_issue_movements_207 m WHERE m.key_id = p_key;
 $fn$;
 
+-- Codex P2: the part of a manual issue held by explicit allocations that are still live. An allocation
+-- whose chain root was withdrawn or rejected can never be approved (a correction needs an approved
+-- original), so it no longer holds the material; the row stays as written.
+CREATE FUNCTION wardah_internal.mfg_issue_allocated_207(p_consumption uuid)
+RETURNS numeric LANGUAGE sql STABLE SET search_path = ''
+AS $fn$
+  SELECT COALESCE(sum(a.quantity), 0)
+  FROM wardah_internal.mfg_issue_allocations_207 a
+  JOIN wardah_internal.mfg_production_records_206 r ON r.id = a.root_record_id
+  WHERE a.material_consumption_id = p_consumption AND r.status NOT IN ('withdrawn','rejected');
+$fn$;
+
+-- Codex P1: posted consumption of an order that is not in the issue ledger and could belong to the given
+-- keys (stage unknown or equal; product unknown, equal, or an approved substitute of one). The 207 backfill
+-- (section 3b) carries every posted manual issue that has a stage, product and warehouse; what remains is
+-- consumption the settlement cannot see, so the automatic issue refuses rather than issue it twice.
+CREATE FUNCTION wardah_internal.mfg_issue_unreconciled_207(p_org uuid, p_mo uuid, p_stage uuid, p_products uuid[])
+RETURNS bigint LANGUAGE sql STABLE SET search_path = ''
+AS $fn$
+  SELECT count(*) FROM public.material_consumption c
+  WHERE c.org_id = p_org AND c.mo_id = p_mo AND c.status = 'POSTED' AND c.consumed_quantity > 0
+    AND (c.stage_id IS NULL OR c.stage_id = p_stage)
+    AND (c.product_id IS NULL OR c.product_id = ANY(p_products)
+         OR EXISTS (SELECT 1 FROM wardah_internal.mfg_material_substitutes_207 s
+                    WHERE s.org_id = p_org AND s.substitute_product_id = c.product_id AND s.product_id = ANY(p_products)))
+    AND NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_movements_207 m
+                    WHERE m.material_consumption_id = c.id AND m.kind = 'manual');
+$fn$;
+
 -- First record of a correction chain.
 CREATE FUNCTION wardah_internal.mfg_record_root_207(p_record uuid)
 RETURNS uuid LANGUAGE sql STABLE SET search_path = ''
@@ -654,6 +683,12 @@ BEGIN
   FROM wardah_internal.mfg_issue_lines_207(v_r.mo_id) l
   WHERE l.snapshot_id = v_r.snapshot_id AND l.operation_sequence = v_r.operation_sequence AND l.stage_id = v_r.stage_id
     AND l.product_id IS NOT NULL AND wardah_internal.mfg_issue_mode_207(p_org, l.product_id) = 'backflush';
+
+  IF cardinality(v_bf) > 0
+     AND wardah_internal.mfg_issue_unreconciled_207(p_org, v_r.mo_id, v_r.stage_id, v_bf) > 0 THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_BACKFLUSH_UNRECONCILED_CONSUMPTION',
+      HINT = 'Posted consumption of this order is outside the 207 issue ledger; set these components to manual issue.';
+  END IF;
 
   -- Backflush of the replaced version that is not yet reversed (manual issues are never reversed here).
   IF v_orig IS NOT NULL THEN
@@ -845,6 +880,27 @@ CREATE TRIGGER zz_mfg_issue_capture_manual_207 AFTER INSERT ON public.material_c
 FOR EACH ROW WHEN (NEW.consumption_type = 'MANUAL' AND NEW.stage_id IS NOT NULL AND NEW.product_id IS NOT NULL
                    AND NEW.warehouse_id IS NOT NULL AND NEW.consumed_quantity > 0)
 EXECUTE FUNCTION wardah_internal.mfg_issue_capture_manual_207();
+
+-- 3b. Codex P1: manual issues posted before 207 enter the ledger once, as the trigger above would have
+-- captured them, with no new stock, reservation or WIP movement (M192 already made those). No substitute
+-- link exists yet, so each lands on its own product's key at factor 1. Posted consumption without a stage,
+-- product or warehouse, or of another type, stays outside and blocks backflush of the keys it may touch
+-- (mfg_issue_unreconciled_207).
+INSERT INTO wardah_internal.mfg_issue_keys_207 (org_id, mo_id, stage_id, product_id)
+SELECT DISTINCT c.org_id, c.mo_id, c.stage_id, c.product_id FROM public.material_consumption c
+WHERE c.consumption_type = 'MANUAL' AND c.status = 'POSTED' AND c.stage_id IS NOT NULL AND c.product_id IS NOT NULL
+  AND c.warehouse_id IS NOT NULL AND c.consumed_quantity > 0
+ON CONFLICT (mo_id, stage_id, product_id) DO NOTHING;
+INSERT INTO wardah_internal.mfg_issue_movements_207 (org_id, mo_id, stage_id, key_id, kind, quantity, stock_product_id,
+  stock_quantity, equivalence_factor, value, warehouse_id, reservation_id, material_consumption_id, reason,
+  posting_date, created_by, created_at)
+SELECT c.org_id, c.mo_id, c.stage_id, k.id, 'manual', c.consumed_quantity, c.product_id, c.consumed_quantity, 1,
+       COALESCE(c.total_cost, 0), c.warehouse_id, c.reservation_id, c.id, 'posted before 207',
+       COALESCE(c.consumption_date, c.created_at, now())::date, c.created_by, COALESCE(c.created_at, now())
+FROM public.material_consumption c
+JOIN wardah_internal.mfg_issue_keys_207 k ON k.mo_id = c.mo_id AND k.stage_id = c.stage_id AND k.product_id = c.product_id
+WHERE c.consumption_type = 'MANUAL' AND c.status = 'POSTED' AND c.consumed_quantity > 0 AND c.warehouse_id IS NOT NULL
+ORDER BY COALESCE(c.consumption_date, c.created_at), c.id;
 
 -- C7: expected, net and classification state of every component touched in an order (optionally one stage).
 -- unclassified = a non-zero variance with no classification made against the current expected and net.
@@ -1186,8 +1242,7 @@ BEGIN
   PERFORM public.wardah_lock_products_for_stock_write(p_org_id, ARRAY[v_c.product_id]);
   SELECT COALESCE(sum(stock_quantity), 0) INTO v_returned FROM wardah_internal.mfg_issue_movements_207
   WHERE material_consumption_id = p_consumption_id AND kind = 'return';
-  SELECT COALESCE(sum(quantity), 0) INTO v_allocated FROM wardah_internal.mfg_issue_allocations_207
-  WHERE material_consumption_id = p_consumption_id;
+  v_allocated := wardah_internal.mfg_issue_allocated_207(p_consumption_id);
   IF (v_returned + v_qty) * v_manual.equivalence_factor + v_allocated > v_manual.quantity THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_ISSUE_RETURN_EXCEEDS_ISSUE';
   END IF;
@@ -1267,7 +1322,7 @@ BEGIN
   IF wardah_internal.mfg_issue_record_expected_207(p_record_id, v_product) <= 0 THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_ISSUE_ALLOCATION_COMPONENT_NOT_ON_RECORD';
   END IF;
-  SELECT COALESCE(sum(quantity), 0) INTO v_used FROM wardah_internal.mfg_issue_allocations_207 WHERE material_consumption_id = p_consumption_id;
+  v_used := wardah_internal.mfg_issue_allocated_207(p_consumption_id);
   SELECT COALESCE(sum(quantity), 0) INTO v_returned FROM wardah_internal.mfg_issue_movements_207
   WHERE material_consumption_id = p_consumption_id AND kind = 'return';
   IF v_used + p_quantity + v_returned > v_manual.quantity THEN
@@ -1504,6 +1559,20 @@ BEGIN
      OR (SELECT prosrc FROM pg_proc WHERE oid = 'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)'::regprocedure)
         NOT LIKE '%mfg_backflush_on_approve_207%' THEN
     RAISE EXCEPTION 'M207_POSTFLIGHT_TRANSITION';
+  END IF;
+  -- Codex P1: every posted manual issue with a stage, product and warehouse is in the ledger exactly once,
+  -- and nothing else was carried.
+  IF EXISTS (SELECT 1 FROM public.material_consumption c
+             WHERE c.consumption_type = 'MANUAL' AND c.status = 'POSTED' AND c.stage_id IS NOT NULL
+               AND c.product_id IS NOT NULL AND c.warehouse_id IS NOT NULL AND c.consumed_quantity > 0
+               AND NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_movements_207 m
+                               WHERE m.material_consumption_id = c.id AND m.kind = 'manual'
+                                 AND m.quantity = c.consumed_quantity AND m.stage_id = c.stage_id))
+     OR EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_movements_207 m
+                JOIN public.material_consumption c ON c.id = m.material_consumption_id
+                WHERE c.consumption_type <> 'MANUAL' OR c.status <> 'POSTED')
+     OR EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_movements_207 WHERE kind <> 'manual') THEN
+    RAISE EXCEPTION 'M207_POSTFLIGHT_BACKFILL';
   END IF;
   IF EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_variance_reasons_207)
      OR EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_policies_207) THEN

@@ -10,9 +10,10 @@
 --      unchanged), an extra manual issue, a return at the ORIGINAL cost after the average moved (C6), a
 --      further record, and a correction UP;
 --   4. X5: a record whose first component has stock and whose second does not: the approval fails, the record
---      stays submitted, and both components' bins, ledger rows and the WIP cost are unchanged;
+--      stays submitted, and both components' bins, ledger rows and the WIP cost are unchanged; posted
+--      consumption outside the issue ledger blocks the automatic issue of its stage (Codex P1);
 --   5. C5: a substitute without an approved link is a surplus of its own; with a link its factor converts it;
---   6. C3 explicit allocation;
+--   6. C3 explicit allocation, released when its record is rejected or withdrawn (Codex P2);
 --   7. C7: an unclassified variance is reported to the 208 gate; the empty reason list blocks classification;
 --      a classification clears it until the next movement;
 --   8. history is append-only.
@@ -507,6 +508,45 @@ END
 $x5$;
 
 -- ---------------------------------------------------------------------
+-- 4b. Codex P1: posted consumption outside the issue ledger (a pre-207 or non-manual row the backfill could
+--     not carry) blocks the automatic issue of the keys it may touch; a row of another stage does not.
+--     Each probe is undone so order B stays as section 4 left it.
+-- ---------------------------------------------------------------------
+DO $x5b$
+DECLARE
+  P1 uuid := '52070207-0000-0000-0000-0000000002a1';
+BEGIN
+  PERFORM pg_temp.eq('4b precondition: nothing unreconciled on B', wardah_internal.mfg_issue_unreconciled_207(
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('b'), '52070207-0000-0000-0000-0000000000e1', ARRAY[P1]), 0);
+  BEGIN
+    INSERT INTO public.material_consumption (org_id, work_order_id, mo_id, item_id, product_id, stage_id, warehouse_id,
+      consumed_quantity, consumption_type, status, total_cost)
+    VALUES ('52070207-0000-0000-0000-0000000000a1', pg_temp.wo('b'), pg_temp.mo('b'), P1, P1, NULL,
+      '52070207-0000-0000-0000-0000000000f1', 1, 'BACKFLUSH', 'POSTED', 1);
+    PERFORM pg_temp.approve('RB', 'MFG_BACKFLUSH_UNRECONCILED_CONSUMPTION');
+    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'PR207_UNDO';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'PR207_UNDO' THEN RAISE; END IF;
+  END;
+  BEGIN
+    INSERT INTO public.material_consumption (org_id, work_order_id, mo_id, item_id, product_id, stage_id, warehouse_id,
+      consumed_quantity, consumption_type, status, total_cost)
+    VALUES ('52070207-0000-0000-0000-0000000000a1', pg_temp.wo('b'), pg_temp.mo('b'), P1, P1,
+      '52070207-0000-0000-0000-0000000000e2', '52070207-0000-0000-0000-0000000000f1', 1, 'BACKFLUSH', 'POSTED', 1);
+    PERFORM pg_temp.approve('RB', 'INSUFFICIENT_UNRESERVED_STOCK');  -- the guard stays silent; X5 decides
+    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'PR207_UNDO';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'PR207_UNDO' THEN RAISE; END IF;
+  END;
+  IF (SELECT status FROM wardah_internal.mfg_production_records_206 WHERE id = pg_temp.id('RB')) <> 'submitted'
+     OR EXISTS (SELECT 1 FROM public.material_consumption WHERE mo_id = pg_temp.mo('b')) THEN
+    RAISE EXCEPTION 'PR207_4B_NOT_UNDONE';
+  END IF;
+  RAISE NOTICE 'PR207_UNRECONCILED_GUARD_OK';
+END
+$x5b$;
+
+-- ---------------------------------------------------------------------
 -- 5. C5 substitutes on order C.
 -- ---------------------------------------------------------------------
 DO $c5$
@@ -619,6 +659,43 @@ BEGIN
   RAISE NOTICE 'PR207_C3_C7_OK';
 END
 $c3c7$;
+
+-- ---------------------------------------------------------------------
+-- 6b. Codex P2: an allocation to a record that is then rejected or withdrawn stops holding the issue.
+--     The allocation rows stay (append-only); the issue can be returned or allocated again.
+-- ---------------------------------------------------------------------
+DO $c6b$
+DECLARE
+  F uuid := '52070207-0000-0000-0000-0000000002f1'; v_net numeric;
+BEGIN
+  v_net := pg_temp.net('d');
+  PERFORM pg_temp.manual('MD3', 'd', F, 4);
+  PERFORM pg_temp.record('RW1', 'd', 100, 0, 120, false);
+  PERFORM pg_temp.pr('issuer', 'allocate all of MD3 to RW1', format('public.rpc_allocate_material_issue_207(%L, %L, %L, 4, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD3'), pg_temp.id('RW1')));
+  PERFORM pg_temp.pr('issuer', 'a live allocation holds the issue', format('public.rpc_return_material_issue_207(%L, %L, 1, ''back'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD3')), 'MFG_ISSUE_RETURN_EXCEEDS_ISSUE');
+  PERFORM pg_temp.pr('approver', 'reject RW1', format('public.rpc_transition_production_entry_206(%L, ''record'', %L, ''reject'', ''wrong shift'')',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RW1')));
+  PERFORM pg_temp.eq('P2 rejected record holds nothing', wardah_internal.mfg_issue_allocated_207(pg_temp.id('MD3')), 0);
+  PERFORM pg_temp.pr('issuer', 'return after the rejection', format('public.rpc_return_material_issue_207(%L, %L, 1, ''back'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD3')));
+  PERFORM pg_temp.record('RW2', 'd', 60, 0, 110, false);
+  PERFORM pg_temp.pr('issuer', 'reallocate to a replacement record', format('public.rpc_allocate_material_issue_207(%L, %L, %L, 3, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD3'), pg_temp.id('RW2')));
+  PERFORM pg_temp.pr('issuer', 'the replacement allocation holds', format('public.rpc_allocate_material_issue_207(%L, %L, %L, 1, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD3'), pg_temp.id('RW2')), 'MFG_ISSUE_ALLOCATION_EXCEEDS_ISSUE');
+  PERFORM pg_temp.pr('recorder', 'withdraw RW2', format('public.rpc_transition_production_entry_206(%L, ''record'', %L, ''withdraw'', ''entered twice'')',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RW2')));
+  PERFORM pg_temp.eq('P2 withdrawn record holds nothing', wardah_internal.mfg_issue_allocated_207(pg_temp.id('MD3')), 0);
+  PERFORM pg_temp.pr('issuer', 'return the rest after the withdrawal', format('public.rpc_return_material_issue_207(%L, %L, 3, ''back'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD3')));
+  PERFORM pg_temp.eq('P2 allocation history kept', (SELECT count(*) FROM wardah_internal.mfg_issue_allocations_207
+    WHERE material_consumption_id = pg_temp.id('MD3')), 2);
+  PERFORM pg_temp.eq('P2 net back where it was', pg_temp.net('d'), v_net);
+  RAISE NOTICE 'PR207_ABANDONED_ALLOCATION_RELEASED_OK';
+END
+$c6b$;
 
 -- ---------------------------------------------------------------------
 -- 7b. The same material on more than one snapshot line (owner review 2026-11-30). The issue balance
