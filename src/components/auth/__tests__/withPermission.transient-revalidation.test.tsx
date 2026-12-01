@@ -125,7 +125,7 @@ describe('withPermission — transient permission revalidation failure (#239)', 
     await waitFor(() => expect(screen.getByText('ليس لديك صلاحية')).toBeInTheDocument());
     expect(screen.queryByText('panel-content')).not.toBeInTheDocument();
     expect(screen.queryByTestId('permission-revalidation-blocker')).not.toBeInTheDocument();
-    expect(unmountCount).toBe(1);
+    await waitFor(() => expect(unmountCount).toBe(1));
   });
 
   it('renders a custom fallback instead of the denial card when one is supplied', async () => {
@@ -203,7 +203,7 @@ describe('PermissionGuard — transient permission revalidation failure (#239)',
     await waitFor(() => expect(screen.getByText('guard-fallback')).toBeInTheDocument());
     expect(screen.queryByText('panel-content')).not.toBeInTheDocument();
     expect(screen.queryByTestId('permission-revalidation-blocker')).not.toBeInTheDocument();
-    expect(unmountCount).toBe(1);
+    await waitFor(() => expect(unmountCount).toBe(1));
   });
 
   it('renders null when access is denied and no fallback is supplied', async () => {

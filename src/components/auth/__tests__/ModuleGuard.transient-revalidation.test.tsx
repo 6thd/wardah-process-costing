@@ -159,7 +159,7 @@ describe('ModuleGuard — transient permission revalidation failure (#239)', () 
     await waitFor(() => expect(screen.getByText('auth.accessDenied')).toBeInTheDocument());
     expect(screen.queryByLabelText('draft-note')).not.toBeInTheDocument();
     expect(screen.queryByTestId('permission-revalidation-blocker')).not.toBeInTheDocument();
-    expect(unmountCount).toBe(1);
+    await waitFor(() => expect(unmountCount).toBe(1));
   });
 
   it('drops preserved old-org content immediately if the identity changes while recovery is blocked', async () => {
@@ -182,7 +182,7 @@ describe('ModuleGuard — transient permission revalidation failure (#239)', () 
     expect(screen.queryByLabelText('draft-note')).not.toBeInTheDocument();
     expect(screen.queryByTestId('permission-revalidation-blocker')).not.toBeInTheDocument();
     expect(screen.getByText('auth.checkingPermissions')).toBeInTheDocument();
-    expect(unmountCount).toBe(1);
+    await waitFor(() => expect(unmountCount).toBe(1));
 
     act(() => {
       pending.resolve(snapshot({ org_id: 'org-b' }));
