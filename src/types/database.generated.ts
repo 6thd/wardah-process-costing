@@ -11020,8 +11020,27 @@ export type Database = {
         Returns: Json
       }
       rpc_accept_invitation: { Args: { p_token: string }; Returns: Json }
+      rpc_add_issue_variance_reason_207: {
+        Args: {
+          p_code: string
+          p_kind: string
+          p_label: string
+          p_org_id: string
+        }
+        Returns: Json
+      }
       rpc_add_mfg_period_calendar_206: {
         Args: { p_effective_from: string; p_org_id: string; p_reason: string }
+        Returns: Json
+      }
+      rpc_allocate_material_issue_207: {
+        Args: {
+          p_consumption_id: string
+          p_idempotency_key: string
+          p_org_id: string
+          p_quantity: number
+          p_record_id: string
+        }
         Returns: Json
       }
       rpc_approve_mfg_cost_policy_draft_205: {
@@ -11079,6 +11098,18 @@ export type Database = {
         }
         Returns: Json
       }
+      rpc_classify_issue_variance_207: {
+        Args: {
+          p_idempotency_key: string
+          p_mo_id: string
+          p_note: string
+          p_org_id: string
+          p_product_id: string
+          p_reason_id: string
+          p_stage_id: string
+        }
+        Returns: Json
+      }
       rpc_close_stage_wip_194: { Args: { p_wip_id: string }; Returns: Json }
       rpc_complete_manufacturing_order: {
         Args: { p_payload: Json }
@@ -11107,6 +11138,17 @@ export type Database = {
           p_product_id: string
           p_quantity: number
           p_uom_id: string
+        }
+        Returns: Json
+      }
+      rpc_correct_production_record_207: {
+        Args: {
+          p_good_quantity: number
+          p_idempotency_key: string
+          p_org_id: string
+          p_reason: string
+          p_record_id: string
+          p_spoiled_quantity: number
         }
         Returns: Json
       }
@@ -11226,6 +11268,10 @@ export type Database = {
       }
       rpc_get_mfg_cost_policy: { Args: { p_org_id: string }; Returns: Json }
       rpc_get_mfg_cost_policy_205: { Args: { p_org_id: string }; Returns: Json }
+      rpc_get_mo_material_issue_207: {
+        Args: { p_mo_id: string; p_org_id: string }
+        Returns: Json
+      }
       rpc_get_mo_production_206: {
         Args: { p_mo_id: string; p_org_id: string }
         Returns: Json
@@ -11473,6 +11519,16 @@ export type Database = {
         }
         Returns: Json
       }
+      rpc_return_material_issue_207: {
+        Args: {
+          p_consumption_id: string
+          p_idempotency_key: string
+          p_org_id: string
+          p_quantity: number
+          p_reason: string
+        }
+        Returns: Json
+      }
       rpc_reverse_manual_journal_entry: {
         Args: {
           p_entry_id: string
@@ -11503,6 +11559,30 @@ export type Database = {
       }
       rpc_set_material_issue_wo_statuses: {
         Args: { p_allowed_statuses: string[]; p_org_id: string }
+        Returns: Json
+      }
+      rpc_set_material_substitute_207: {
+        Args: {
+          p_active: boolean
+          p_effective_from: string
+          p_factor: number
+          p_idempotency_key: string
+          p_org_id: string
+          p_product_id: string
+          p_reason: string
+          p_substitute_product_id: string
+        }
+        Returns: Json
+      }
+      rpc_set_mfg_issue_policy_207: {
+        Args: {
+          p_allocation_mode: string
+          p_backflush_warehouse_id: string
+          p_default_mode: string
+          p_item_modes: Json
+          p_org_id: string
+          p_reason: string
+        }
         Returns: Json
       }
       rpc_set_mfg_late_entry_window_206: {

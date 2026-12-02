@@ -1,0 +1,160 @@
+name: Material Backflush 207 Acceptance
+
+# Owner decision group C (ج1–ج7, 2026-11-30) and the follow-up approvals of X2, X3, X5 and ج4 with a
+# concurrency proof. 207 issues materials automatically when a production record's quantity is approved
+# (per company policy; manual by default), settles cumulatively or by explicit allocation, handles
+# corrections, returns at the original issue cost, approved substitutes, and records shortage/surplus
+# classifications for the later stage-cost approval gate. See sql/migrations/207_material_backflush.sql
+# and docs/db/MATERIAL_BACKFLUSH_207_DESIGN.md.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/207_material_backflush.sql'
+      - 'scripts/ci/fresh-db/acceptance_207_*'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/material-backflush-207-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Automatic material issue, corrections, returns, substitutes and variances (207)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve Baseline pair and the chain before 207
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 207)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          grep -q '^207_material_backflush.sql$' /tmp/chain_order_full.txt
+          sed '/^207_material_backflush.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre_order.txt
+
+      - name: Build fresh database through 206
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_pre207
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report.txt PGDATABASE=wardah_pre207 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre_order.txt
+
+      - name: RED before 207 (the acceptance fails without the migration)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if psql -v ON_ERROR_STOP=1 -d wardah_pre207 \
+               -f scripts/ci/fresh-db/acceptance_207_material_backflush.sql > /tmp/red.out 2>&1; then
+            echo "207 acceptance unexpectedly passed before 207"; exit 1
+          fi
+          grep -q 'mfg_issue_policies_207' /tmp/red.out
+
+      - name: Apply 207 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_pre207 wardah_207
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_207 \
+            -f sql/migrations/207_material_backflush.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_207 \
+               -f sql/migrations/207_material_backflush.sql > /tmp/reapply.out 2>&1; then
+            echo "207 re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M207_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Backfill of manual issues posted before 207 (Codex P1)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_pre207 wardah_207_backfill
+          psql -v ON_ERROR_STOP=1 -q -d wardah_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill_seed.sql 2>&1 | tee /tmp/bf_seed.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_SEEDED' /tmp/bf_seed.out
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_207_backfill \
+            -f sql/migrations/207_material_backflush.sql
+          psql -v ON_ERROR_STOP=1 -d wardah_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill.sql 2>&1 | tee /tmp/bf.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_OK' /tmp/bf.out
+
+      - name: Run Migration 207 acceptance (X2 corrections, X3 default manual, X5 all-or-nothing, ج7)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -d wardah_207 \
+            -f scripts/ci/fresh-db/acceptance_207_material_backflush.sql 2>&1 | tee /tmp/pr207.out
+          grep -q 'MATERIAL_BACKFLUSH_207_ACCEPTANCE_OK' /tmp/pr207.out
+
+      - name: Two sessions, both start orders (ج4 lock order across M207, M192 and the work-order trigger)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_207 wardah_207_conc
+          PGDATABASE=wardah_207_conc bash scripts/ci/fresh-db/acceptance_207_concurrency.sh | tee /tmp/conc.out
+          grep -q 'MATERIAL_BACKFLUSH_207_CONCURRENCY_OK' /tmp/conc.out
+
+      - name: 206 suites unchanged by 207
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_207 reg_206_acceptance
+          psql -v ON_ERROR_STOP=1 -q -d reg_206_acceptance \
+            -f scripts/ci/fresh-db/acceptance_206_production_recording.sql 2>&1 | tee /tmp/pr206.out
+          grep -q 'PRODUCTION_RECORDING_206_ACCEPTANCE_OK' /tmp/pr206.out
+          createdb -T wardah_207 reg_206_conc
+          PGDATABASE=reg_206_conc bash scripts/ci/fresh-db/acceptance_206_concurrency.sh | tee /tmp/conc206.out
+          grep -q 'PRODUCTION_RECORDING_206_CONCURRENCY_OK' /tmp/conc206.out
+
+      - name: Existing suites unchanged by 207
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_200_201_contract_claims.sql \
+                   acceptance_203_stage_wip_mo_lock.sql \
+                   acceptance_204_manufacturing_cost_policies.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_definer_guard_contract.sql; do
+            createdb -T wardah_207 "reg_${f%.sql}"
+            psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "scripts/ci/fresh-db/$f" > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+          done
