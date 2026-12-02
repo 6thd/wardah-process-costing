@@ -221,7 +221,20 @@ ALTER TABLE public.work_orders ENABLE TRIGGER USER;
 
 -- Times. T = the change effective time, two days ago (whole minutes). M = local midnight that starts
 -- the previous month in Riyadh; the calendar starts the month before that.
-SELECT set_config('pr.t', (date_trunc('minute', now()) - interval '2 days')::text, false);
+-- The T-relative fixtures run from T - 30 hours to T + 32 hours, and B6 refuses an execution that
+-- crosses a local month start. So T is two days ago only when that whole range is inside the current
+-- Riyadh month; early in a month T moves to 34 hours before the month start (the range is then
+-- inside the previous month and still in the past). Without this the suite fails on days 1-3.
+SELECT set_config('pr.t', (CASE
+  WHEN date_trunc('minute', now()) - interval '2 days' - interval '30 hours'
+       >= (date_trunc('month', now() AT TIME ZONE 'Asia/Riyadh') AT TIME ZONE 'Asia/Riyadh')
+  THEN date_trunc('minute', now()) - interval '2 days'
+  ELSE (date_trunc('month', now() AT TIME ZONE 'Asia/Riyadh') AT TIME ZONE 'Asia/Riyadh') - interval '34 hours'
+END)::text, false);
+-- The late window used in §6: E ends one day after T, so it is entered up to 4 local days later when T
+-- moved to the previous month.
+SELECT set_config('pr.win', CASE WHEN current_setting('pr.t')::timestamptz >= now() - interval '2 days 1 minute'
+                                 THEN '2' ELSE '5' END, false);
 SELECT set_config('pr.m', ((date_trunc('month', now() AT TIME ZONE 'Asia/Riyadh') - interval '1 month')
                             AT TIME ZONE 'Asia/Riyadh')::text, false);
 SELECT set_config('pr.cal', (date_trunc('month', now() AT TIME ZONE 'Asia/Riyadh') - interval '2 months')::date::text, false);
@@ -479,7 +492,7 @@ SELECT pg_temp.eq('ending at T on snapshot 1', pg_temp.last('snapshot_id'), (SEL
 SELECT pg_temp.rec('record starting at T', 't', '0', 't', '+1 hour', 5);
 SELECT pg_temp.eq('starting at T on snapshot 2', pg_temp.last('snapshot_id'), (SELECT id::text FROM pr_ids WHERE k = 'snap2'));
 SELECT pg_temp.rec('record across T refused', 't', '-1 hour', 't', '+1 hour', 10, 10, 'recorder', 'MFG_PRODUCTION_SPANS_SNAPSHOT_CHANGE');
-SELECT pg_temp.rec('future execution refused', 't', '+2 days', 't', '+3 days', 10, 10, 'recorder', 'MFG_PRODUCTION_EXECUTION_IN_FUTURE');
+SELECT pg_temp.rec('future execution refused', 'd1', '+1 day +1 hour', 'd1', '+1 day +2 hours', 10, 10, 'recorder', 'MFG_PRODUCTION_EXECUTION_IN_FUTURE');
 SELECT pg_temp.rec('to before from refused', 't', '+1 hour', 't', '0', 10, 10, 'recorder', 'MFG_PRODUCTION_EXECUTION_INVALID');
 SELECT pg_temp.rec('operation not in snapshot', 't', '+1 day', 't', '+1 day +1 hour', 10, 30, 'recorder', 'MFG_PRODUCTION_OPERATION_NOT_IN_SNAPSHOT: 30');
 SELECT pg_temp.rec('stage 20 attributed', 't', '+1 day', 't', '+1 day +1 hour', 7, 20);
@@ -536,17 +549,18 @@ SELECT pg_temp.eq('A late approval recorded', pg_temp.last('late_approval'), 'tr
 SELECT pg_temp.tr('approver', 'B entered the day after needs approve_late', 'record', 'recB', 'approve', NULL,
                   'MFG_PRODUCTION_PERMISSION_DENIED: manufacturing.production_records.approve_late');
 
--- B5: a configured window. B ended yesterday, C about two days ago (local dates).
+-- B5: a configured window (2 days, or 5 when T moved to the previous month). B ended yesterday.
 SELECT pg_temp.pr('settings', 'late window 2 days',
-  format('public.rpc_set_mfg_late_entry_window_206(%L, 2, %L)', '52060206-0000-0000-0000-0000000000a1', 'shift sheets within 2 days'), 'OK');
+  format('public.rpc_set_mfg_late_entry_window_206(%L, %s, %L)', '52060206-0000-0000-0000-0000000000a1', current_setting('pr.win'),
+         'shift sheets within the window'), 'OK');
 SELECT pg_temp.eq('settings audited', (SELECT count(*)::text FROM wardah_internal.mfg_recording_settings_audit_206
-  WHERE org_id = '52060206-0000-0000-0000-0000000000a1' AND new_value = '2'::jsonb AND old_value IS NULL), '1');
+  WHERE org_id = '52060206-0000-0000-0000-0000000000a1' AND new_value = to_jsonb(current_setting('pr.win')::integer) AND old_value IS NULL), '1');
 -- The window is captured on the record at entry; B and C were entered with the window unset.
 SELECT pg_temp.eq('B keeps the entry-time window', (SELECT is_late::text || '/' || COALESCE(late_window_days::text, 'unset')
   FROM wardah_internal.mfg_production_records_206 WHERE id = (SELECT id FROM pr_ids WHERE k = 'recB')), 'true/unset');
 SELECT pg_temp.rec('record E within the window', 't', '+1 day', 't', '+1 day +3 hours', 20);
 SELECT pg_temp.keep('recE', 'id');
-SELECT pg_temp.eq('E on time within window', pg_temp.last('is_late') || '/' || pg_temp.last('late_window_days'), 'false/2');
+SELECT pg_temp.eq('E on time within window', pg_temp.last('is_late') || '/' || pg_temp.last('late_window_days'), 'false/' || current_setting('pr.win'));
 SELECT pg_temp.tr('recorder', 'submit E', 'record', 'recE', 'submit', NULL);
 SELECT pg_temp.tr('approver', 'E approved without approve_late', 'record', 'recE', 'approve', NULL);
 SELECT pg_temp.tr('lateappr', 'B approved exceptionally', 'record', 'recB', 'approve', 'entered next day');
@@ -768,6 +782,37 @@ SELECT pg_temp.pr('settings', 'Tokyo version from E would re-date an input: refu
   'MFG_PERIOD_CALENDAR_RECORDS_EXIST');
 ROLLBACK TO SAVEPOINT pr_tz2;
 SELECT pg_temp.eq('org timezone restored', (SELECT timezone FROM public.organizations WHERE id = '52060206-0000-0000-0000-0000000000a1'), 'Asia/Riyadh');
+
+-- Codex review (2026-12-01), B6: the period check takes the calendar in force at the last instant inside
+-- the interval, not at its exclusive end. Fixture (as owner): a calendar version in UTC from PM, the
+-- previous month start (Riyadh is UTC+3, so the version starts at PM 00:00Z = PM 03:00 Riyadh).
+-- MZ = PM 00:00Z. Both the record and the input RPC go through the same attribution.
+SAVEPOINT pr_tz3;
+SELECT set_config('pr.mz', (((current_setting('pr.m')::timestamptz AT TIME ZONE 'Asia/Riyadh')::date)::timestamp
+                            AT TIME ZONE 'UTC')::text, false);
+INSERT INTO wardah_internal.mfg_period_calendars_206 (org_id, version_no, effective_from, timezone, reason, created_by)
+SELECT '52060206-0000-0000-0000-0000000000a1', max(version_no) + 1,
+       (current_setting('pr.m')::timestamptz AT TIME ZONE 'Asia/Riyadh')::date, 'UTC', 'fixture: UTC from PM', gen_random_uuid()
+FROM wardah_internal.mfg_period_calendars_206 WHERE org_id = '52060206-0000-0000-0000-0000000000a1';
+-- [MZ - 4h, MZ): starts PM-1 23:00 Riyadh (previous month) and runs 3 hours into PM under the Riyadh
+-- calendar still in force; the UTC version only starts at MZ. It must be split.
+SELECT pg_temp.rec('record ending at a UTC calendar start spans the Riyadh month end', 'mz', '-4 hours', 'mz', '0', 4, 10,
+                   'recorder', 'MFG_PRODUCTION_SPANS_PERIOD');
+SELECT pg_temp.pr('recorder', 'input ending at a UTC calendar start spans the Riyadh month end',
+  format('public.rpc_record_production_input_206(%L, %L, 10, %L, %L, 4, NULL, %s, %s, NULL, gen_random_uuid())',
+         '52060206-0000-0000-0000-0000000000a1', '52060206-0000-0000-0000-0000000003a1', 'labor_hours', 'run',
+         pg_temp.at('mz', '-4 hours'), pg_temp.at('mz', '0')), 'MFG_PRODUCTION_SPANS_PERIOD');
+-- [MZ - 3h, MZ): wholly in PM under the Riyadh calendar (PM 00:00 to 03:00 local). It is accepted in PM.
+SELECT pg_temp.rec('record wholly in PM before the UTC version', 'mz', '-3 hours', 'mz', '0', 4);
+SELECT pg_temp.eq('its period is PM', pg_temp.last('execution_period_start'),
+  (current_setting('pr.m')::timestamptz AT TIME ZONE 'Asia/Riyadh')::date::text);
+SELECT pg_temp.pr('recorder', 'input wholly in PM before the UTC version',
+  format('public.rpc_record_production_input_206(%L, %L, 10, %L, %L, 3, NULL, %s, %s, NULL, gen_random_uuid())',
+         '52060206-0000-0000-0000-0000000000a1', '52060206-0000-0000-0000-0000000003a1', 'labor_hours', 'run',
+         pg_temp.at('mz', '-3 hours'), pg_temp.at('mz', '0')), 'OK');
+SELECT pg_temp.eq('input period is PM', pg_temp.last('execution_period_start'),
+  (current_setting('pr.m')::timestamptz AT TIME ZONE 'Asia/Riyadh')::date::text);
+ROLLBACK TO SAVEPOINT pr_tz3;
 
 -- ---------------------------------------------------------------------
 -- 9. Idempotency, reads, immutability.
