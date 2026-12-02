@@ -894,9 +894,11 @@ ON CONFLICT (mo_id, stage_id, product_id) DO NOTHING;
 INSERT INTO wardah_internal.mfg_issue_movements_207 (org_id, mo_id, stage_id, key_id, kind, quantity, stock_product_id,
   stock_quantity, equivalence_factor, value, warehouse_id, reservation_id, material_consumption_id, reason,
   posting_date, created_by, created_at)
-SELECT c.org_id, c.mo_id, c.stage_id, k.id, 'manual', c.consumed_quantity, c.product_id, c.consumed_quantity, 1,
-       COALESCE(c.total_cost, 0), c.warehouse_id, c.reservation_id, c.id, 'posted before 207',
-       COALESCE(c.consumption_date, c.created_at, now())::date, c.created_by, COALESCE(c.created_at, now())
+SELECT c.org_id, c.mo_id, c.stage_id, k.id AS key_id, 'manual' AS kind, c.consumed_quantity AS quantity,
+       c.product_id AS stock_product_id, c.consumed_quantity AS stock_quantity, 1 AS equivalence_factor,
+       COALESCE(c.total_cost, 0) AS value, c.warehouse_id, c.reservation_id, c.id AS material_consumption_id,
+       'posted before 207' AS reason, COALESCE(c.consumption_date, c.created_at, now())::date AS posting_date,
+       c.created_by, COALESCE(c.created_at, now()) AS created_at
 FROM public.material_consumption c
 JOIN wardah_internal.mfg_issue_keys_207 k ON k.mo_id = c.mo_id AND k.stage_id = c.stage_id AND k.product_id = c.product_id
 WHERE c.consumption_type = 'MANUAL' AND c.status = 'POSTED' AND c.consumed_quantity > 0 AND c.warehouse_id IS NOT NULL
