@@ -12,6 +12,9 @@
 #           cost becomes a period variance (pending). Approval needs a mapped production-variance account, a classification, a
 #           reason and an explicit approval. Auto-accept is disabled: there is no threshold, 0.01 SAR stays pending like 500.
 #   C7      (M207) a draft saves with an unclassified issue variance; approval is refused until it is classified.
+# Revision 2 (owner review of #340, 2026-12-02): R1-R6 adopted. The period-end count is explicit (zero is a count, absence is not);
+#   stage 1 receives units only through approved start records, so the unit balance is an independent check; the C7 gate is evaluated
+#   at the end of the calculation period (period_issue_gate); a negative category cost is refused (STAGE_COST_NEGATIVE_COST).
 import importlib.util
 import os
 from fractions import Fraction as F
@@ -38,6 +41,11 @@ def resolve_rule(rules, ctx):
 def calculate_draft(spec):
     """spec: units {bwip, received, completed, ewip, spoiled}; groups as stage_wa (amounts in SAR); rules; ctx; scrap_factor_lines (D1).
     Returns a draft: never refuses on D3/D4/C7, those are approval gates. Unit balance and negative units still refuse (as #260)."""
+    if not spec.get("count_approved", True):
+        raise rc.StageCostError("STAGE_COST_PERIOD_COUNT_MISSING")       # R2: absence of a count never means an empty stage
+    for g, gs in spec["groups"].items():
+        if sum(rc.cents(v) for part in ("bwip", "added") for v in gs.get(part, {}).values()) < 0:
+            raise rc.StageCostError(f"STAGE_COST_NEGATIVE_COST: {g}")    # D4 sign: impossible by the input constraints, refused if seen
     u = {k: F(v) for k, v in spec["units"].items()}
     rule, level = resolve_rule(spec.get("rules", []), spec.get("ctx", {}))
     warnings = []
@@ -103,6 +111,19 @@ def approval_gates(draft, state):
         if any(not recs.get(v["category"], {}).get("approved_by") for v in draft["variances"]):
             out.append("STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED")
     return [c for c in GATE_ORDER if c in out]
+
+
+def period_issue_gate(key, period):
+    """C7 at the end of a calculation period (owner review, 2026-12-02). key: records [(period, expected_qty)] of the current approved
+    versions, by execution period; movements [(period, signed_qty)] by the period of the stage WIP log they charged (reversals and returns
+    charge the original log); classifications [(expected, net)] as stored by M207. The variance standing at the end of `period` is
+    (expected up to it, net up to it); it is classified only by a classification of exactly that pair."""
+    exp = sum((F(q) for p, q in key["records"] if p <= period), F(0))
+    net = sum((F(q) for p, q in key["movements"] if p <= period), F(0))
+    if exp == net:
+        return {"expected": exp, "net": net, "state": "none"}
+    ok = (exp, net) in [(F(a), F(b)) for a, b in key["classifications"]]
+    return {"expected": exp, "net": net, "state": "classified" if ok else "unclassified"}
 
 
 def sar(c):
@@ -181,6 +202,34 @@ def examples():
     g3 = approval_gates(a2, {"unclassified_issue_variances": 0, "stale": True})
     assert g1 == ["STAGE_COST_ISSUE_VARIANCE_UNCLASSIFIED"] and g2 == [] and g3 == ["STAGE_COST_DEPENDENCY_STALE"]
     ex["A2"] = {"draft": a2, "gates_unclassified": g1, "gates_classified": g2, "gates_classified_but_stale": g3}
+    # A3 (C7 by period, both directions): November and December of one key, quantities in kg.
+    k1 = {"records": [("2026-11", 40), ("2026-12", 10)], "movements": [("2026-11", 40), ("2026-12", 15)], "classifications": []}
+    k2 = {"records": [("2026-11", 40), ("2026-12", 10)], "movements": [("2026-11", 43), ("2026-12", 12)],
+          "classifications": [(50, 55)]}
+    a3 = {"dec_variance_nov": period_issue_gate(k1, "2026-11"), "dec_variance_dec": period_issue_gate(k1, "2026-12"),
+          "nov_kept_nov": period_issue_gate(k2, "2026-11"), "nov_kept_dec": period_issue_gate(k2, "2026-12")}
+    assert a3["dec_variance_nov"]["state"] == "none" and a3["dec_variance_dec"]["state"] == "unclassified"
+    assert a3["nov_kept_nov"]["state"] == "unclassified" and a3["nov_kept_dec"]["state"] == "classified"
+    ex["A3"] = a3
+    # A4 (D4 sign and R2): -0.01 is refused; a missing count is refused; an explicit zero count with 0.01 is a pending variance.
+    a4 = {}
+    for name, spec in (("negative", {"groups": {"conversion": {"added": {"labor": "-0.01"}, "ewip_pct": 0}}, "count_approved": True}),
+                       ("no_count", {"groups": {"conversion": {"added": {"labor": "0.01"}, "ewip_pct": 0}}, "count_approved": False})):
+        try:
+            calculate_draft({"stage": 2, "units": {"bwip": 0, "received": 0, "completed": 0, "ewip": 0, "spoiled": 0}, "ctx": CTX,
+                             "rules": [], **spec})
+            a4[name] = None
+        except rc.StageCostError as exc:
+            a4[name] = str(exc)
+    assert a4 == {"negative": "STAGE_COST_NEGATIVE_COST: conversion", "no_count": "STAGE_COST_PERIOD_COUNT_MISSING"}
+    ex["A4"] = a4
+    # T1 (R3): E1's 800 completed units, an approved move of 640; 160 stay in the stage-1 layer, traceable.
+    e1 = rc.stage1_p1()
+    lines, left = rc.transfer_from_layers([{"calc": (1, 1, 1), "units": 800, "components": e1["layer"]["components"]}],
+                                          [{"id": "MV-1", "units": 640, "to_stage": 2, "received_period": 1}])
+    moved = sum(lines[0]["components"].values())
+    assert moved + sum(left[0]["components"].values()) == e1["to"] and left[0]["units"] == 160
+    ex["T1"] = {"moved_units": 640, "moved_cents": moved, "held_units": left[0]["units"], "held_cents": sum(left[0]["components"].values())}
     return ex
 
 
@@ -198,4 +247,8 @@ if __name__ == "__main__":
     for s in ex["A1"]["steps"]:
         print("A1", s)
     print("A2", sar(ex["A2"]["draft"]["outputs"]["to"]), sar(ex["A2"]["draft"]["outputs"]["ewip"]), ex["A2"]["gates_unclassified"], ex["A2"]["gates_classified"], ex["A2"]["gates_classified_but_stale"])
+    for k, v in ex["A3"].items():
+        print("A3", k, v["expected"], v["net"], v["state"])
+    print("A4", ex["A4"])
+    print("T1 moved", ex["T1"]["moved_units"], sar(ex["T1"]["moved_cents"]), "held", ex["T1"]["held_units"], sar(ex["T1"]["held_cents"]))
     print("OK")
