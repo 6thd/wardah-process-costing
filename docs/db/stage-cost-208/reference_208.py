@@ -249,6 +249,16 @@ def examples():
                      ("classify Nov (40, 43)", "classified", "unclassified"),
                      ("Nov becomes (40, 44)", "unclassified", "unclassified")]
     ex["A3b"] = steps
+    # A3c (owner review of 96961385): November and December stand at the same pair (40, 43), with no M207 classification. A 208 classification
+    # binds key + period + pair, so classifying November does not classify December; each period needs its own classification.
+    k4 = {"records": [("2026-11", 40)], "movements": [("2026-11", 43), ("2026-12", 2), ("2026-12", -2)], "classifications": []}
+    c_steps = [("before", period_issue_gate(k4, "2026-11"), period_issue_gate(k4, "2026-12"))]
+    classify_period(k4, "2026-11", (40, 43))
+    c_steps.append(("classify Nov (40, 43) via 208", period_issue_gate(k4, "2026-11"), period_issue_gate(k4, "2026-12")))
+    assert [(lbl, (n["expected"], n["net"], n["state"]), (d["expected"], d["net"], d["state"])) for lbl, n, d in c_steps] == [
+        ("before", (40, 43, "unclassified"), (40, 43, "unclassified")),
+        ("classify Nov (40, 43) via 208", (40, 43, "classified"), (40, 43, "unclassified"))]
+    ex["A3c"] = [(lbl, n["state"], d["state"]) for lbl, n, d in c_steps]
     # A4 (D4 sign and R2): -0.01 is refused; a missing count is refused; an explicit zero count with 0.01 is a pending variance.
     a4 = {}
     for name, spec in (("negative", {"groups": {"conversion": {"added": {"labor": "-0.01"}, "ewip_pct": 0}}, "count_approved": True}),
@@ -289,6 +299,8 @@ if __name__ == "__main__":
         print("A3", k, v["expected"], v["net"], v["state"])
     for st in ex["A3b"]:
         print("A3b", st)
+    for st in ex["A3c"]:
+        print("A3c", st)
     print("A4", ex["A4"])
     print("T1 moved", ex["T1"]["moved_units"], sar(ex["T1"]["moved_cents"]), "held", ex["T1"]["held_units"], sar(ex["T1"]["held_cents"]))
     print("OK")
