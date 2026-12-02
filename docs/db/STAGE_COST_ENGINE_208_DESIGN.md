@@ -7,7 +7,7 @@
 [`MANUFACTURING_SETTINGS_260_DESIGN.md`](MANUFACTURING_SETTINGS_260_DESIGN.md) (§4، §7، §9، §11 المرحلة 4)، وتصميم 207
 [`MATERIAL_BACKFLUSH_207_DESIGN.md`](MATERIAL_BACKFLUSH_207_DESIGN.md) (ج7)، وقرارات المجموعة د المعتمدة في 2026-12-02.
 
-**الأرقام:** كلها من `docs/db/stage-cost-208/reference_208.py` (SHA-256 `22ad5782…ae1d5`)، وهو غلاف على الحاسبة المرجعية للعقد
+**الأرقام:** كلها من `docs/db/stage-cost-208/reference_208.py` (SHA-256 `f79b11c8…5b554`)، وهو غلاف على الحاسبة المرجعية للعقد
 (`stage-costing-260/reference_calculator.py`، SHA-256 `72ef1026…e342`، دون تعديل) يضيف قرارات د1–د4 وبوابة ج7. التشغيل:
 `python3 -I docs/db/stage-cost-208/reference_208.py`، ويتحقق بنفسه من كل رقم في هذه الوثيقة.
 

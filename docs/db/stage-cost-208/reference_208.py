@@ -14,7 +14,6 @@
 #   C7      (M207) a draft saves with an unclassified issue variance; approval is refused until it is classified.
 import importlib.util
 import os
-import sys
 from fractions import Fraction as F
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
