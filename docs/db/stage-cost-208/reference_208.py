@@ -15,6 +15,9 @@
 # Revision 2 (owner review of #340, 2026-12-02): R1-R6 adopted. The period-end count is explicit (zero is a count, absence is not);
 #   stage 1 receives units only through approved start records, so the unit balance is an independent check; the C7 gate is evaluated
 #   at the end of the calculation period (period_issue_gate); a negative category cost is refused (STAGE_COST_NEGATIVE_COST).
+# Revision 3 (owner review of e7fb8349): a period-scoped classification path (classify_period): the classifier names the period and the
+#   component and sends the pair they reviewed; the server recomputes the pair at that period's end, refuses a changed pair, and stores
+#   the classification bound to the pair and the period.
 import importlib.util
 import os
 from fractions import Fraction as F
@@ -122,8 +125,23 @@ def period_issue_gate(key, period):
     net = sum((F(q) for p, q in key["movements"] if p <= period), F(0))
     if exp == net:
         return {"expected": exp, "net": net, "state": "none"}
-    ok = (exp, net) in [(F(a), F(b)) for a, b in key["classifications"]]
+    ok = (exp, net) in [(F(a), F(b)) for a, b in key["classifications"]] or \
+        (period, exp, net) in [(p, F(a), F(b)) for p, a, b in key.get("period_classifications", [])]
     return {"expected": exp, "net": net, "state": "classified" if ok else "unclassified"}
+
+
+def classify_period(key, period, reviewed, has_explicit_grant=True):
+    """The 208 period classification path. Refusals mirror the SQL design: no explicit grant, no variance at that period's end, or a pair
+    that changed since the classifier reviewed it (they must review the current pair again)."""
+    if not has_explicit_grant:
+        raise rc.StageCostError("MFG_ISSUE_EXPLICIT_GRANT_REQUIRED")
+    g = period_issue_gate(key, period)
+    if g["state"] == "none":
+        raise rc.StageCostError("MFG_VARIANCE_NONE")
+    if (F(reviewed[0]), F(reviewed[1])) != (g["expected"], g["net"]):
+        raise rc.StageCostError(f"STAGE_COST_ISSUE_VARIANCE_PAIR_CHANGED: {g['expected']}/{g['net']}")
+    key.setdefault("period_classifications", []).append((period, g["expected"], g["net"]))
+    return g
 
 
 def sar(c):
@@ -211,6 +229,26 @@ def examples():
     assert a3["dec_variance_nov"]["state"] == "none" and a3["dec_variance_dec"]["state"] == "unclassified"
     assert a3["nov_kept_nov"]["state"] == "unclassified" and a3["nov_kept_dec"]["state"] == "classified"
     ex["A3"] = a3
+    # A3 continued: December already at (50, 55); the authorized classifier classifies November's (40, 43) through the period path.
+    k3 = {"records": [("2026-11", 40), ("2026-12", 10)], "movements": [("2026-11", 43), ("2026-12", 12)], "classifications": []}
+    steps = [("before", period_issue_gate(k3, "2026-11")["state"], period_issue_gate(k3, "2026-12")["state"])]
+    for label, kwargs in (("admin without explicit grant", {"reviewed": (40, 43), "has_explicit_grant": False}),
+                          ("stale reviewed pair (40, 42)", {"reviewed": (40, 42)})):
+        try:
+            classify_period(k3, "2026-11", **kwargs)
+            steps.append((label, "accepted"))
+        except rc.StageCostError as exc:
+            steps.append((label, str(exc)))
+    classify_period(k3, "2026-11", (40, 43))
+    steps.append(("classify Nov (40, 43)", period_issue_gate(k3, "2026-11")["state"], period_issue_gate(k3, "2026-12")["state"]))
+    k3["movements"].append(("2026-11", 1))          # a later approved change moves November to (40, 44)
+    steps.append(("Nov becomes (40, 44)", period_issue_gate(k3, "2026-11")["state"], period_issue_gate(k3, "2026-12")["state"]))
+    assert steps == [("before", "unclassified", "unclassified"),
+                     ("admin without explicit grant", "MFG_ISSUE_EXPLICIT_GRANT_REQUIRED"),
+                     ("stale reviewed pair (40, 42)", "STAGE_COST_ISSUE_VARIANCE_PAIR_CHANGED: 40/43"),
+                     ("classify Nov (40, 43)", "classified", "unclassified"),
+                     ("Nov becomes (40, 44)", "unclassified", "unclassified")]
+    ex["A3b"] = steps
     # A4 (D4 sign and R2): -0.01 is refused; a missing count is refused; an explicit zero count with 0.01 is a pending variance.
     a4 = {}
     for name, spec in (("negative", {"groups": {"conversion": {"added": {"labor": "-0.01"}, "ewip_pct": 0}}, "count_approved": True}),
@@ -249,6 +287,8 @@ if __name__ == "__main__":
     print("A2", sar(ex["A2"]["draft"]["outputs"]["to"]), sar(ex["A2"]["draft"]["outputs"]["ewip"]), ex["A2"]["gates_unclassified"], ex["A2"]["gates_classified"], ex["A2"]["gates_classified_but_stale"])
     for k, v in ex["A3"].items():
         print("A3", k, v["expected"], v["net"], v["state"])
+    for st in ex["A3b"]:
+        print("A3b", st)
     print("A4", ex["A4"])
     print("T1 moved", ex["T1"]["moved_units"], sar(ex["T1"]["moved_cents"]), "held", ex["T1"]["held_units"], sar(ex["T1"]["held_cents"]))
     print("OK")
