@@ -34,7 +34,7 @@ BEGIN
     'wardah_internal.mfg_issue_policy_audit_207', 'wardah_internal.mfg_issue_keys_207',
     'wardah_internal.mfg_record_corrections_207', 'wardah_internal.mfg_material_substitutes_207',
     'wardah_internal.mfg_issue_movements_207', 'wardah_internal.mfg_issue_allocations_207',
-    'wardah_internal.mfg_issue_variance_reasons_207', 'wardah_internal.mfg_issue_variance_classifications_207',
+    'wardah_internal.mfg_issue_allocation_releases_207', 'wardah_internal.mfg_issue_variance_reasons_207', 'wardah_internal.mfg_issue_variance_classifications_207',
     'wardah_internal.mfg_backflush_results_207'] LOOP
     IF has_table_privilege('authenticated', v_t, 'SELECT') OR has_table_privilege('authenticated', v_t, 'INSERT')
        OR has_table_privilege('anon', v_t, 'SELECT') OR has_table_privilege('service_role', v_t, 'SELECT') THEN
@@ -696,6 +696,199 @@ BEGIN
   RAISE NOTICE 'PR207_ABANDONED_ALLOCATION_RELEASED_OK';
 END
 $c6b$;
+
+-- ---------------------------------------------------------------------
+-- 6c. Codex P2 (downward correction, owner 2026-12-02): an approved correction that lowers the expected of
+--     its chain below what is explicitly allocated releases the excess, once, with an audit row naming the
+--     amount and the correction. Allocate 10, correct to 6: 4 released; a replay by the same key changes
+--     nothing and the allocation stays at 6. Policy is explicit allocation here.
+-- ---------------------------------------------------------------------
+DO $c6c$
+DECLARE
+  F uuid := '52070207-0000-0000-0000-0000000002f1';
+  v jsonb; v_key uuid; v_audit bigint; v_rel record;
+BEGIN
+  PERFORM pg_temp.manual('MD4', 'd', F, 10);
+  PERFORM pg_temp.record('RC1', 'd', 200, 0, 100, false);  -- expected 10, submitted
+  PERFORM pg_temp.pr('issuer', 'allocate all 10 of MD4 to RC1', format('public.rpc_allocate_material_issue_207(%L, %L, %L, 10, gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD4'), pg_temp.id('RC1')));
+  v := pg_temp.approve('RC1');
+  PERFORM pg_temp.eq('6c the allocation covers RC1', jsonb_array_length(v->'backflush'->'issued'), 0);
+  PERFORM pg_temp.eq('6c allocated 10', wardah_internal.mfg_issue_allocated_207(pg_temp.id('MD4')), 10);
+  PERFORM pg_temp.pr('issuer', 'the allocation holds all of MD4', format('public.rpc_return_material_issue_207(%L, %L, 1, ''back'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD4')), 'MFG_ISSUE_RETURN_EXCEEDS_ISSUE');
+  SELECT count(*) INTO v_audit FROM public.audit_logs
+  WHERE org_id = '52070207-0000-0000-0000-0000000000a1' AND action = 'manufacturing.material_issue.allocation_release';
+
+  -- Correct RC1 200 -> 120: expected 6.
+  v := pg_temp.pr('recorder', 'correct RC1 down', format('public.rpc_correct_production_record_207(%L, %L, 120, 0, ''recount'', %L)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RC1'), '52070207-0000-0000-0000-00000000ca06'));
+  INSERT INTO pr_ids VALUES ('RC1v2', (v->>'id')::uuid);
+  PERFORM pg_temp.pr('recorder', 'submit RC1v2', format('public.rpc_transition_production_entry_206(%L, ''record'', %L, ''submit'', NULL)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RC1v2')));
+  PERFORM pg_temp.eq('6c before approval the allocation still holds 10', wardah_internal.mfg_issue_allocated_207(pg_temp.id('MD4')), 10);
+  v := pg_temp.approve('RC1v2');
+  PERFORM pg_temp.eq('6c one release in the result', jsonb_array_length(v->'backflush'->'released'), 1);
+  PERFORM pg_temp.eq('6c released 4', (v->'backflush'->'released'->0->>'quantity')::numeric, 4);
+  PERFORM pg_temp.eq('6c no stock movement for a release', jsonb_array_length(v->'backflush'->'issued')
+    + jsonb_array_length(v->'backflush'->'reversed'), 0);
+  PERFORM pg_temp.eq('6c allocation now 6', wardah_internal.mfg_issue_allocated_207(pg_temp.id('MD4')), 6);
+  v_key := wardah_internal.mfg_issue_key_id_207(pg_temp.mo('d'), '52070207-0000-0000-0000-0000000000e1', F);
+  PERFORM pg_temp.eq('6c chain holds 6', wardah_internal.mfg_issue_root_allocated_207(pg_temp.id('RC1'), v_key), 6);
+  SELECT count(*) AS n, sum(x.quantity) AS q, min(x.correction_record_id::text) AS rec, min(x.allocation_id::text) AS alloc
+  INTO v_rel FROM wardah_internal.mfg_issue_allocation_releases_207 x
+  JOIN wardah_internal.mfg_issue_allocations_207 a ON a.id = x.allocation_id
+  WHERE a.material_consumption_id = pg_temp.id('MD4');
+  IF v_rel.n <> 1 OR v_rel.q <> 4 OR v_rel.rec <> pg_temp.id('RC1v2')::text THEN
+    RAISE EXCEPTION 'PR207_6C_RELEASE_ROW: %', to_jsonb(v_rel);
+  END IF;
+  IF (SELECT count(*) FROM public.audit_logs
+      WHERE org_id = '52070207-0000-0000-0000-0000000000a1' AND action = 'manufacturing.material_issue.allocation_release'
+        AND entity_id = pg_temp.id('MD4')::text AND (new_data->>'quantity')::numeric = 4
+        AND new_data->>'correction_record_id' = pg_temp.id('RC1v2')::text
+        AND new_data->>'original_record_id' = pg_temp.id('RC1')::text
+        AND new_data->>'allocation_id' = v_rel.alloc) <> 1
+     OR (SELECT count(*) FROM public.audit_logs
+         WHERE org_id = '52070207-0000-0000-0000-0000000000a1' AND action = 'manufacturing.material_issue.allocation_release') <> v_audit + 1 THEN
+    RAISE EXCEPTION 'PR207_6C_AUDIT';
+  END IF;
+
+  -- The same request again: the correction replays, a second approval is refused, nothing more is released.
+  v := pg_temp.pr('recorder', 'correction replay', format('public.rpc_correct_production_record_207(%L, %L, 120, 0, ''recount'', %L)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RC1'), '52070207-0000-0000-0000-00000000ca06'));
+  IF NOT (v->>'replayed')::boolean OR (v->>'id')::uuid <> pg_temp.id('RC1v2') THEN RAISE EXCEPTION 'PR207_6C_REPLAY: %', v; END IF;
+  PERFORM pg_temp.approve('RC1v2', 'MFG_PRODUCTION_STATUS_INVALID: approved');
+  PERFORM pg_temp.eq('6c replay: allocation still 6', wardah_internal.mfg_issue_allocated_207(pg_temp.id('MD4')), 6);
+  PERFORM pg_temp.eq('6c replay: one release row', (SELECT count(*) FROM wardah_internal.mfg_issue_allocation_releases_207 x
+    JOIN wardah_internal.mfg_issue_allocations_207 a ON a.id = x.allocation_id WHERE a.material_consumption_id = pg_temp.id('MD4')), 1);
+  PERFORM pg_temp.eq('6c replay: one audit row', (SELECT count(*) FROM public.audit_logs
+    WHERE org_id = '52070207-0000-0000-0000-0000000000a1' AND action = 'manufacturing.material_issue.allocation_release'), v_audit + 1);
+
+  -- The released 4 are free: they can be returned, and no more.
+  PERFORM pg_temp.pr('issuer', 'return the released 4', format('public.rpc_return_material_issue_207(%L, %L, 4, ''surplus after recount'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD4')));
+  PERFORM pg_temp.pr('issuer', 'the 6 still allocated stay held', format('public.rpc_return_material_issue_207(%L, %L, 0.5, ''back'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('MD4')), 'MFG_ISSUE_RETURN_EXCEEDS_ISSUE');
+  -- The read model shows the release.
+  v := pg_temp.pr('approver', 'read releases', format('public.rpc_get_mo_material_issue_207(%L, %L)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.mo('d')));
+  PERFORM pg_temp.eq('6c read model release', jsonb_array_length(v->'allocation_releases'), 1);
+  RAISE NOTICE 'PR207_DOWNWARD_CORRECTION_RELEASE_OK';
+END
+$c6c$;
+
+-- ---------------------------------------------------------------------
+-- 6d. Codex P2 (cross-period WIP, owner 2026-12-02): a reversal or return credits the WIP log that the
+--     original issue charged, not the current period's log. Order X (policy explicit, nothing allocated):
+--     issues in period 1 (log L1), then the period turns (L1 ends yesterday, L2 is today's open log).
+--     With L1 open the credit lands on L1; with L1 closed the request is refused and every balance stays.
+-- ---------------------------------------------------------------------
+DO $c6d$
+DECLARE
+  F uuid := '52070207-0000-0000-0000-0000000002f1';
+  L1 uuid; L2 uuid; v jsonb; c1 numeric; c2 numeric; v_unit numeric; v_val numeric;
+  v_sle bigint; v_bin numeric; v_net numeric; v_n integer;
+BEGIN
+  SELECT id INTO L1 FROM public.stage_wip_log WHERE mo_id = pg_temp.mo('e');
+  PERFORM pg_temp.manual('ME1', 'e', F, 5);
+  v := pg_temp.record('RE1', 'e', 100, 0, 80);
+  PERFORM pg_temp.eq('6d RE1 backflush 5 in period 1', (v->'backflush'->'issued'->0->>'quantity')::numeric, 5);
+  v := pg_temp.record('RE2', 'e', 40, 0, 70);
+  PERFORM pg_temp.eq('6d RE2 backflush 2 in period 1', (v->'backflush'->'issued'->0->>'quantity')::numeric, 2);
+  IF EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_movements_207 WHERE mo_id = pg_temp.mo('e') AND stage_wip_log_id IS DISTINCT FROM L1) THEN
+    RAISE EXCEPTION 'PR207_6D_PERIOD1_LOG';
+  END IF;
+
+  -- The period turns (fixture, as the owner, with the 194 guard paused for the period change only).
+  ALTER TABLE public.stage_wip_log DISABLE TRIGGER zz_guard_stage_wip_write_194;
+  UPDATE public.stage_wip_log SET period_start = CURRENT_DATE - 40, period_end = CURRENT_DATE - 1 WHERE id = L1;
+  ALTER TABLE public.stage_wip_log ENABLE TRIGGER zz_guard_stage_wip_write_194;
+  INSERT INTO public.stage_wip_log (org_id, mo_id, stage_id, period_start, period_end)
+  VALUES ('52070207-0000-0000-0000-0000000000a1', pg_temp.mo('e'), '52070207-0000-0000-0000-0000000000e1', CURRENT_DATE, CURRENT_DATE + 30)
+  RETURNING id INTO L2;
+  SELECT cost_material INTO c1 FROM public.stage_wip_log WHERE id = L1;
+  SELECT COALESCE(cost_material, 0) INTO c2 FROM public.stage_wip_log WHERE id = L2;
+  PERFORM pg_temp.eq('6d L2 starts empty', c2, 0);
+
+  -- Open original. A correction approved in period 2 reverses RE1's backflush on L1 and issues on L2.
+  v := pg_temp.pr('recorder', 'correct RE1 in period 2', format('public.rpc_correct_production_record_207(%L, %L, 60, 0, ''recount'', %L)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RE1'), '52070207-0000-0000-0000-00000000ca07'));
+  INSERT INTO pr_ids VALUES ('RE1v2', (v->>'id')::uuid);
+  PERFORM pg_temp.pr('recorder', 'submit RE1v2', format('public.rpc_transition_production_entry_206(%L, ''record'', %L, ''submit'', NULL)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RE1v2')));
+  v := pg_temp.approve('RE1v2');
+  PERFORM pg_temp.eq('6d reversed 5', (v->'backflush'->'reversed'->0->>'quantity')::numeric, 5);
+  IF (v->'backflush'->'reversed'->0->>'stage_wip_log_id')::uuid <> L1 OR (v->'backflush'->>'stage_wip_log_id')::uuid <> L2 THEN
+    RAISE EXCEPTION 'PR207_6D_REVERSAL_LOG: %', v->'backflush';
+  END IF;
+  PERFORM pg_temp.eq('6d issued 3 in period 2', (v->'backflush'->'issued'->0->>'quantity')::numeric, 3);
+  PERFORM pg_temp.eq('6d L1 credited by the reversal', (SELECT cost_material FROM public.stage_wip_log WHERE id = L1),
+    c1 - (v->'backflush'->'reversed'->0->>'value')::numeric);
+  PERFORM pg_temp.eq('6d L2 charged with the new issue only', (SELECT cost_material FROM public.stage_wip_log WHERE id = L2),
+    (v->'backflush'->'issued'->0->>'value')::numeric);
+
+  -- A return in period 2 of a period-1 manual issue credits L1 at the issue's own cost; L2 is untouched.
+  SELECT cost_material INTO c1 FROM public.stage_wip_log WHERE id = L1;
+  SELECT cost_material INTO c2 FROM public.stage_wip_log WHERE id = L2;
+  v_unit := (SELECT total_cost / consumed_quantity FROM public.material_consumption WHERE id = pg_temp.id('ME1'));
+  v := pg_temp.pr('issuer', 'return 2 of ME1 in period 2', format('public.rpc_return_material_issue_207(%L, %L, 2, ''over-issued'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('ME1')));
+  v_val := 2 * v_unit;
+  IF (v->>'stage_wip_log_id')::uuid <> L1 THEN RAISE EXCEPTION 'PR207_6D_RETURN_LOG: %', v; END IF;
+  PERFORM pg_temp.eq('6d L1 credited by the return', (SELECT cost_material FROM public.stage_wip_log WHERE id = L1), c1 - v_val);
+  PERFORM pg_temp.eq('6d L2 untouched by the return', (SELECT cost_material FROM public.stage_wip_log WHERE id = L2), c2);
+
+  -- Each period's balance is the signed sum of the ledger rows that name its log.
+  SELECT count(*) INTO v_n FROM public.stage_wip_log w
+  WHERE w.id IN (L1, L2) AND w.cost_material IS DISTINCT FROM (
+    SELECT COALESCE(sum(CASE WHEN m.kind IN ('manual','backflush') THEN m.value ELSE -m.value END), 0)
+    FROM wardah_internal.mfg_issue_movements_207 m WHERE m.stage_wip_log_id = w.id);
+  PERFORM pg_temp.eq('6d each period balances to its ledger', v_n, 0);
+
+  -- Closed original (fixture, as the 194 close would set it). The correction of RE2 and a return of ME1
+  -- both need L1: refused with a clear code, and nothing moves.
+  ALTER TABLE public.stage_wip_log DISABLE TRIGGER zz_guard_stage_wip_write_194;
+  UPDATE public.stage_wip_log SET is_closed = true, closed_at = now() WHERE id = L1;
+  ALTER TABLE public.stage_wip_log ENABLE TRIGGER zz_guard_stage_wip_write_194;
+  SELECT cost_material INTO c1 FROM public.stage_wip_log WHERE id = L1;
+  SELECT cost_material INTO c2 FROM public.stage_wip_log WHERE id = L2;
+  v_sle := pg_temp.sle(); v_bin := pg_temp.bin(F); v_net := pg_temp.net('e');
+  v := pg_temp.pr('recorder', 'correct RE2 after L1 closed', format('public.rpc_correct_production_record_207(%L, %L, 20, 0, ''recount'', %L)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RE2'), '52070207-0000-0000-0000-00000000ca08'));
+  INSERT INTO pr_ids VALUES ('RE2v2', (v->>'id')::uuid);
+  PERFORM pg_temp.pr('recorder', 'submit RE2v2', format('public.rpc_transition_production_entry_206(%L, ''record'', %L, ''submit'', NULL)',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('RE2v2')));
+  PERFORM pg_temp.approve('RE2v2', 'MFG_ISSUE_ORIGINAL_WIP_CLOSED: ' || L1::text);
+  PERFORM pg_temp.pr('issuer', 'return of ME1 after L1 closed', format('public.rpc_return_material_issue_207(%L, %L, 1, ''back'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('ME1')), 'MFG_ISSUE_ORIGINAL_WIP_CLOSED: ' || L1::text);
+  PERFORM pg_temp.eq('6d closed: L1 unchanged', (SELECT cost_material FROM public.stage_wip_log WHERE id = L1), c1);
+  PERFORM pg_temp.eq('6d closed: L2 unchanged', (SELECT cost_material FROM public.stage_wip_log WHERE id = L2), c2);
+  PERFORM pg_temp.eq('6d closed: no stock row', pg_temp.sle(), v_sle);
+  PERFORM pg_temp.eq('6d closed: bin unchanged', pg_temp.bin(F), v_bin);
+  PERFORM pg_temp.eq('6d closed: net unchanged', pg_temp.net('e'), v_net);
+  IF (SELECT status FROM wardah_internal.mfg_production_records_206 WHERE id = pg_temp.id('RE2v2')) <> 'submitted'
+     OR EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_movements_207 x JOIN wardah_internal.mfg_issue_movements_207 m
+                ON m.id = x.reverses_movement_id WHERE m.record_id = pg_temp.id('RE2')) THEN
+    RAISE EXCEPTION 'PR207_6D_CLOSED_NOT_ALL_OR_NOTHING';
+  END IF;
+
+  -- An issue of period 2 stays returnable while its own log is open.
+  PERFORM pg_temp.manual('ME2', 'e', F, 2);
+  IF (SELECT stage_wip_log_id FROM wardah_internal.mfg_issue_movements_207
+      WHERE material_consumption_id = pg_temp.id('ME2') AND kind = 'manual') <> L2 THEN
+    RAISE EXCEPTION 'PR207_6D_PERIOD2_CAPTURE';
+  END IF;
+  v := pg_temp.pr('issuer', 'return of a period-2 issue', format('public.rpc_return_material_issue_207(%L, %L, 1, ''back'', gen_random_uuid())',
+    '52070207-0000-0000-0000-0000000000a1', pg_temp.id('ME2')));
+  IF (v->>'stage_wip_log_id')::uuid <> L2 THEN RAISE EXCEPTION 'PR207_6D_PERIOD2_RETURN'; END IF;
+  SELECT count(*) INTO v_n FROM public.stage_wip_log w
+  WHERE w.id IN (L1, L2) AND w.cost_material IS DISTINCT FROM (
+    SELECT COALESCE(sum(CASE WHEN m.kind IN ('manual','backflush') THEN m.value ELSE -m.value END), 0)
+    FROM wardah_internal.mfg_issue_movements_207 m WHERE m.stage_wip_log_id = w.id);
+  PERFORM pg_temp.eq('6d each period still balances to its ledger', v_n, 0);
+  RAISE NOTICE 'PR207_CROSS_PERIOD_WIP_OK';
+END
+$c6d$;
 
 -- ---------------------------------------------------------------------
 -- 7b. The same material on more than one snapshot line (owner review 2026-11-30). The issue balance

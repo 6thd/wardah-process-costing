@@ -1,8 +1,9 @@
 -- Seed for the Migration 207 backfill acceptance (Codex P1). Runs on a fresh database through 206, BEFORE
 -- 207, as the table owner, and is COMMITTED so 207 sees it. It stands in for consumption that was posted in
 -- Production through M192 (or earlier paths) before 207 existed:
---   K1 (…0501) MANUAL, POSTED, with stage, product and warehouse     -> carried into the 207 ledger (2.5 kg, 5.00)
---   K2 (…0502) MANUAL, POSTED, same key, a second issue               -> carried, same key (1.5 kg, 3.00)
+--   K1 (…0501) MANUAL, POSTED, with stage, product and warehouse     -> carried into the 207 ledger (2.5 kg, 5.00),
+--                                                                         naming WIP log …0701 (its posting period)
+--   K2 (…0502) MANUAL, POSTED, same key, a second issue               -> carried, same key (1.5 kg, 3.00), log …0702
 --   K3 (…0503) BACKFLUSH-typed, POSTED, no stage (a pre-192 row)       -> not carried; blocks backflush of its order
 --   K4 (…0504) MANUAL, PENDING                                         -> not carried (never moved stock)
 --   K5 (…0505) MANUAL, REVERSED                                        -> not carried
@@ -37,16 +38,22 @@ SELECT ('52070207-bf00-0000-0000-0000000004' || substr(m.id::text, 35, 2))::uuid
        m.order_number || '-WO10', 10, 'Extrude', m.quantity, 'IN_PROGRESS'
 FROM public.manufacturing_orders m WHERE m.org_id = '52070207-bf00-0000-0000-0000000000a1';
 ALTER TABLE public.work_orders ENABLE TRIGGER USER;
+-- Two WIP periods of order A (Codex P2, cross-period): K1 was posted in the first, K2 in the second.
+INSERT INTO public.stage_wip_log (id, org_id, mo_id, stage_id, period_start, period_end) VALUES
+  ('52070207-bf00-0000-0000-000000000701', '52070207-bf00-0000-0000-0000000000a1', '52070207-bf00-0000-0000-0000000003a1',
+   '52070207-bf00-0000-0000-0000000000e1', CURRENT_DATE - 10, CURRENT_DATE - 3),
+  ('52070207-bf00-0000-0000-000000000702', '52070207-bf00-0000-0000-0000000000a1', '52070207-bf00-0000-0000-0000000003a1',
+   '52070207-bf00-0000-0000-0000000000e1', CURRENT_DATE - 2, CURRENT_DATE + 5);
 INSERT INTO public.material_consumption (id, org_id, work_order_id, mo_id, item_id, product_id, stage_id, warehouse_id,
   consumed_quantity, unit_cost, total_cost, consumption_type, status, consumption_date, created_by) VALUES
   ('52070207-bf00-0000-0000-000000000501', '52070207-bf00-0000-0000-0000000000a1', '52070207-bf00-0000-0000-0000000004a1',
    '52070207-bf00-0000-0000-0000000003a1', '52070207-bf00-0000-0000-0000000002f1', '52070207-bf00-0000-0000-0000000002f1',
    '52070207-bf00-0000-0000-0000000000e1', '52070207-bf00-0000-0000-0000000000f1', 2.5, 2, 5, 'MANUAL', 'POSTED',
-   now() - interval '3 days', '52070207-bf00-0000-0000-000000000a05'),
+   (CURRENT_DATE - 3)::timestamptz + interval '10 hours', '52070207-bf00-0000-0000-000000000a05'),
   ('52070207-bf00-0000-0000-000000000502', '52070207-bf00-0000-0000-0000000000a1', '52070207-bf00-0000-0000-0000000004a1',
    '52070207-bf00-0000-0000-0000000003a1', '52070207-bf00-0000-0000-0000000002f1', '52070207-bf00-0000-0000-0000000002f1',
    '52070207-bf00-0000-0000-0000000000e1', '52070207-bf00-0000-0000-0000000000f1', 1.5, 2, 3, 'MANUAL', 'POSTED',
-   now() - interval '2 days', '52070207-bf00-0000-0000-000000000a05'),
+   (CURRENT_DATE - 2)::timestamptz + interval '10 hours', '52070207-bf00-0000-0000-000000000a05'),
   ('52070207-bf00-0000-0000-000000000503', '52070207-bf00-0000-0000-0000000000a1', '52070207-bf00-0000-0000-0000000004b1',
    '52070207-bf00-0000-0000-0000000003b1', '52070207-bf00-0000-0000-0000000002f1', '52070207-bf00-0000-0000-0000000002f1',
    NULL, '52070207-bf00-0000-0000-0000000000f1', 4, 2, 8, 'BACKFLUSH', 'POSTED',

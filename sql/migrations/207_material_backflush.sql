@@ -258,6 +258,21 @@ CREATE TABLE wardah_internal.mfg_issue_allocations_207 (
   idempotency_key uuid NOT NULL,
   UNIQUE (org_id, idempotency_key)
 );
+-- Codex P2 (downward correction): the part of an allocation released when an approved correction lowers the
+-- chain's expected below what is allocated to it. Written only inside that correction's approval, once per
+-- allocation and correction; the allocation row itself never changes.
+CREATE TABLE wardah_internal.mfg_issue_allocation_releases_207 (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id uuid NOT NULL,
+  mo_id uuid NOT NULL REFERENCES public.manufacturing_orders(id) ON DELETE RESTRICT,
+  allocation_id uuid NOT NULL REFERENCES wardah_internal.mfg_issue_allocations_207(id) ON DELETE RESTRICT,
+  correction_record_id uuid NOT NULL REFERENCES wardah_internal.mfg_production_records_206(id) ON DELETE RESTRICT,
+  quantity numeric NOT NULL CHECK (quantity > 0),
+  created_by uuid,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (allocation_id, correction_record_id)
+);
+CREATE INDEX mfg_issue_allocation_releases_207_allocation ON wardah_internal.mfg_issue_allocation_releases_207 (allocation_id);
 
 -- C7: the company's reason list. 207 seeds NONE (open pending factory confirmation).
 CREATE TABLE wardah_internal.mfg_issue_variance_reasons_207 (
@@ -299,6 +314,7 @@ REVOKE ALL ON wardah_internal.mfg_issue_policies_207, wardah_internal.mfg_issue_
   wardah_internal.mfg_issue_policy_audit_207, wardah_internal.mfg_issue_keys_207,
   wardah_internal.mfg_record_corrections_207, wardah_internal.mfg_material_substitutes_207,
   wardah_internal.mfg_issue_movements_207, wardah_internal.mfg_issue_allocations_207,
+  wardah_internal.mfg_issue_allocation_releases_207,
   wardah_internal.mfg_issue_variance_reasons_207, wardah_internal.mfg_issue_variance_classifications_207,
   wardah_internal.mfg_backflush_results_207
   FROM PUBLIC, anon, authenticated, service_role;
@@ -323,6 +339,8 @@ FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_issue_append_only_207();
 CREATE TRIGGER mfg_issue_movements_207_immutable BEFORE UPDATE OR DELETE ON wardah_internal.mfg_issue_movements_207
 FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_issue_append_only_207();
 CREATE TRIGGER mfg_issue_allocations_207_immutable BEFORE UPDATE OR DELETE ON wardah_internal.mfg_issue_allocations_207
+FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_issue_append_only_207();
+CREATE TRIGGER mfg_issue_allocation_releases_207_immutable BEFORE UPDATE OR DELETE ON wardah_internal.mfg_issue_allocation_releases_207
 FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_issue_append_only_207();
 CREATE TRIGGER mfg_issue_variance_reasons_207_immutable BEFORE UPDATE OR DELETE ON wardah_internal.mfg_issue_variance_reasons_207
 FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_issue_append_only_207();
@@ -485,14 +503,29 @@ $fn$;
 
 -- Codex P2: the part of a manual issue held by explicit allocations that are still live. An allocation
 -- whose chain root was withdrawn or rejected can never be approved (a correction needs an approved
--- original), so it no longer holds the material; the row stays as written.
+-- original), so it no longer holds the material; the row stays as written. The part released by an approved
+-- downward correction (mfg_issue_allocation_releases_207) no longer holds it either.
+CREATE FUNCTION wardah_internal.mfg_issue_allocation_live_207(p_allocation uuid)
+RETURNS numeric LANGUAGE sql STABLE SET search_path = ''
+AS $fn$
+  SELECT a.quantity - COALESCE((SELECT sum(x.quantity) FROM wardah_internal.mfg_issue_allocation_releases_207 x
+                                WHERE x.allocation_id = a.id), 0)
+  FROM wardah_internal.mfg_issue_allocations_207 a WHERE a.id = p_allocation;
+$fn$;
 CREATE FUNCTION wardah_internal.mfg_issue_allocated_207(p_consumption uuid)
 RETURNS numeric LANGUAGE sql STABLE SET search_path = ''
 AS $fn$
-  SELECT COALESCE(sum(a.quantity), 0)
+  SELECT COALESCE(sum(wardah_internal.mfg_issue_allocation_live_207(a.id)), 0)
   FROM wardah_internal.mfg_issue_allocations_207 a
   JOIN wardah_internal.mfg_production_records_206 r ON r.id = a.root_record_id
   WHERE a.material_consumption_id = p_consumption AND r.status NOT IN ('withdrawn','rejected');
+$fn$;
+-- What a correction chain (by its root) still holds of one key.
+CREATE FUNCTION wardah_internal.mfg_issue_root_allocated_207(p_root uuid, p_key uuid)
+RETURNS numeric LANGUAGE sql STABLE SET search_path = ''
+AS $fn$
+  SELECT COALESCE(sum(wardah_internal.mfg_issue_allocation_live_207(a.id)), 0)
+  FROM wardah_internal.mfg_issue_allocations_207 a WHERE a.root_record_id = p_root AND a.key_id = p_key;
 $fn$;
 
 -- Codex P1: posted consumption of an order that is not in the issue ledger and could belong to the given
@@ -562,25 +595,68 @@ AS $fn$
 $fn$;
 
 -- The one open WIP log of the stage for today, locked (as M192/M195).
-CREATE FUNCTION wardah_internal.mfg_issue_lock_wip_207(p_org uuid, p_mo uuid, p_stage uuid)
+-- The stage WIP logs a write touches, locked together in id order (one lock step, after the order row):
+--   * the open log of the current period, which receives new issues (unless p_need_current is false);
+--   * p_originals: the logs that bore the issues being reversed or returned (Codex P2, cross-period). A
+--     reversal or return credits the log that was charged, never the current period's log, so a log is
+--     never credited more than it was charged. An original log that is closed, or that cannot be named,
+--     refuses the whole write; nothing is moved.
+CREATE FUNCTION wardah_internal.mfg_issue_lock_wip_207(p_org uuid, p_mo uuid, p_stage uuid,
+                                                       p_originals uuid[] DEFAULT '{}'::uuid[],
+                                                       p_need_current boolean DEFAULT true)
 RETURNS uuid LANGUAGE plpgsql VOLATILE SET search_path = ''
 AS $fn$
 DECLARE
   v_n integer;
   v_id uuid;
+  v_orig uuid[];
+  v_w record;
+  v_found integer := 0;
 BEGIN
-  SELECT count(*) INTO v_n FROM public.stage_wip_log
-  WHERE org_id = p_org AND mo_id = p_mo AND stage_id = p_stage AND COALESCE(is_closed, false) = false
-    AND CURRENT_DATE BETWEEN period_start AND period_end;
-  IF v_n > 1 THEN
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'AMBIGUOUS_OPEN_STAGE_WIP_LOG';
+  IF array_position(p_originals, NULL) IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_ISSUE_ORIGINAL_WIP_UNKNOWN',
+      HINT = 'The stage WIP log charged by the original issue is not recorded; nothing was moved.';
   END IF;
-  SELECT id INTO v_id FROM public.stage_wip_log
-  WHERE org_id = p_org AND mo_id = p_mo AND stage_id = p_stage AND COALESCE(is_closed, false) = false
-    AND CURRENT_DATE BETWEEN period_start AND period_end
-  FOR UPDATE;
-  IF NOT FOUND THEN
-    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'OPEN_STAGE_WIP_LOG_NOT_FOUND';
+  v_orig := ARRAY(SELECT DISTINCT u FROM unnest(p_originals) u ORDER BY u);
+  IF p_need_current THEN
+    SELECT count(*) INTO v_n FROM public.stage_wip_log
+    WHERE org_id = p_org AND mo_id = p_mo AND stage_id = p_stage AND COALESCE(is_closed, false) = false
+      AND CURRENT_DATE BETWEEN period_start AND period_end;
+    IF v_n > 1 THEN
+      RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'AMBIGUOUS_OPEN_STAGE_WIP_LOG';
+    END IF;
+    SELECT id INTO v_id FROM public.stage_wip_log
+    WHERE org_id = p_org AND mo_id = p_mo AND stage_id = p_stage AND COALESCE(is_closed, false) = false
+      AND CURRENT_DATE BETWEEN period_start AND period_end;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'OPEN_STAGE_WIP_LOG_NOT_FOUND';
+    END IF;
+  END IF;
+  FOR v_w IN
+    SELECT w.id, w.org_id, w.mo_id, w.stage_id, COALESCE(w.is_closed, false) AS is_closed
+    FROM public.stage_wip_log w
+    WHERE w.id = v_id OR w.id = ANY(v_orig)
+    ORDER BY w.id
+    FOR UPDATE
+  LOOP
+    IF v_w.id = v_id AND v_w.is_closed THEN
+      RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'OPEN_STAGE_WIP_LOG_NOT_FOUND';
+    END IF;
+    IF v_w.id = ANY(v_orig) THEN
+      IF (v_w.org_id, v_w.mo_id, v_w.stage_id) IS DISTINCT FROM (p_org, p_mo, p_stage) THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_ISSUE_ORIGINAL_WIP_UNKNOWN',
+          HINT = 'The recorded stage WIP log belongs to another order or stage; nothing was moved.';
+      END IF;
+      IF v_w.is_closed THEN
+        RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_ISSUE_ORIGINAL_WIP_CLOSED: ' || v_w.id::text,
+          HINT = 'The issue was charged to a stage WIP period that is now closed; nothing was moved.';
+      END IF;
+      v_found := v_found + 1;
+    END IF;
+  END LOOP;
+  IF v_found <> cardinality(v_orig) THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_ISSUE_ORIGINAL_WIP_UNKNOWN',
+      HINT = 'The stage WIP log charged by the original issue no longer exists; nothing was moved.';
   END IF;
   RETURN v_id;
 END
@@ -647,6 +723,10 @@ DECLARE
   v_reversed jsonb := '[]'::jsonb;
   v_result jsonb;
   v_null_line boolean;
+  v_k record;
+  v_a record;
+  v_released jsonb := '[]'::jsonb;
+  v_orig_wips uuid[] := '{}'::uuid[];
 BEGIN
   SELECT * INTO v_r FROM wardah_internal.mfg_production_records_206 WHERE id = p_record AND org_id = p_org;
   IF NOT FOUND OR v_r.status <> 'approved' THEN
@@ -666,6 +746,48 @@ BEGIN
     END IF;
   END IF;
   v_root := wardah_internal.mfg_record_root_207(p_record);
+
+  -- Codex P2 (downward correction): when the approved correction expects less of a component than its chain
+  -- holds by explicit allocation, the excess is released here, once, newest allocation first, with an audit
+  -- row per release. The order row is held FOR UPDATE, which serializes this with allocation and return.
+  -- Released material is free again for return, reallocation and settlement; nothing moves in stock or WIP.
+  IF v_orig IS NOT NULL THEN
+    FOR v_k IN
+      SELECT k.id, k.product_id,
+             wardah_internal.mfg_issue_root_allocated_207(v_root, k.id)
+             - wardah_internal.mfg_issue_record_expected_207(p_record, k.product_id) AS excess
+      FROM wardah_internal.mfg_issue_keys_207 k
+      WHERE k.id IN (SELECT a.key_id FROM wardah_internal.mfg_issue_allocations_207 a WHERE a.root_record_id = v_root)
+      ORDER BY k.id
+    LOOP
+      CONTINUE WHEN v_k.excess <= 0;
+      v_left := v_k.excess;
+      FOR v_a IN
+        SELECT a.id, a.material_consumption_id, wardah_internal.mfg_issue_allocation_live_207(a.id) AS live
+        FROM wardah_internal.mfg_issue_allocations_207 a
+        WHERE a.root_record_id = v_root AND a.key_id = v_k.id
+        ORDER BY a.created_at DESC, a.id DESC
+      LOOP
+        EXIT WHEN v_left <= 0;
+        CONTINUE WHEN v_a.live <= 0;
+        v_take := LEAST(v_left, v_a.live);
+        INSERT INTO wardah_internal.mfg_issue_allocation_releases_207 (org_id, mo_id, allocation_id, correction_record_id,
+          quantity, created_by)
+        VALUES (p_org, v_r.mo_id, v_a.id, p_record, v_take, auth.uid())
+        RETURNING id INTO v_id;
+        INSERT INTO public.audit_logs(org_id, user_id, action, entity_type, entity_id, new_data, metadata)
+        VALUES (p_org, auth.uid(), 'manufacturing.material_issue.allocation_release', 'material_consumption',
+                v_a.material_consumption_id::text,
+                jsonb_build_object('release_id', v_id, 'allocation_id', v_a.id, 'quantity', v_take,
+                                   'correction_record_id', p_record, 'original_record_id', v_orig, 'root_record_id', v_root,
+                                   'product_id', v_k.product_id),
+                jsonb_build_object('source', 'mfg_backflush_on_approve_207', 'migration', 207));
+        v_released := v_released || jsonb_build_object('release_id', v_id, 'allocation_id', v_a.id,
+          'material_consumption_id', v_a.material_consumption_id, 'product_id', v_k.product_id, 'quantity', v_take);
+        v_left := v_left - v_take;
+      END LOOP;
+    END LOOP;
+  END IF;
 
   SELECT * INTO v_policy FROM wardah_internal.mfg_issue_policies_207 WHERE org_id = p_org FOR SHARE;
   IF FOUND THEN
@@ -700,7 +822,7 @@ BEGIN
 
   IF cardinality(v_bf) = 0 AND cardinality(v_rev) = 0 THEN
     v_result := jsonb_build_object('record_id', p_record, 'mode', 'manual', 'issued', '[]'::jsonb,
-                                   'reversed', '[]'::jsonb, 'stock_movements', 0);
+                                   'reversed', '[]'::jsonb, 'released', v_released, 'stock_movements', 0);
     INSERT INTO wardah_internal.mfg_backflush_results_207 (record_id, org_id, result) VALUES (p_record, p_org, v_result);
     RETURN v_result;
   END IF;
@@ -715,7 +837,14 @@ BEGIN
                AND COALESCE(v_wo.status::text = ANY(v_wo_policy.allowed_statuses), false);
   END IF;
 
-  v_wip := wardah_internal.mfg_issue_lock_wip_207(p_org, v_r.mo_id, v_r.stage_id);
+  -- The current log receives new issues; each reversal credits the log its backflush charged (Codex P2).
+  IF v_orig IS NOT NULL THEN
+    v_orig_wips := ARRAY(SELECT DISTINCT m.stage_wip_log_id FROM wardah_internal.mfg_issue_movements_207 m
+                         WHERE m.record_id = v_orig AND m.kind = 'backflush'
+                           AND NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_movements_207 x
+                                           WHERE x.reverses_movement_id = m.id));
+  END IF;
+  v_wip := wardah_internal.mfg_issue_lock_wip_207(p_org, v_r.mo_id, v_r.stage_id, v_orig_wips);
   PERFORM wardah_internal.mfg_issue_lock_keys_207(p_org, v_r.mo_id, v_r.stage_id, v_all);
   PERFORM 1 FROM public.material_reservations WHERE org_id = p_org AND mo_id = v_r.mo_id ORDER BY id FOR NO KEY UPDATE;
   PERFORM public.wardah_lock_products_for_stock_write(p_org, v_all);
@@ -738,13 +867,14 @@ BEGIN
       reverses_movement_id, stage_wip_log_id, stock_result, posting_date, created_by)
     VALUES (v_id, p_org, v_r.mo_id, v_r.stage_id, v_m.key_id, 'backflush_reversal', v_m.quantity,
       v_m.stock_product_id, v_m.stock_quantity, v_m.equivalence_factor, v_m.value, v_m.warehouse_id, v_m.reservation_id,
-      p_record, v_m.id, v_wip, v_stock, CURRENT_DATE, auth.uid());
-    PERFORM wardah_internal.mfg_issue_wip_add_207(v_wip, -v_m.value);
+      p_record, v_m.id, v_m.stage_wip_log_id, v_stock, CURRENT_DATE, auth.uid());
+    PERFORM wardah_internal.mfg_issue_wip_add_207(v_m.stage_wip_log_id, -v_m.value);
     IF v_m.reservation_id IS NOT NULL THEN
       PERFORM wardah_internal.mfg_issue_credit_reservation_207(v_m.reservation_id, v_m.stock_quantity);
     END IF;
     v_reversed := v_reversed || jsonb_build_object('movement_id', v_id, 'reverses', v_m.id,
-      'product_id', v_m.stock_product_id, 'quantity', v_m.quantity, 'value', v_m.value);
+      'product_id', v_m.stock_product_id, 'quantity', v_m.quantity, 'value', v_m.value,
+      'stage_wip_log_id', v_m.stage_wip_log_id);
   END LOOP;
 
   -- 2. The new issue per backflush component (C3).
@@ -752,8 +882,7 @@ BEGIN
     v_key := wardah_internal.mfg_issue_key_id_207(v_r.mo_id, v_r.stage_id, v_p);
     IF v_alloc_mode = 'explicit' THEN
       v_target := wardah_internal.mfg_issue_record_expected_207(p_record, v_p)
-                  - COALESCE((SELECT sum(a.quantity) FROM wardah_internal.mfg_issue_allocations_207 a
-                              WHERE a.root_record_id = v_root AND a.key_id = v_key), 0);
+                  - wardah_internal.mfg_issue_root_allocated_207(v_root, v_key);
     ELSE
       v_target := wardah_internal.mfg_issue_expected_207(v_r.mo_id, v_r.stage_id, v_p)
                   - wardah_internal.mfg_issue_net_207(v_key);
@@ -813,6 +942,7 @@ BEGIN
 
   v_result := jsonb_build_object('record_id', p_record, 'mode', 'backflush', 'allocation_mode', v_alloc_mode,
     'replaces_record_id', v_orig, 'stage_wip_log_id', v_wip, 'issued', v_issued, 'reversed', v_reversed,
+    'released', v_released,
     'stock_movements', jsonb_array_length(v_issued) + jsonb_array_length(v_reversed));
   INSERT INTO wardah_internal.mfg_backflush_results_207 (record_id, org_id, result) VALUES (p_record, p_org, v_result);
   RETURN v_result;
@@ -852,9 +982,15 @@ DECLARE
   v_factor numeric := 1;
   v_sub uuid;
   v_key uuid;
+  v_wip uuid;
   s record;
 BEGIN
   PERFORM 1 FROM public.manufacturing_orders WHERE id = NEW.mo_id FOR UPDATE;
+  -- Codex P2 (cross-period): the log M192 charges in this same transaction (the one open log of the current
+  -- period, already locked by M192), so a later return credits it and not a later period's log.
+  SELECT CASE WHEN count(*) = 1 THEN (array_agg(w.id))[1] END INTO v_wip FROM public.stage_wip_log w
+  WHERE w.org_id = NEW.org_id AND w.mo_id = NEW.mo_id AND w.stage_id = NEW.stage_id
+    AND COALESCE(w.is_closed, false) = false AND CURRENT_DATE BETWEEN w.period_start AND w.period_end;
   IF NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_issue_lines_207(NEW.mo_id) l
                  WHERE l.stage_id = NEW.stage_id AND l.product_id = NEW.product_id) THEN
     SELECT * INTO s FROM wardah_internal.mfg_issue_substitute_for_207(NEW.org_id, NEW.mo_id, NEW.stage_id, NEW.product_id,
@@ -869,10 +1005,10 @@ BEGIN
   v_key := wardah_internal.mfg_issue_key_id_207(NEW.mo_id, NEW.stage_id, v_component);
   INSERT INTO wardah_internal.mfg_issue_movements_207 (org_id, mo_id, stage_id, key_id, kind, quantity, stock_product_id,
     stock_quantity, equivalence_factor, value, warehouse_id, reservation_id, material_consumption_id, substitute_id,
-    posting_date, created_by)
+    stage_wip_log_id, posting_date, created_by)
   VALUES (NEW.org_id, NEW.mo_id, NEW.stage_id, v_key, 'manual', NEW.consumed_quantity * v_factor, NEW.product_id,
     NEW.consumed_quantity, v_factor, COALESCE(NEW.total_cost, 0), NEW.warehouse_id, NEW.reservation_id, NEW.id, v_sub,
-    COALESCE(NEW.consumption_date, now())::date, NEW.created_by);
+    v_wip, COALESCE(NEW.consumption_date, now())::date, NEW.created_by);
   RETURN NULL;
 END
 $fn$;
@@ -883,7 +1019,10 @@ EXECUTE FUNCTION wardah_internal.mfg_issue_capture_manual_207();
 
 -- 3b. Codex P1: manual issues posted before 207 enter the ledger once, as the trigger above would have
 -- captured them, with no new stock, reservation or WIP movement (M192 already made those). No substitute
--- link exists yet, so each lands on its own product's key at factor 1. Posted consumption without a stage,
+-- link exists yet, so each lands on its own product's key at factor 1. Its WIP log is the one log of its
+-- order and stage whose period holds its posting date (M192 charged the log of that day); with none or more
+-- than one, it stays unnamed and a return of it is refused (MFG_ISSUE_ORIGINAL_WIP_UNKNOWN), never guessed.
+-- Posted consumption without a stage,
 -- product or warehouse, or of another type, stays outside and blocks backflush of the keys it may touch
 -- (mfg_issue_unreconciled_207).
 INSERT INTO wardah_internal.mfg_issue_keys_207 (org_id, mo_id, stage_id, product_id)
@@ -892,11 +1031,15 @@ WHERE c.consumption_type = 'MANUAL' AND c.status = 'POSTED' AND c.stage_id IS NO
   AND c.warehouse_id IS NOT NULL AND c.consumed_quantity > 0
 ON CONFLICT (mo_id, stage_id, product_id) DO NOTHING;
 INSERT INTO wardah_internal.mfg_issue_movements_207 (org_id, mo_id, stage_id, key_id, kind, quantity, stock_product_id,
-  stock_quantity, equivalence_factor, value, warehouse_id, reservation_id, material_consumption_id, reason,
-  posting_date, created_by, created_at)
+  stock_quantity, equivalence_factor, value, warehouse_id, reservation_id, material_consumption_id, stage_wip_log_id,
+  reason, posting_date, created_by, created_at)
 SELECT c.org_id, c.mo_id, c.stage_id, k.id AS key_id, 'manual' AS kind, c.consumed_quantity AS quantity,
        c.product_id AS stock_product_id, c.consumed_quantity AS stock_quantity, 1 AS equivalence_factor,
        COALESCE(c.total_cost, 0) AS value, c.warehouse_id, c.reservation_id, c.id AS material_consumption_id,
+       (SELECT CASE WHEN count(*) = 1 THEN (array_agg(w.id))[1] END FROM public.stage_wip_log w
+        WHERE w.org_id = c.org_id AND w.mo_id = c.mo_id AND w.stage_id = c.stage_id
+          AND COALESCE(c.consumption_date, c.created_at, now())::date BETWEEN w.period_start AND w.period_end)
+         AS stage_wip_log_id,
        'posted before 207' AS reason, COALESCE(c.consumption_date, c.created_at, now())::date AS posting_date,
        c.created_by, COALESCE(c.created_at, now()) AS created_at
 FROM public.material_consumption c
@@ -1238,7 +1381,10 @@ BEGIN
   IF NOT FOUND OR v_c.status <> 'POSTED' THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_ISSUE_NOT_A_POSTED_MANUAL_ISSUE';
   END IF;
-  v_wip := wardah_internal.mfg_issue_lock_wip_207(p_org_id, v_c.mo_id, v_c.stage_id);
+  -- Codex P2 (cross-period): the return credits the WIP log the issue charged; a closed one refuses.
+  PERFORM wardah_internal.mfg_issue_lock_wip_207(p_org_id, v_c.mo_id, v_c.stage_id,
+                                                 ARRAY[v_manual.stage_wip_log_id], false);
+  v_wip := v_manual.stage_wip_log_id;
   PERFORM 1 FROM wardah_internal.mfg_issue_keys_207 WHERE id = v_manual.key_id FOR UPDATE;
   PERFORM 1 FROM public.material_reservations WHERE org_id = p_org_id AND mo_id = v_c.mo_id ORDER BY id FOR NO KEY UPDATE;
   PERFORM public.wardah_lock_products_for_stock_write(p_org_id, ARRAY[v_c.product_id]);
@@ -1494,7 +1640,9 @@ BEGIN
     'movements', COALESCE((SELECT jsonb_agg(to_jsonb(m) - 'idempotency_key' - 'stock_result' ORDER BY m.seq)
                            FROM wardah_internal.mfg_issue_movements_207 m WHERE m.mo_id = p_mo_id), '[]'::jsonb),
     'corrections', COALESCE((SELECT jsonb_agg(to_jsonb(c) ORDER BY c.created_at)
-                             FROM wardah_internal.mfg_record_corrections_207 c WHERE c.mo_id = p_mo_id), '[]'::jsonb));
+                             FROM wardah_internal.mfg_record_corrections_207 c WHERE c.mo_id = p_mo_id), '[]'::jsonb),
+    'allocation_releases', COALESCE((SELECT jsonb_agg(to_jsonb(x) ORDER BY x.created_at, x.id)
+                             FROM wardah_internal.mfg_issue_allocation_releases_207 x WHERE x.mo_id = p_mo_id), '[]'::jsonb));
 END
 $fn$;
 
