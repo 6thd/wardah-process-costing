@@ -1,0 +1,202 @@
+# Reference model for the Migration 208 design (stage cost calculation, drafts and approval gates).
+# Design aid only: Python standard library, connects to nothing, writes no SQL. Every number in
+# docs/db/STAGE_COST_ENGINE_208_DESIGN.md comes from `python3 -I reference_208.py`.
+#
+# It wraps the #260 reference calculator (stage_wa, revision 3/4, unchanged) with the owner's group D decisions (2026-12-02):
+#   D1 = 2  bom_lines.scrap_factor only raises the expected issue (M207); counted spoiled units follow the spoilage rule; a stage
+#           with both gets a non-blocking readiness warning. The calculation never applies scrap_factor to cost.
+#   D2 = 1  normal spoilage = rate x good units that passed the inspection point (completed + ending WIP past the point).
+#   D3 = 1  a draft always saves; approval is refused with STAGE_COST_SCRAP_POLICY_UNSET when the period has spoiled units and no
+#           rule applies at any of the five levels. A 0% rule is an explicit rule. No spoiled units: the gate passes.
+#   D4 = 2  a category whose cost is non-zero and whose equivalent units are zero does not raise STAGE_COST_EU_ZERO any more: its
+#           cost becomes a period variance (pending). Approval needs a mapped production-variance account, a classification, a
+#           reason and an explicit approval. Auto-accept is disabled: there is no threshold, 0.01 SAR stays pending like 500.
+#   C7      (M207) a draft saves with an unclassified issue variance; approval is refused until it is classified.
+import importlib.util
+import os
+import sys
+from fractions import Fraction as F
+
+_HERE = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.util.spec_from_file_location("rc", os.path.join(_HERE, "..", "stage-costing-260", "reference_calculator.py"))
+rc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(rc)
+
+LEVELS = ("bom_stage", "bom_version", "item", "item_category", "company")   # most specific first; the first match applies whole
+
+
+def resolve_rule(rules, ctx):
+    """rules: [{level, key, rate, inspection_pct}]; ctx: the key at each level for this (order, stage). Returns (rule, level) or (None, None)."""
+    for lvl in LEVELS:
+        hits = [r for r in rules if r["level"] == lvl and r["key"] == ctx.get(lvl)]
+        if len(hits) > 1:
+            raise rc.StageCostError("STAGE_COST_SCRAP_RULE_OVERLAP")      # refused when the rule is saved; asserted here too
+        if hits:
+            return hits[0], lvl
+    return None, None
+
+
+def calculate_draft(spec):
+    """spec: units {bwip, received, completed, ewip, spoiled}; groups as stage_wa (amounts in SAR); rules; ctx; scrap_factor_lines (D1).
+    Returns a draft: never refuses on D3/D4/C7, those are approval gates. Unit balance and negative units still refuse (as #260)."""
+    u = {k: F(v) for k, v in spec["units"].items()}
+    rule, level = resolve_rule(spec.get("rules", []), spec.get("ctx", {}))
+    warnings = []
+    if rule is not None and any(F(x) > 0 for x in spec.get("scrap_factor_lines", [])):
+        warnings.append("STAGE_COST_LOSS_BOUNDARY_REVIEW")              # D1: non-blocking
+    draft = {"rule": rule, "rule_level": level, "warnings": warnings, "variances": [], "outputs": None}
+    if u["spoiled"] > 0 and rule is None:
+        # D3: inputs, totals and EU are kept; the good/normal/abnormal split is not computed (absence is not 0%).
+        draft["outputs_state"] = "pending_scrap_rule"
+        return _with_totals(draft, spec)
+    groups, variances = {}, []
+    for g, gs in spec["groups"].items():
+        insp = F(rule["inspection_pct"]) if rule else F(100)
+        spoil_pct = gs.get("spoil_pct", insp if g == "conversion" else 100)
+        eu = u["completed"] + u["spoiled"] * F(spoil_pct) / 100 + u["ewip"] * F(gs["ewip_pct"]) / 100
+        c = sum(rc.cents(gs.get("bwip", {}).get(k, 0)) + rc.cents(gs.get("added", {}).get(k, 0))
+                for k in set(gs.get("bwip", {})) | set(gs.get("added", {})))
+        if eu == 0:
+            if c > 0:
+                variances.append({"category": g, "amount_cents": c, "state": "pending"})   # D4
+            groups[g] = {"added": {}, "ewip_pct": gs["ewip_pct"], "spoil_pct": spoil_pct}  # kept for the inspection test, no cost
+            continue
+        groups[g] = {**gs, "spoil_pct": spoil_pct}
+    if any(F(g.get("added", {}).get(k, 0)) or F(g.get("bwip", {}).get(k, 0)) for g in groups.values()
+           for k in set(g.get("added", {})) | set(g.get("bwip", {}))):
+        res = rc.stage_wa({"stage": spec.get("stage", 1), "units": spec["units"],
+                           "normal_rate": F(rule["rate"]) if rule else F(0),
+                           "inspection_pct": rule["inspection_pct"] if rule else 100, "groups": groups})
+    else:
+        res = {"to": 0, "abnormal": 0, "ewip": 0, "groups": {}, "units": {**u, "normal": 0, "abnormal": 0}}
+    draft.update(outputs_state="computed", outputs=res, variances=variances)
+    return _with_totals(draft, spec)
+
+
+def _with_totals(draft, spec):
+    draft["accounted_cents"] = sum(rc.cents(v) for gs in spec["groups"].values()
+                                   for part in ("bwip", "added") for v in gs.get(part, {}).values())
+    return draft
+
+
+GATE_ORDER = ("STAGE_COST_DEPENDENCY_STALE", "STAGE_COST_SCRAP_POLICY_UNSET", "STAGE_COST_ISSUE_VARIANCE_UNCLASSIFIED",
+              "STAGE_COST_VARIANCE_ACCOUNT_UNMAPPED", "STAGE_COST_PERIOD_VARIANCE_UNCLASSIFIED",
+              "STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED")
+
+
+def approval_gates(draft, state):
+    """state: stale, unclassified_issue_variances (M207 count), variance_account_mapped, variance_records {category: {...}}.
+    Returns the refusal codes in the fixed order; empty = the calculation may be approved."""
+    out = []
+    if state.get("stale"):
+        out.append("STAGE_COST_DEPENDENCY_STALE")
+    if draft["outputs_state"] == "pending_scrap_rule":
+        out.append("STAGE_COST_SCRAP_POLICY_UNSET")
+    if state.get("unclassified_issue_variances", 0) > 0:
+        out.append("STAGE_COST_ISSUE_VARIANCE_UNCLASSIFIED")
+    if draft["variances"]:
+        recs = state.get("variance_records", {})
+        if not state.get("variance_account_mapped"):
+            out.append("STAGE_COST_VARIANCE_ACCOUNT_UNMAPPED")
+        if any(not (recs.get(v["category"], {}).get("classification") and recs.get(v["category"], {}).get("reason"))
+               for v in draft["variances"]):
+            out.append("STAGE_COST_PERIOD_VARIANCE_UNCLASSIFIED")
+        if any(not recs.get(v["category"], {}).get("approved_by") for v in draft["variances"]):
+            out.append("STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED")
+    return [c for c in GATE_ORDER if c in out]
+
+
+def sar(c):
+    return f"{F(c) / 100:,.2f}"
+
+
+E4_GROUPS = {"material": {"added": {"material": "9000"}, "ewip_pct": 100, "spoil_pct": 100},
+             "conversion": {"added": {"labor": "1900", "LABOR_OH": "760", "MACHINE_OH": "1900"}, "ewip_pct": 50}}
+E4_UNITS = {"bwip": 0, "received": 1000, "completed": 900, "ewip": 40, "spoiled": 60}
+CTX = {"bom_stage": "ITEM-X/BOM-3/STAGE-2", "bom_version": "ITEM-X/BOM-3", "item": "ITEM-X", "item_category": "CAT-FILM", "company": "ORG"}
+
+
+def examples():
+    ex = {}
+    # M1 (D2 + D1): E4 data, stage rule 2% at the end, a 2% scrap_factor on the stage's film line.
+    m1 = calculate_draft({"units": E4_UNITS, "groups": E4_GROUPS, "ctx": CTX, "scrap_factor_lines": ["2.00"],
+                          "rules": [{"level": "bom_stage", "key": "ITEM-X/BOM-3/STAGE-2", "rate": F(2, 100), "inspection_pct": 100},
+                                    {"level": "company", "key": "ORG", "rate": F(3, 100), "inspection_pct": 100}]})
+    o = m1["outputs"]
+    assert o["units"]["normal"] == 18 and o["units"]["abnormal"] == 42
+    assert o["to"] + o["abnormal"] + o["ewip"] == m1["accounted_cents"] == 1356000
+    assert m1["warnings"] == ["STAGE_COST_LOSS_BOUNDARY_REVIEW"] and m1["rule_level"] == "bom_stage"
+    ex["M1"] = m1
+    # M2 (D3): same period, no rule at any level -> draft saves, split pending, approval refused.
+    m2 = calculate_draft({"units": E4_UNITS, "groups": E4_GROUPS, "ctx": CTX, "rules": []})
+    assert m2["outputs_state"] == "pending_scrap_rule"
+    assert approval_gates(m2, {}) == ["STAGE_COST_SCRAP_POLICY_UNSET"]
+    # M2b: an explicit 0% company rule -> all 60 abnormal, approvable.
+    m2b = calculate_draft({"units": E4_UNITS, "groups": E4_GROUPS, "ctx": CTX,
+                           "rules": [{"level": "company", "key": "ORG", "rate": F(0), "inspection_pct": 100}]})
+    assert m2b["outputs"]["units"]["abnormal"] == 60 and approval_gates(m2b, {}) == []
+    # M2c: no spoiled units and no rule -> gate passes.
+    m2c = calculate_draft({"units": {"bwip": 0, "received": 1000, "completed": 960, "ewip": 40, "spoiled": 0},
+                           "groups": E4_GROUPS, "ctx": CTX, "rules": []})
+    assert approval_gates(m2c, {}) == []
+    ex["M2"] = {"unset": m2, "zero_rule": m2b, "no_spoilage": m2c}
+    # M3 (D4): stage 2 in December has no units; 500.00 labor for it is approved in December.
+    m3 = calculate_draft({"stage": 2, "units": {"bwip": 0, "received": 0, "completed": 0, "ewip": 0, "spoiled": 0},
+                          "groups": {"conversion": {"added": {"labor": "500"}, "ewip_pct": 0}}, "ctx": CTX, "rules": []})
+    assert m3["variances"] == [{"category": "conversion", "amount_cents": 50000, "state": "pending"}]
+    # M3b: units exist but conversion EU is zero (100 units in ending WIP at 0% conversion) -> only conversion becomes a variance.
+    m3b = calculate_draft({"stage": 2, "units": {"bwip": 0, "received": 100, "completed": 0, "ewip": 100, "spoiled": 0},
+                           "groups": {"material": {"added": {"material": "300"}, "ewip_pct": 100, "spoil_pct": 100},
+                                      "conversion": {"added": {"labor": "40"}, "ewip_pct": 0}}, "ctx": CTX, "rules": []})
+    assert m3b["variances"] == [{"category": "conversion", "amount_cents": 4000, "state": "pending"}]
+    assert m3b["outputs"]["ewip"] == 30000 and m3b["outputs"]["to"] == 0
+    ex["M3"] = {"no_units": m3, "zero_conversion_eu": m3b}
+    # A1 (acceptance, D4): 0.01 SAR with zero EU, step by step.
+    a1 = calculate_draft({"stage": 2, "units": {"bwip": 0, "received": 0, "completed": 0, "ewip": 0, "spoiled": 0},
+                          "groups": {"conversion": {"added": {"labor": "0.01"}, "ewip_pct": 0}}, "ctx": CTX, "rules": []})
+    steps = []
+    st = {}
+    steps.append(("save draft", "saved", a1["variances"][0]["state"], approval_gates(a1, st)))
+    st["variance_account_mapped"] = True
+    steps.append(("map the variance account", "done", "pending", approval_gates(a1, st)))
+    st["variance_records"] = {"conversion": {"classification": "TEST-LATE-LABOR", "reason": "test"}}
+    steps.append(("classify + reason", "done", "pending", approval_gates(a1, st)))
+    st["variance_records"]["conversion"]["approved_by"] = "U2"
+    steps.append(("explicit variance approval", "done", "approved", approval_gates(a1, st)))
+    assert [s[3] for s in steps] == [
+        ["STAGE_COST_VARIANCE_ACCOUNT_UNMAPPED", "STAGE_COST_PERIOD_VARIANCE_UNCLASSIFIED", "STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED"],
+        ["STAGE_COST_PERIOD_VARIANCE_UNCLASSIFIED", "STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED"],
+        ["STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED"], []]
+    a1z = calculate_draft({"stage": 2, "units": {"bwip": 0, "received": 0, "completed": 0, "ewip": 0, "spoiled": 0},
+                           "groups": {"conversion": {"added": {"labor": "0"}, "ewip_pct": 0}}, "ctx": CTX, "rules": []})
+    assert a1z["variances"] == [] and approval_gates(a1z, {}) == []
+    ex["A1"] = {"steps": steps, "zero": a1z}
+    # A2 (acceptance, C7): E1 data with one unclassified M207 variance on the stage.
+    a2 = calculate_draft({"units": {"bwip": 0, "received": 1000, "completed": 800, "ewip": 200, "spoiled": 0},
+                          "groups": {"material": {"added": {"material": "10000"}, "ewip_pct": 100, "spoil_pct": 100},
+                                     "conversion": {"added": {"labor": "2000", "MACHINE_OH": "3000"}, "ewip_pct": 50}},
+                          "ctx": CTX, "rules": []})
+    assert a2["outputs"]["to"] == 1244444 and a2["outputs"]["ewip"] == 255556
+    g1 = approval_gates(a2, {"unclassified_issue_variances": 1})
+    g2 = approval_gates(a2, {"unclassified_issue_variances": 0})
+    g3 = approval_gates(a2, {"unclassified_issue_variances": 0, "stale": True})
+    assert g1 == ["STAGE_COST_ISSUE_VARIANCE_UNCLASSIFIED"] and g2 == [] and g3 == ["STAGE_COST_DEPENDENCY_STALE"]
+    ex["A2"] = {"draft": a2, "gates_unclassified": g1, "gates_classified": g2, "gates_classified_but_stale": g3}
+    return ex
+
+
+if __name__ == "__main__":
+    ex = examples()
+    o = ex["M1"]["outputs"]
+    print("M1 rule:", ex["M1"]["rule_level"], "normal", o["units"]["normal"], "abnormal", o["units"]["abnormal"], "warnings", ex["M1"]["warnings"])
+    for g, v in o["groups"].items():
+        print(f"  {g}: C={sar(v['total'])} EU={float(v['eu'])} unit={float(v['unit'])/100:.4f} to={sar(v['to'])} normal={sar(v['normal_display'])} abn={sar(v['abnormal'])} ewip={sar(v['ewip'])}")
+    print("  totals to", sar(o["to"]), "abnormal", sar(o["abnormal"]), "ewip", sar(o["ewip"]), "accounted", sar(ex["M1"]["accounted_cents"]))
+    print("M2 unset gates:", approval_gates(ex["M2"]["unset"], {}))
+    z = ex["M2"]["zero_rule"]["outputs"]
+    print("M2 0% rule: abnormal", sar(z["abnormal"]), "to", sar(z["to"]), "ewip", sar(z["ewip"]))
+    print("M3:", ex["M3"]["no_units"]["variances"], "| M3b:", ex["M3"]["zero_conversion_eu"]["variances"], "ewip", sar(ex["M3"]["zero_conversion_eu"]["outputs"]["ewip"]))
+    for s in ex["A1"]["steps"]:
+        print("A1", s)
+    print("A2", sar(ex["A2"]["draft"]["outputs"]["to"]), sar(ex["A2"]["draft"]["outputs"]["ewip"]), ex["A2"]["gates_unclassified"], ex["A2"]["gates_classified"], ex["A2"]["gates_classified_but_stale"])
+    print("OK")
