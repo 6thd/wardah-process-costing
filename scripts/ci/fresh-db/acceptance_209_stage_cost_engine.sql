@@ -57,7 +57,7 @@ BEGIN
       RAISE EXCEPTION 'SC209_RPC_ACL_UNEXPECTED: %', v_fn;
     END IF;
   END LOOP;
-  IF has_function_privilege('authenticated', 'wardah_internal.mfg_sc_gather_209(uuid,uuid,uuid,date,boolean)', 'EXECUTE')
+  IF has_function_privilege('authenticated', 'wardah_internal.mfg_sc_gather_209(uuid,uuid,uuid,date,boolean,jsonb)', 'EXECUTE')
      OR has_function_privilege('authenticated', 'wardah_internal.mfg_sc_stage_wa_209(jsonb)', 'EXECUTE') THEN
     RAISE EXCEPTION 'SC209_INTERNAL_EXPOSED';
   END IF;
@@ -363,6 +363,52 @@ BEGIN
   RAISE NOTICE 'SC209_T1_OK';
 END
 $t1$;
+
+-- ---------------------------------------------------------------------
+-- 4b. Review of #342 (Codex): two receivers drawing from one layer. Order CX: stage 1 in P(5) completes 4 units
+-- costing 0.03 (3 cents); in P(4) stage 2 receives 2 units (A) and then stage 3 receives 1 unit (B), both from that
+-- layer. A draws 2 cents, B draws 1 of the 1 cent left for 2 units. Validating A must replay A's draw (before B), not
+-- redraw A after B (2 units of 3 with 2 cents = 1 cent), or A would read as changed while none of its inputs did.
+-- ---------------------------------------------------------------------
+DO $two_receivers$
+DECLARE
+  v jsonb;
+  v_a uuid;
+  v_b uuid;
+  v_r uuid;
+BEGIN
+  PERFORM pg_temp.mo('CX', 1, '[[10,1,"WC-E1"],[20,2,"WC-M1"],[30,3,"WC-M3"]]', '[[10,1,0]]');
+  PERFORM pg_temp.wip('CX', 1, 5);
+  PERFORM pg_temp.wip('CX', 2, 4);
+  PERFORM pg_temp.wip('CX', 3, 4);
+  PERFORM pg_temp.move('CX', 'start', NULL, 1, 5, 4);
+  v_r := pg_temp.rec('CX', 1, 5, 4, 0);
+  PERFORM pg_temp.mv('CX', 1, 5, 'backflush', 4, 0.03, v_r);
+  PERFORM pg_temp.count('CX', 1, 5, 0, 100, 100);
+  v := pg_temp.calc('CX stage 1', 'CX', 1, 5);
+  PERFORM pg_temp.eq('CX layer', (v->'outputs'->>'to')::numeric, 3::numeric);
+  PERFORM pg_temp.approve('CX stage 1 approve', (v->>'id')::uuid);
+  PERFORM pg_temp.move('CX', 'transfer', 1, 2, 4, 2);
+  PERFORM pg_temp.move('CX', 'transfer', 1, 3, 4, 1);
+  PERFORM pg_temp.count('CX', 2, 4, 2, 100, 100);
+  PERFORM pg_temp.count('CX', 3, 4, 1, 100, 100);
+  v := pg_temp.calc('CX receiver A', 'CX', 2, 4);
+  v_a := (v->>'id')::uuid;
+  PERFORM pg_temp.eq('CX A draws 2 cents', (SELECT sum(total_cents) FROM wardah_internal.mfg_stage_transfer_lines_209 WHERE receiving_calc_id = v_a), 2::numeric);
+  v := pg_temp.calc('CX receiver B', 'CX', 3, 4);
+  v_b := (v->>'id')::uuid;
+  PERFORM pg_temp.eq('CX B draws 1 cent', (SELECT sum(total_cents) FROM wardah_internal.mfg_stage_transfer_lines_209 WHERE receiving_calc_id = v_b), 1::numeric);
+  PERFORM pg_temp.eq('CX A unchanged after B drew', pg_temp.gates(v_a), '');
+  PERFORM pg_temp.eq('CX B gates', pg_temp.gates(v_b), '');
+  PERFORM pg_temp.eq('CX A recalculation finds its inputs unchanged', (pg_temp.calc('CX A again', 'CX', 2, 4)->>'unchanged')::boolean, true);
+  PERFORM pg_temp.approve('CX A approve', v_a);
+  PERFORM pg_temp.approve('CX B approve', v_b);
+  PERFORM pg_temp.eq('CX layer fully allocated', (SELECT sum(total_cents) FROM wardah_internal.mfg_stage_transfer_lines_209 l
+                                                   JOIN wardah_internal.mfg_stage_cost_calcs_209 c ON c.id = l.receiving_calc_id
+                                                   WHERE c.mo_id = pg_temp.id('CX') AND c.state = 'approved'), 3::numeric);
+  RAISE NOTICE 'SC209_TWO_RECEIVERS_OK';
+END
+$two_receivers$;
 
 -- ---------------------------------------------------------------------
 -- 5. M1/M2/M2b/M2c (D1, D2, D3, R1) on contract E4: 1,000 started, 900 completed, 60 spoiled, 40 in WIP (100% / 50%);

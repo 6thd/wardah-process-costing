@@ -989,7 +989,8 @@ $fn$;
 -- Every input of one (order, stage, period), validated, frozen into one jsonb (design §3). Refuses only input defects
 -- (§7.2). p_lock takes the row locks the calculation needs; reads pass false. Transfer lines are drawn here, excluding
 -- the lines of this key and of stale receivers (they are redrawn when those are recalculated).
-CREATE FUNCTION wardah_internal.mfg_sc_gather_209(p_org uuid, p_mo uuid, p_stage uuid, p_period date, p_lock boolean)
+CREATE FUNCTION wardah_internal.mfg_sc_gather_209(p_org uuid, p_mo uuid, p_stage uuid, p_period date, p_lock boolean,
+                                                  p_basis jsonb)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SET search_path = ''
 AS $fn$
 DECLARE
@@ -1027,6 +1028,7 @@ DECLARE
   v_sf boolean;
   v_seq integer;
   v_stage_ok boolean;
+  v_basis jsonb := '{}'::jsonb;
 BEGIN
   v_per := wardah_internal.mfg_sc_period_209(p_org, p_mo, p_stage, p_period, p_lock);
   v_end := (v_per->>'period_end')::date;
@@ -1173,6 +1175,7 @@ BEGIN
       v_sc wardah_internal.mfg_stage_cost_calcs_209;
       v_used numeric;
       v_comps jsonb;
+      v_taken uuid[];
     BEGIN
       FOR v_log IN SELECT w.period_start FROM public.stage_wip_log w
                    WHERE w.org_id = p_org AND w.mo_id = p_mo AND w.stage_id = v_src.from_stage AND w.period_start <= p_period
@@ -1188,21 +1191,31 @@ BEGIN
         IF p_lock THEN
           PERFORM 1 FROM wardah_internal.mfg_stage_cost_calcs_209 WHERE id = v_sc.id FOR UPDATE;
         END IF;
-        -- live lines of other receivers (current, not stale, not this key) already drawn from this layer
+        -- The other receivers whose lines this draw comes after (its basis). A new calculation (p_basis NULL) draws
+        -- after every live receiver of this layer (current, not stale, not this key). Validating a saved calculation
+        -- (p_basis = its stored basis) replays its draw after exactly the receivers it drew after, so a receiver that
+        -- drew later never changes an earlier receiver's rounding (review of #342, Codex P2).
+        IF p_basis IS NULL THEN
+          SELECT COALESCE(array_agg(DISTINCT rc.id ORDER BY rc.id), '{}') INTO v_taken
+          FROM wardah_internal.mfg_stage_transfer_lines_209 l
+          JOIN wardah_internal.mfg_stage_cost_calcs_209 rc ON rc.id = l.receiving_calc_id
+          WHERE l.source_calc_id = v_sc.id AND rc.state IN ('calculated','approved','posted')
+            AND NOT (rc.stage_id = p_stage AND rc.period_start = p_period);
+        ELSE
+          SELECT COALESCE(array_agg(x::uuid ORDER BY x::uuid), '{}') INTO v_taken
+          FROM jsonb_array_elements_text(COALESCE(p_basis->(v_sc.id::text), '[]'::jsonb)) x;
+        END IF;
+        v_basis := v_basis || jsonb_build_object(v_sc.id::text, to_jsonb(v_taken));
         SELECT COALESCE(sum(l.units), 0) INTO v_used
         FROM wardah_internal.mfg_stage_transfer_lines_209 l
-        JOIN wardah_internal.mfg_stage_cost_calcs_209 rc ON rc.id = l.receiving_calc_id
-        WHERE l.source_calc_id = v_sc.id AND rc.state IN ('calculated','approved','posted')
-          AND NOT (rc.stage_id = p_stage AND rc.period_start = p_period);
+        WHERE l.source_calc_id = v_sc.id AND l.receiving_calc_id = ANY (v_taken);
         SELECT COALESCE(jsonb_agg(jsonb_build_object(
                  'key', jsonb_build_object('o', y.origin_stage_id, 's', y.origin_seq, 'g', y.category, 'c', y.component),
                  'cents', y.amount_cents - COALESCE((
                    SELECT sum((lc->>'cents')::bigint)
                    FROM wardah_internal.mfg_stage_transfer_lines_209 l
-                   JOIN wardah_internal.mfg_stage_cost_calcs_209 rc ON rc.id = l.receiving_calc_id
                    CROSS JOIN LATERAL jsonb_array_elements(l.components) lc
-                   WHERE l.source_calc_id = v_sc.id AND rc.state IN ('calculated','approved','posted')
-                     AND NOT (rc.stage_id = p_stage AND rc.period_start = p_period)
+                   WHERE l.source_calc_id = v_sc.id AND l.receiving_calc_id = ANY (v_taken)
                      AND (lc->'key'->>'o')::uuid = y.origin_stage_id AND lc->'key'->>'g' = y.category
                      AND lc->'key'->>'c' = y.component), 0))
                  ORDER BY y.origin_seq, wardah_internal.mfg_sc_comp_rank_209(y.category, y.component) COLLATE "C"), '[]'::jsonb)
@@ -1254,6 +1267,7 @@ BEGIN
                                    'cents', round(v_mat_sum * 100)),
     'loads', v_loads,
     'transfer_lines', v_lines,
+    'transfer_basis', v_basis,
     'rule', CASE WHEN v_rule.id IS NULL THEN NULL ELSE jsonb_build_object(
               'id', v_rule.id, 'version_no', v_rule.version_no, 'level', v_rule.level, 'rate_pct', v_rule.rate_pct,
               'inspection_pct', v_rule.inspection_pct, 'effective_from', v_rule.effective_from) END,
@@ -1443,7 +1457,8 @@ BEGIN
     END LOOP;
     IF cardinality(v_out) = 0 THEN
       BEGIN
-        v_now := wardah_internal.mfg_sc_gather_209(v_c.org_id, v_c.mo_id, v_c.stage_id, v_c.period_start, p_lock);
+        v_now := wardah_internal.mfg_sc_gather_209(v_c.org_id, v_c.mo_id, v_c.stage_id, v_c.period_start, p_lock,
+                                                   COALESCE(v_c.inputs->'transfer_basis', '{}'::jsonb));
         IF md5(v_now::text) IS DISTINCT FROM v_c.fingerprint THEN
           v_out := v_out || 'STAGE_COST_DEPENDENCY_STALE'::text;
         END IF;
@@ -1465,7 +1480,8 @@ BEGIN
         v_err := wardah_internal.mfg_sc_source_state_209(v_anc);
         IF v_err IS NULL THEN
           BEGIN
-            v_now := wardah_internal.mfg_sc_gather_209(v_anc.org_id, v_anc.mo_id, v_anc.stage_id, v_anc.period_start, p_lock);
+            v_now := wardah_internal.mfg_sc_gather_209(v_anc.org_id, v_anc.mo_id, v_anc.stage_id, v_anc.period_start, p_lock,
+                                                       COALESCE(v_anc.inputs->'transfer_basis', '{}'::jsonb));
             IF md5(v_now::text) IS DISTINCT FROM v_anc.fingerprint THEN
               v_err := 'STAGE_COST_SOURCE_INPUTS_CHANGED';
             END IF;
@@ -1898,11 +1914,26 @@ BEGIN
     RETURN wardah_internal.mfg_sc_calc_json_209(v_req.calc_id)
            || jsonb_build_object('replayed', true, 'unchanged', NOT v_req.created_new);
   END IF;
-  v_in := wardah_internal.mfg_sc_gather_209(p_org_id, p_mo_id, p_stage_id, p_period_start, true);
+  v_in := wardah_internal.mfg_sc_gather_209(p_org_id, p_mo_id, p_stage_id, p_period_start, true, NULL);
   v_fp := md5(v_in::text);
   v_cur := wardah_internal.mfg_sc_current_calc_209(p_mo_id, p_stage_id, p_period_start);
   IF v_cur.id IS NOT NULL THEN
     PERFORM 1 FROM wardah_internal.mfg_stage_cost_calcs_209 WHERE id = v_cur.id FOR UPDATE;
+    -- Unchanged also when the current version's own draw replays (its stored transfer basis): a receiver that drew
+    -- from the same layer later must not change this version's rounding (review of #342, Codex P2).
+    -- (A replay that refuses, e.g. an overdraw once the moves changed, only means the inputs changed.)
+    IF v_cur.fingerprint <> v_fp AND v_cur.state IN ('calculated','approved','posted') THEN
+      BEGIN
+        IF md5(wardah_internal.mfg_sc_gather_209(p_org_id, p_mo_id, p_stage_id, p_period_start, true,
+                 COALESCE(v_cur.inputs->'transfer_basis', '{}'::jsonb))::text) = v_cur.fingerprint THEN
+          v_fp := v_cur.fingerprint;
+        END IF;
+      EXCEPTION WHEN OTHERS THEN
+        IF SQLERRM NOT LIKE 'STAGE\_COST\_%' AND SQLERRM NOT LIKE 'COST\_POLICY\_%' AND SQLERRM NOT LIKE 'MFG\_%' THEN
+          RAISE;
+        END IF;
+      END;
+    END IF;
     IF v_cur.fingerprint = v_fp AND v_cur.state IN ('calculated','approved','posted') THEN
       INSERT INTO wardah_internal.mfg_stage_cost_calc_requests_209 (org_id, mo_id, stage_id, period_start, calc_id, created_new,
         requested_by, idempotency_key)
