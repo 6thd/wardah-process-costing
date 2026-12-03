@@ -287,7 +287,7 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   `stage_wip_log` الحالي بتاريخ المؤسسة المحلي من تقويم 206 (`mfg_issue_local_date_208`، ترفض بلا تقويم نافذ) بدل
   `CURRENT_DATE` (UTC). `CREATE OR REPLACE` على `mfg_issue_lock_wip_207` ببصمة جسم 207؛ مسار الصفوف الأصلية للعكس والمرتجع
   دون تغيير. الصرف اليدوي M192 و`posting_date` وصيانة 196–198 باقية على `CURRENT_DATE` عمدًا (§3 من الـrunbook). ملف SQL لمحرك
-  تكلفة المراحل يأخذ أول رقم متاح عند تنفيذه، والتصميم يبقى باسم «208».
+  تكلفة المراحل يأخذ الرقم 209 (قرار المالك، 2026-12-03)، والتصميم يبقى باسم «208».
 
 ## Baseline
 
