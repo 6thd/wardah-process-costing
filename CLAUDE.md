@@ -288,6 +288,7 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   `CURRENT_DATE` (UTC). `CREATE OR REPLACE` على `mfg_issue_lock_wip_207` ببصمة جسم 207؛ مسار الصفوف الأصلية للعكس والمرتجع
   دون تغيير. الصرف اليدوي M192 و`posting_date` وصيانة 196–198 باقية على `CURRENT_DATE` عمدًا (§3 من الـrunbook). ملف SQL لمحرك
   تكلفة المراحل يأخذ الرقم 209 (قرار المالك، 2026-12-03)، والتصميم يبقى باسم «208».
+  **متطلبات مفتوحة قبل الإطلاق** (قرار المالك): توقيت الصرف اليدوي M192 و`posting_date` وفتح صف الشهر — OPEN-208-1..3 في §6 من الـrunbook.
 
 ## Baseline
 
