@@ -11033,6 +11033,10 @@ export type Database = {
         Args: { p_effective_from: string; p_org_id: string; p_reason: string }
         Returns: Json
       }
+      rpc_add_stage_period_variance_reason_209: {
+        Args: { p_code: string; p_label: string; p_org_id: string }
+        Returns: Json
+      }
       rpc_allocate_material_issue_207: {
         Args: {
           p_consumption_id: string
@@ -11059,12 +11063,35 @@ export type Database = {
         Args: { p_org_id: string; p_purchase_order_id: string }
         Returns: Json
       }
+      rpc_approve_stage_cost_209: {
+        Args: { p_calc_id: string; p_idempotency_key: string; p_org_id: string }
+        Returns: Json
+      }
+      rpc_approve_stage_period_variance_209: {
+        Args: {
+          p_amount: number
+          p_idempotency_key: string
+          p_org_id: string
+          p_variance_id: string
+        }
+        Returns: Json
+      }
       rpc_assign_product_base_uom: {
         Args: { p_org_id: string; p_product_id: string; p_uom_id: string }
         Returns: Json
       }
       rpc_batch_post_manual_journal_entries: {
         Args: { p_entry_ids: string[] }
+        Returns: Json
+      }
+      rpc_calculate_stage_cost_209: {
+        Args: {
+          p_idempotency_key: string
+          p_mo_id: string
+          p_org_id: string
+          p_period_start: string
+          p_stage_id: string
+        }
         Returns: Json
       }
       rpc_cancel_customer_receipt: {
@@ -11107,6 +11134,31 @@ export type Database = {
           p_product_id: string
           p_reason_id: string
           p_stage_id: string
+        }
+        Returns: Json
+      }
+      rpc_classify_issue_variance_period_209: {
+        Args: {
+          p_expected: number
+          p_idempotency_key: string
+          p_mo_id: string
+          p_net: number
+          p_note: string
+          p_org_id: string
+          p_period_start: string
+          p_product_id: string
+          p_reason_id: string
+          p_stage_id: string
+        }
+        Returns: Json
+      }
+      rpc_classify_stage_period_variance_209: {
+        Args: {
+          p_idempotency_key: string
+          p_org_id: string
+          p_reason_id: string
+          p_reason_text: string
+          p_variance_id: string
         }
         Returns: Json
       }
@@ -11234,6 +11286,24 @@ export type Database = {
         Args: { p_payload: Json }
         Returns: Json
       }
+      rpc_decide_stage_move_209: {
+        Args: {
+          p_action: string
+          p_move_id: string
+          p_org_id: string
+          p_reason: string
+        }
+        Returns: Json
+      }
+      rpc_decide_stage_period_count_209: {
+        Args: {
+          p_action: string
+          p_count_id: string
+          p_org_id: string
+          p_reason: string
+        }
+        Returns: Json
+      }
       rpc_delete_manual_journal_entry: {
         Args: { p_entry_id: string }
         Returns: Json
@@ -11295,6 +11365,10 @@ export type Database = {
         Returns: Json
       }
       rpc_get_quality_policy: { Args: { p_org_id: string }; Returns: Json }
+      rpc_get_stage_cost_209: {
+        Args: { p_mo_id: string; p_org_id: string }
+        Returns: Json
+      }
       rpc_get_trial_balance: {
         Args: { p_as_of_date?: string; p_tenant: string }
         Returns: {
@@ -11496,6 +11570,37 @@ export type Database = {
         Args: { p_mo_id: string; p_payload: Json; p_request_id: string }
         Returns: Json
       }
+      rpc_record_stage_move_209: {
+        Args: {
+          p_from_stage_id: string
+          p_idempotency_key: string
+          p_kind: string
+          p_mo_id: string
+          p_moved_on: string
+          p_note: string
+          p_org_id: string
+          p_period_start: string
+          p_to_stage_id: string
+          p_units: number
+        }
+        Returns: Json
+      }
+      rpc_record_stage_period_count_209: {
+        Args: {
+          p_conversion_pct: number
+          p_counted_on: string
+          p_idempotency_key: string
+          p_material_pct: number
+          p_mo_id: string
+          p_note: string
+          p_org_id: string
+          p_period_start: string
+          p_replaces_count_id: string
+          p_stage_id: string
+          p_units: number
+        }
+        Returns: Json
+      }
       rpc_reject_mfg_cost_policy_draft_205: {
         Args: { p_draft_id: string; p_org_id: string; p_reason: string }
         Returns: Json
@@ -11631,6 +11736,22 @@ export type Database = {
       }
       rpc_set_quality_policy: {
         Args: { p_expected_version: number; p_org_id: string; p_policy: Json }
+        Returns: Json
+      }
+      rpc_set_scrap_rule_209: {
+        Args: {
+          p_bom_id: string
+          p_category_id: string
+          p_effective_from: string
+          p_idempotency_key: string
+          p_inspection_pct: number
+          p_item_id: string
+          p_level: string
+          p_org_id: string
+          p_rate_pct: number
+          p_reason: string
+          p_stage_id: string
+        }
         Returns: Json
       }
       rpc_subledger_gl_reconciliation: {
