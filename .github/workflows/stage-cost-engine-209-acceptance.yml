@@ -1,0 +1,217 @@
+name: Stage Cost Engine 209 Acceptance
+
+# Migration 209 implements the stage cost engine approved in docs/db/STAGE_COST_ENGINE_208_DESIGN.md (the design keeps
+# the name "208"; the SQL file is 209 by owner decision of 2026-12-03). RED on 208, GREEN after 209; the SQL arithmetic
+# must match the reference calculator to the halala; the 206/207/208 suites and the existing suites stay green; every
+# function, trigger, ACL and policy that existed before 209 is byte-identical after it (except the documented
+# create_role_from_template edit). See sql/migrations/209_stage_cost_engine.sql and docs/db/STAGE_COST_ENGINE_209_RUNBOOK.md.
+# Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/209_stage_cost_engine.sql'
+      - 'scripts/ci/fresh-db/acceptance_209_*'
+      - 'scripts/ci/fresh-db/gen_209_parity_cases.py'
+      - 'docs/db/stage-costing-260/reference_calculator.py'
+      - 'docs/db/stage-cost-208/reference_208.py'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/stage-cost-engine-209-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Stage cost engine (209)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve Baseline pair and the chain before 209
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 209)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          grep -q '^207_material_backflush.sql$' /tmp/chain_order_full.txt
+          grep -q '^209_stage_cost_engine.sql$' /tmp/chain_order_full.txt
+          sed '/^207_material_backflush.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre207_order.txt
+          # 207, 208, 209 must be the last three, in that order (they are applied by hand below).
+          test "$(tail -n 3 /tmp/chain_order_full.txt | tr '\n' ' ')" = '207_material_backflush.sql 208_material_issue_org_local_wip_period.sql 209_stage_cost_engine.sql '
+
+      - name: Build fresh database through 206, then 207 and 208 (one runner-owned transaction each)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_pre207
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_207.txt PGDATABASE=wardah_pre207 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre207_order.txt
+          # 202 creates a cluster-wide role, so the chain is built once and later databases are copies of it.
+          createdb -T wardah_pre207 wardah_208
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_208 -f sql/migrations/207_material_backflush.sql
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_208 \
+            -f sql/migrations/208_material_issue_org_local_wip_period.sql
+          psql -v ON_ERROR_STOP=1 -q -d wardah_208 -f scripts/ci/fresh-db/acceptance_209_unchanged_snapshot.sql \
+            -o /tmp/snapshot_before.txt
+
+      - name: RED on 208 (the engine does not exist)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if psql -v ON_ERROR_STOP=1 -d wardah_208 \
+               -f scripts/ci/fresh-db/acceptance_209_stage_cost_engine.sql > /tmp/red.out 2>&1; then
+            echo "209 acceptance unexpectedly passed before 209"; exit 1
+          fi
+          grep -E 'ERROR' /tmp/red.out
+          grep -q 'SC209_TABLE_COUNT' /tmp/red.out
+
+      - name: Apply 209 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_208 wardah_209
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_209 -f sql/migrations/209_stage_cost_engine.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_209 \
+               -f sql/migrations/209_stage_cost_engine.sql > /tmp/reapply.out 2>&1; then
+            echo "209 re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M209_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Objects of 204-208 unchanged by 209 (functions, triggers, ACLs, policies)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -q -d wardah_209 -f scripts/ci/fresh-db/acceptance_209_unchanged_snapshot.sql \
+            -o /tmp/snapshot_after.txt
+          wc -l /tmp/snapshot_before.txt
+          diff -u /tmp/snapshot_before.txt /tmp/snapshot_after.txt
+          test "$(psql -Atq -d wardah_209 -c "SELECT md5(prosrc) FROM pg_proc WHERE oid = 'public.create_role_from_template(uuid,uuid,character varying,uuid)'::regprocedure")" \
+            = 'e3f909146094e5bf1e70005ea5bd86fe'
+
+      - name: Parity with the reference calculator, to the halala
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -I scripts/ci/fresh-db/gen_209_parity_cases.py /tmp/parity_209.jsonl
+          createdb -T wardah_209 parity_209
+          psql -v ON_ERROR_STOP=1 -q -d parity_209 \
+            -c 'CREATE SCHEMA parity_209' \
+            -c 'CREATE TABLE parity_209.cases(id_no bigserial PRIMARY KEY, j jsonb NOT NULL)' \
+            -c "\\copy parity_209.cases(j) from '/tmp/parity_209.jsonl'"
+          psql -v ON_ERROR_STOP=1 -d parity_209 \
+            -f scripts/ci/fresh-db/acceptance_209_parity.sql 2>&1 | tee /tmp/parity.out
+          grep -q 'M209 PARITY PASS: .* 0 mismatches' /tmp/parity.out
+          grep -q 'M209 PARITY PASS: component and category order' /tmp/parity.out
+
+      - name: Run Migration 209 acceptance (E1, T1, M1-M3b, A1-A4, A3c, ledger, read RPC, R6)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_209 acc_209
+          psql -v ON_ERROR_STOP=1 -d acc_209 \
+            -f scripts/ci/fresh-db/acceptance_209_stage_cost_engine.sql 2>&1 | tee /tmp/acc209.out
+          grep -q 'SC209_ACCEPTANCE_PASS' /tmp/acc209.out
+
+      - name: Run Migration 209 concurrency (two sessions, lock order)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_209 conc_209
+          PGDATABASE=conc_209 bash scripts/ci/fresh-db/acceptance_209_concurrency.sh | tee /tmp/conc209.out
+          grep -q 'STAGE_COST_ENGINE_209_CONCURRENCY_OK' /tmp/conc209.out
+
+      - name: 208 acceptance unchanged by 209
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_209 reg_208
+          psql -v ON_ERROR_STOP=1 -d reg_208 \
+            -f scripts/ci/fresh-db/acceptance_208_material_issue_local_period.sql 2>&1 | tee /tmp/pr208.out
+          grep -q 'MATERIAL_ISSUE_LOCAL_PERIOD_208_ACCEPTANCE_OK' /tmp/pr208.out
+
+      - name: 207 suites unchanged by 209 (acceptance, concurrency, backfill)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_209 reg_207_acceptance
+          psql -v ON_ERROR_STOP=1 -q -d reg_207_acceptance \
+            -f scripts/ci/fresh-db/acceptance_207_material_backflush.sql 2>&1 | tee /tmp/pr207.out
+          grep -q 'MATERIAL_BACKFLUSH_207_ACCEPTANCE_OK' /tmp/pr207.out
+          createdb -T wardah_209 reg_207_conc
+          PGDATABASE=reg_207_conc bash scripts/ci/fresh-db/acceptance_207_concurrency.sh | tee /tmp/conc207.out
+          grep -q 'MATERIAL_BACKFLUSH_207_CONCURRENCY_OK' /tmp/conc207.out
+          createdb -T wardah_pre207 reg_207_backfill
+          psql -v ON_ERROR_STOP=1 -q -d reg_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill_seed.sql 2>&1 | tee /tmp/bf_seed.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_SEEDED' /tmp/bf_seed.out
+          psql -v ON_ERROR_STOP=1 --single-transaction -d reg_207_backfill -f sql/migrations/207_material_backflush.sql
+          psql -v ON_ERROR_STOP=1 --single-transaction -d reg_207_backfill -f sql/migrations/208_material_issue_org_local_wip_period.sql
+          psql -v ON_ERROR_STOP=1 --single-transaction -d reg_207_backfill -f sql/migrations/209_stage_cost_engine.sql
+          psql -v ON_ERROR_STOP=1 -d reg_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill.sql 2>&1 | tee /tmp/bf.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_OK' /tmp/bf.out
+
+      - name: 206 suites unchanged by 209
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_209 reg_206_acceptance
+          psql -v ON_ERROR_STOP=1 -q -d reg_206_acceptance \
+            -f scripts/ci/fresh-db/acceptance_206_production_recording.sql 2>&1 | tee /tmp/pr206.out
+          grep -q 'PRODUCTION_RECORDING_206_ACCEPTANCE_OK' /tmp/pr206.out
+          createdb -T wardah_209 reg_206_conc
+          PGDATABASE=reg_206_conc bash scripts/ci/fresh-db/acceptance_206_concurrency.sh | tee /tmp/conc206.out
+          grep -q 'PRODUCTION_RECORDING_206_CONCURRENCY_OK' /tmp/conc206.out
+
+      - name: Existing suites unchanged by 209
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_200_201_contract_claims.sql \
+                   acceptance_203_stage_wip_mo_lock.sql \
+                   acceptance_204_manufacturing_cost_policies.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_definer_guard_contract.sql; do
+            createdb -T wardah_209 "reg_${f%.sql}"
+            psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "scripts/ci/fresh-db/$f" > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+          done
