@@ -1,0 +1,164 @@
+name: Material Issue Local Period 208 Acceptance
+
+# Precondition of docs/db/STAGE_COST_ENGINE_208_DESIGN.md §12 before 207 reaches Staging: the automatic material
+# issue chooses the stage WIP log by the organization's local date (206 period calendar), not by CURRENT_DATE.
+# RED on 207 alone, GREEN after 208; the 206 and 207 suites must stay green on top of 208.
+# See sql/migrations/208_material_issue_org_local_wip_period.sql and docs/db/MATERIAL_ISSUE_LOCAL_PERIOD_208_RUNBOOK.md.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/207_material_backflush.sql'
+      - 'sql/migrations/208_material_issue_org_local_wip_period.sql'
+      - 'scripts/ci/fresh-db/acceptance_207_*'
+      - 'scripts/ci/fresh-db/acceptance_208_*'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/material-issue-local-period-208-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: WIP log by the organization's local date (208)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve Baseline pair and the chain before 207
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 208)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          grep -q '^207_material_backflush.sql$' /tmp/chain_order_full.txt
+          grep -q '^208_material_issue_org_local_wip_period.sql$' /tmp/chain_order_full.txt
+          sed '/^207_material_backflush.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre_order.txt
+
+      - name: Build fresh database through 206, then 207 (one runner-owned transaction)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_pre207
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_pre207 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report.txt PGDATABASE=wardah_pre207 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre_order.txt
+          createdb -T wardah_pre207 wardah_pre208
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_pre208 \
+            -f sql/migrations/207_material_backflush.sql
+
+      - name: RED on 207 alone (the new issue charges the UTC-date log)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if psql -v ON_ERROR_STOP=1 -d wardah_pre208 \
+               -f scripts/ci/fresh-db/acceptance_208_material_issue_local_period.sql > /tmp/red.out 2>&1; then
+            echo "208 acceptance unexpectedly passed before 208"; exit 1
+          fi
+          cat /tmp/red.out | grep -E 'PR208 timezone|ERROR'
+          grep -q 'PR208_1A_NEW_ISSUE_WIP_ROW' /tmp/red.out
+
+      - name: Apply 208 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_pre208 wardah_208
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_208 \
+            -f sql/migrations/208_material_issue_org_local_wip_period.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_208 \
+               -f sql/migrations/208_material_issue_org_local_wip_period.sql > /tmp/reapply.out 2>&1; then
+            echo "208 re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M208_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Run Migration 208 acceptance (local date, originals, session timezone, Riyadh month boundary)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -d wardah_208 \
+            -f scripts/ci/fresh-db/acceptance_208_material_issue_local_period.sql 2>&1 | tee /tmp/pr208.out
+          grep -q 'MATERIAL_ISSUE_LOCAL_PERIOD_208_ACCEPTANCE_OK' /tmp/pr208.out
+
+      - name: 207 suites unchanged by 208 (acceptance, concurrency, backfill)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_208 reg_207_acceptance
+          psql -v ON_ERROR_STOP=1 -q -d reg_207_acceptance \
+            -f scripts/ci/fresh-db/acceptance_207_material_backflush.sql 2>&1 | tee /tmp/pr207.out
+          grep -q 'MATERIAL_BACKFLUSH_207_ACCEPTANCE_OK' /tmp/pr207.out
+          createdb -T wardah_208 reg_207_conc
+          PGDATABASE=reg_207_conc bash scripts/ci/fresh-db/acceptance_207_concurrency.sh | tee /tmp/conc207.out
+          grep -q 'MATERIAL_BACKFLUSH_207_CONCURRENCY_OK' /tmp/conc207.out
+          createdb -T wardah_pre207 reg_207_backfill
+          psql -v ON_ERROR_STOP=1 -q -d reg_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill_seed.sql 2>&1 | tee /tmp/bf_seed.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_SEEDED' /tmp/bf_seed.out
+          psql -v ON_ERROR_STOP=1 --single-transaction -d reg_207_backfill -f sql/migrations/207_material_backflush.sql
+          psql -v ON_ERROR_STOP=1 --single-transaction -d reg_207_backfill -f sql/migrations/208_material_issue_org_local_wip_period.sql
+          psql -v ON_ERROR_STOP=1 -d reg_207_backfill \
+            -f scripts/ci/fresh-db/acceptance_207_backfill.sql 2>&1 | tee /tmp/bf.out
+          grep -q 'MATERIAL_BACKFLUSH_207_BACKFILL_OK' /tmp/bf.out
+
+      - name: 206 suites unchanged by 208
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_208 reg_206_acceptance
+          psql -v ON_ERROR_STOP=1 -q -d reg_206_acceptance \
+            -f scripts/ci/fresh-db/acceptance_206_production_recording.sql 2>&1 | tee /tmp/pr206.out
+          grep -q 'PRODUCTION_RECORDING_206_ACCEPTANCE_OK' /tmp/pr206.out
+          createdb -T wardah_208 reg_206_conc
+          PGDATABASE=reg_206_conc bash scripts/ci/fresh-db/acceptance_206_concurrency.sh | tee /tmp/conc206.out
+          grep -q 'PRODUCTION_RECORDING_206_CONCURRENCY_OK' /tmp/conc206.out
+
+      - name: Existing suites unchanged by 208
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_200_201_contract_claims.sql \
+                   acceptance_203_stage_wip_mo_lock.sql \
+                   acceptance_204_manufacturing_cost_policies.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_definer_guard_contract.sql; do
+            createdb -T wardah_208 "reg_${f%.sql}"
+            psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "scripts/ci/fresh-db/$f" > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+          done
