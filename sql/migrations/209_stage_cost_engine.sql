@@ -403,13 +403,29 @@ CREATE TABLE wardah_internal.mfg_stage_period_variance_approvals_209 (
   UNIQUE (org_id, idempotency_key)
 );
 
+-- Every calculate request, by idempotency key, with the version it returned: a new version, or the current one when
+-- the inputs did not change. A replayed key returns the version it first returned, even after the inputs change.
+CREATE TABLE wardah_internal.mfg_stage_cost_calc_requests_209 (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id uuid NOT NULL,
+  mo_id uuid NOT NULL,
+  stage_id uuid NOT NULL,
+  period_start date NOT NULL,
+  calc_id uuid NOT NULL REFERENCES wardah_internal.mfg_stage_cost_calcs_209(id) ON DELETE RESTRICT,
+  created_new boolean NOT NULL,
+  requested_by uuid NOT NULL,
+  requested_at timestamptz NOT NULL DEFAULT now(),
+  idempotency_key uuid NOT NULL,
+  UNIQUE (org_id, idempotency_key)
+);
+
 REVOKE ALL ON wardah_internal.mfg_scrap_rules_209, wardah_internal.mfg_stage_period_counts_209,
   wardah_internal.mfg_stage_moves_209, wardah_internal.mfg_stage_cost_calcs_209,
   wardah_internal.mfg_stage_cost_calc_sources_209, wardah_internal.mfg_stage_cost_lines_209,
   wardah_internal.mfg_stage_cost_layers_209, wardah_internal.mfg_stage_transfer_lines_209,
   wardah_internal.mfg_issue_period_classifications_209, wardah_internal.mfg_stage_period_variances_209,
   wardah_internal.mfg_stage_period_variance_reasons_209, wardah_internal.mfg_stage_period_variance_classifications_209,
-  wardah_internal.mfg_stage_period_variance_approvals_209
+  wardah_internal.mfg_stage_period_variance_approvals_209, wardah_internal.mfg_stage_cost_calc_requests_209
   FROM PUBLIC, anon, authenticated, service_role;
 
 COMMENT ON TABLE wardah_internal.mfg_stage_cost_calcs_209 IS
@@ -491,6 +507,8 @@ FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_sc_append_only_209();
 CREATE TRIGGER mfg_stage_period_variance_classifications_209_immutable BEFORE UPDATE OR DELETE ON wardah_internal.mfg_stage_period_variance_classifications_209
 FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_sc_append_only_209();
 CREATE TRIGGER mfg_stage_period_variance_approvals_209_immutable BEFORE UPDATE OR DELETE ON wardah_internal.mfg_stage_period_variance_approvals_209
+FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_sc_append_only_209();
+CREATE TRIGGER mfg_stage_cost_calc_requests_209_immutable BEFORE UPDATE OR DELETE ON wardah_internal.mfg_stage_cost_calc_requests_209
 FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_sc_append_only_209();
 
 -- ---------------------------------------------------------------------------
@@ -1383,12 +1401,27 @@ AS $fn$
   SELECT id FROM d;
 $fn$;
 
+-- Every calculation a calculation was built on, directly or through its sources (beginning WIP and transfer layers),
+-- nearest first. Used by the approval gate: a source whose own inputs changed since it was approved must be
+-- recalculated before anything built on it is approved.
+CREATE FUNCTION wardah_internal.mfg_sc_ancestors_209(p_calc uuid)
+RETURNS TABLE (calc_id uuid, depth integer) LANGUAGE sql STABLE SET search_path = ''
+AS $fn$
+  WITH RECURSIVE a(id, depth) AS (
+    SELECT s.source_calc_id, 1 FROM wardah_internal.mfg_stage_cost_calc_sources_209 s WHERE s.calc_id = p_calc
+    UNION
+    SELECT s.source_calc_id, a.depth + 1 FROM wardah_internal.mfg_stage_cost_calc_sources_209 s JOIN a ON s.calc_id = a.id
+  )
+  SELECT a.id, min(a.depth)::integer FROM a GROUP BY a.id;
+$fn$;
+
 -- The approval gates of a calculation, live, in the fixed order of §7.4 (empty = it may be approved).
 CREATE FUNCTION wardah_internal.mfg_sc_gates_209(p_calc uuid, p_lock boolean)
 RETURNS jsonb LANGUAGE plpgsql VOLATILE SET search_path = ''
 AS $fn$
 DECLARE
   v_c wardah_internal.mfg_stage_cost_calcs_209;
+  v_anc wardah_internal.mfg_stage_cost_calcs_209;
   v_out text[] := '{}';
   v_src record;
   v_err text;
@@ -1420,6 +1453,34 @@ BEGIN
         END IF;
         v_out := v_out || split_part(SQLERRM, ':', 1);
       END;
+    END IF;
+    -- Every source, direct or indirect, must still match its own inputs: a source approved on inputs that later
+    -- changed (a replacement count, a corrected record) is not recalculated by anything, and its stored outputs would
+    -- otherwise flow into this calculation. Its state was already checked above; here its inputs are gathered live.
+    -- A source whose period now refuses a calculation (a late entry of group E) refuses this approval too.
+    IF cardinality(v_out) = 0 THEN
+      FOR v_anc IN SELECT x.* FROM wardah_internal.mfg_sc_ancestors_209(p_calc) a
+                   JOIN wardah_internal.mfg_stage_cost_calcs_209 x ON x.id = a.calc_id
+                   ORDER BY a.depth, x.period_start, x.id LOOP
+        v_err := wardah_internal.mfg_sc_source_state_209(v_anc);
+        IF v_err IS NULL THEN
+          BEGIN
+            v_now := wardah_internal.mfg_sc_gather_209(v_anc.org_id, v_anc.mo_id, v_anc.stage_id, v_anc.period_start, p_lock);
+            IF md5(v_now::text) IS DISTINCT FROM v_anc.fingerprint THEN
+              v_err := 'STAGE_COST_SOURCE_INPUTS_CHANGED';
+            END IF;
+          EXCEPTION WHEN OTHERS THEN
+            IF SQLERRM NOT LIKE 'STAGE\_COST\_%' AND SQLERRM NOT LIKE 'COST\_POLICY\_%' AND SQLERRM NOT LIKE 'MFG\_%' THEN
+              RAISE;
+            END IF;
+            v_err := split_part(SQLERRM, ':', 1);
+          END;
+        END IF;
+        IF v_err IS NOT NULL THEN
+          v_out := v_out || (v_err || ': source ' || v_anc.id::text || ' (period ' || v_anc.period_start::text || ')');
+          EXIT;
+        END IF;
+      END LOOP;
     END IF;
   END IF;
   -- 2. D3
@@ -1809,7 +1870,7 @@ CREATE FUNCTION public.rpc_calculate_stage_cost_209(
 ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
 AS $fn$
 DECLARE
-  v_prev_req wardah_internal.mfg_stage_cost_calcs_209;
+  v_req wardah_internal.mfg_stage_cost_calc_requests_209;
   v_cur wardah_internal.mfg_stage_cost_calcs_209;
   v_in jsonb;
   v_fp text;
@@ -1827,12 +1888,15 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'STAGE_COST_IDEMPOTENCY_KEY_REQUIRED';
   END IF;
   PERFORM wardah_internal.mfg_sc_lock_mo_209(p_org_id, p_mo_id);
-  SELECT * INTO v_prev_req FROM wardah_internal.mfg_stage_cost_calcs_209 WHERE org_id = p_org_id AND idempotency_key = p_idempotency_key;
+  -- A key is bound to the version it first returned, whether that request created a version or found the inputs
+  -- unchanged; its replay returns that version and never calculates again.
+  SELECT * INTO v_req FROM wardah_internal.mfg_stage_cost_calc_requests_209 WHERE org_id = p_org_id AND idempotency_key = p_idempotency_key;
   IF FOUND THEN
-    IF (v_prev_req.mo_id, v_prev_req.stage_id, v_prev_req.period_start) IS DISTINCT FROM (p_mo_id, p_stage_id, p_period_start) THEN
+    IF (v_req.mo_id, v_req.stage_id, v_req.period_start) IS DISTINCT FROM (p_mo_id, p_stage_id, p_period_start) THEN
       RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'STAGE_COST_IDEMPOTENCY_CONFLICT';
     END IF;
-    RETURN wardah_internal.mfg_sc_calc_json_209(v_prev_req.id) || jsonb_build_object('replayed', true);
+    RETURN wardah_internal.mfg_sc_calc_json_209(v_req.calc_id)
+           || jsonb_build_object('replayed', true, 'unchanged', NOT v_req.created_new);
   END IF;
   v_in := wardah_internal.mfg_sc_gather_209(p_org_id, p_mo_id, p_stage_id, p_period_start, true);
   v_fp := md5(v_in::text);
@@ -1840,6 +1904,9 @@ BEGIN
   IF v_cur.id IS NOT NULL THEN
     PERFORM 1 FROM wardah_internal.mfg_stage_cost_calcs_209 WHERE id = v_cur.id FOR UPDATE;
     IF v_cur.fingerprint = v_fp AND v_cur.state IN ('calculated','approved','posted') THEN
+      INSERT INTO wardah_internal.mfg_stage_cost_calc_requests_209 (org_id, mo_id, stage_id, period_start, calc_id, created_new,
+        requested_by, idempotency_key)
+      VALUES (p_org_id, p_mo_id, p_stage_id, p_period_start, v_cur.id, false, auth.uid(), p_idempotency_key);
       RETURN wardah_internal.mfg_sc_calc_json_209(v_cur.id)
              || jsonb_build_object('replayed', false, 'unchanged', true, 'gates', wardah_internal.mfg_sc_gates_209(v_cur.id, true));
     END IF;
@@ -1872,6 +1939,9 @@ BEGIN
           (v_in->'units'->>'completed')::numeric, (v_in->'rule'->>'id')::uuid, (v_in->'rule'->>'version_no')::integer,
           (v_in->'count'->>'id')::uuid, (v_in->>'policy_version_id')::uuid, auth.uid(), p_idempotency_key)
   RETURNING id INTO v_id;
+  INSERT INTO wardah_internal.mfg_stage_cost_calc_requests_209 (org_id, mo_id, stage_id, period_start, calc_id, created_new,
+    requested_by, idempotency_key)
+  VALUES (p_org_id, p_mo_id, p_stage_id, p_period_start, v_id, true, auth.uid(), p_idempotency_key);
   IF v_cur.id IS NOT NULL THEN
     UPDATE wardah_internal.mfg_stage_cost_calcs_209 SET superseded_by = v_id WHERE id = v_cur.id AND superseded_by IS NULL
       AND state = 'superseded';

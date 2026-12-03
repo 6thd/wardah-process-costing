@@ -36,7 +36,7 @@ BEGIN
     END IF;
   END LOOP;
   IF (SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'wardah_internal' AND c.relkind = 'r' AND c.relname LIKE '%\_209' ESCAPE '\') <> 13 THEN
+      WHERE n.nspname = 'wardah_internal' AND c.relkind = 'r' AND c.relname LIKE '%\_209' ESCAPE '\') <> 14 THEN
     RAISE EXCEPTION 'SC209_TABLE_COUNT';
   END IF;
   FOREACH v_fn IN ARRAY ARRAY[
@@ -94,6 +94,7 @@ DECLARE
   v_r uuid;
   v_cnt uuid;
   v_key uuid := gen_random_uuid();
+  v_key2 uuid := gen_random_uuid();
 BEGIN
   PERFORM pg_temp.mo('E', 1, '[[10,1,"WC-E1"],[20,2,"WC-M1"],[30,3,"WC-M3"]]', '[[10,1,0]]');
   PERFORM pg_temp.wip('E', 1, 5);
@@ -146,6 +147,15 @@ BEGIN
   v := pg_temp.calc('E P5 unchanged', 'E', 1, 5);
   PERFORM pg_temp.eq('E P5 unchanged keeps the version', (v->>'id')::uuid, v_c0);
   PERFORM pg_temp.eq('E P5 unchanged flag', (v->>'unchanged')::boolean, true);
+  -- Review P2: a key that found the inputs unchanged is still bound to the version it returned.
+  v := pg_temp.sc('calc', 'E P5 unchanged with key 2', format('public.rpc_calculate_stage_cost_209(%L, %L, %L, %L, %L)',
+    '52090209-0000-0000-0000-0000000000a1', pg_temp.id('E'), pg_temp.st(1), pg_temp.p(5), v_key2));
+  PERFORM pg_temp.eq('E P5 key 2 unchanged', (v->>'unchanged')::boolean || '/' || (v->>'replayed') || '/' || ((v->>'id')::uuid = v_c0), 'true/false/true');
+  PERFORM pg_temp.eq('E P5 key 2 recorded', (SELECT calc_id::text || '/' || created_new FROM wardah_internal.mfg_stage_cost_calc_requests_209
+                                             WHERE idempotency_key = v_key2), v_c0::text || '/false');
+  v := pg_temp.sc('calc', 'E P5 key 2 replay', format('public.rpc_calculate_stage_cost_209(%L, %L, %L, %L, %L)',
+    '52090209-0000-0000-0000-0000000000a1', pg_temp.id('E'), pg_temp.st(1), pg_temp.p(5), v_key2));
+  PERFORM pg_temp.eq('E P5 key 2 replay', (v->>'replayed') || '/' || (v->>'unchanged') || '/' || ((v->>'id')::uuid = v_c0), 'true/true/true');
   PERFORM pg_temp.approve('E P5 approve by the drafter (no approve key)', v_c0, 'STAGE_COST_PERMISSION_DENIED: manufacturing.costing.approve', 'calc');
   PERFORM pg_temp.approve('E P5 approve by member', v_c0, 'STAGE_COST_PERMISSION_DENIED: manufacturing.costing.approve', 'member');
   PERFORM pg_temp.approve('E P5 approve', v_c0);
@@ -196,6 +206,12 @@ BEGIN
   PERFORM pg_temp.count('E', 1, 5, 0, 100, 100, pg_temp.id('E.cnt5'));
   v := pg_temp.calc('E P5 v2', 'E', 1, 5);
   PERFORM pg_temp.eq('E P5 v2 version', (v->>'version_no')::integer, 2);
+  -- Review P2: after the inputs changed, replaying key 2 returns version 1 again and creates nothing.
+  PERFORM pg_temp.eq('E P5 key 2 replay after change', (SELECT (x->>'replayed') || '/' || ((x->>'id')::uuid = v_c0) || '/' || (x->>'version_no')
+    FROM pg_temp.sc('calc', 'E P5 key 2 replay after change', format('public.rpc_calculate_stage_cost_209(%L, %L, %L, %L, %L)',
+      '52090209-0000-0000-0000-0000000000a1', pg_temp.id('E'), pg_temp.st(1), pg_temp.p(5), v_key2)) x), 'true/true/1');
+  PERFORM pg_temp.eq('E P5 versions after key 2 replay', (SELECT count(*) FROM wardah_internal.mfg_stage_cost_calcs_209
+                                                           WHERE mo_id = pg_temp.id('E') AND stage_id = pg_temp.st(1) AND period_start = pg_temp.p(5)), 2::bigint);
   PERFORM pg_temp.eq('E P5 v1 superseded', (SELECT state FROM wardah_internal.mfg_stage_cost_calcs_209 WHERE id = v_c0), 'superseded');
   PERFORM pg_temp.eq('E1 stale', (SELECT state FROM wardah_internal.mfg_stage_cost_calcs_209 WHERE id = v_c1), 'stale');
   PERFORM pg_temp.eq('A2 gates classified but stale', pg_temp.gates(v_c1), 'STAGE_COST_DEPENDENCY_STALE');
@@ -210,6 +226,79 @@ BEGIN
   RAISE NOTICE 'SC209_E1_A2_OK';
 END
 $e1$;
+
+-- ---------------------------------------------------------------------
+-- 3b. Review P1: a source approved on inputs that later changed. Order S1, stage 1: P(5) "November" (contract E1
+-- numbers), P(4) "December" (the 200 in WIP complete), P(3) "January" (nothing). November's count is corrected
+-- (conversion 50% -> 40%) and the replacement approved, but November is not recalculated: December and January
+-- (an indirect dependant) must not be approved on November's old ending WIP.
+-- ---------------------------------------------------------------------
+DO $p1$
+DECLARE
+  v jsonb;
+  v_nov uuid;
+  v_dec uuid;
+  v_jan uuid;
+  v_cnt uuid;
+  v_r uuid;
+  v_dec_to numeric;
+BEGIN
+  PERFORM pg_temp.mo('S1', 1, '[[10,1,"WC-E1"]]', '[[10,1,0]]');
+  PERFORM pg_temp.wip('S1', 1, 5);
+  PERFORM pg_temp.wip('S1', 1, 4);
+  PERFORM pg_temp.wip('S1', 1, 3);
+  PERFORM pg_temp.move('S1', 'start', NULL, 1, 5, 1000);
+  v_r := pg_temp.rec('S1', 1, 5, 800, 0);
+  PERFORM pg_temp.mv('S1', 1, 5, 'backflush', 800, 10000.00, v_r);
+  PERFORM pg_temp.inp('S1', 1, 5, 'WC-E1', 'labor_hours', 100);
+  PERFORM pg_temp.inp('S1', 1, 5, 'WC-E1', 'machine_hours', 100);
+  v_cnt := pg_temp.count('S1', 1, 5, 200, 100, 50);
+  v := pg_temp.calc('S1 Nov', 'S1', 1, 5);
+  v_nov := (v->>'id')::uuid;
+  PERFORM pg_temp.eq('S1 Nov to', (v->'outputs'->>'to')::numeric, 1244444::numeric);
+  PERFORM pg_temp.approve('S1 Nov approve', v_nov);
+  v_r := pg_temp.rec('S1', 1, 4, 200, 0);
+  PERFORM pg_temp.mv('S1', 1, 4, 'backflush', 200, 2500.00, v_r);
+  PERFORM pg_temp.count('S1', 1, 4, 0, 100, 100);
+  v := pg_temp.calc('S1 Dec', 'S1', 1, 4);
+  v_dec := (v->>'id')::uuid;
+  v_dec_to := (v->'outputs'->>'to')::numeric;
+  PERFORM pg_temp.eq('S1 Dec gates before the correction', pg_temp.gates(v_dec), '');
+  PERFORM pg_temp.approve('S1 Dec approve', v_dec);
+  PERFORM pg_temp.count('S1', 1, 3, 0, 100, 100);
+  v := pg_temp.calc('S1 Jan', 'S1', 1, 3);
+  v_jan := (v->>'id')::uuid;
+  PERFORM pg_temp.eq('S1 Jan gates before the correction', pg_temp.gates(v_jan), '');
+
+  -- The correction: a replacement November count, approved; November stays approved and is not recalculated.
+  PERFORM pg_temp.count('S1', 1, 5, 200, 100, 40, v_cnt);
+  PERFORM pg_temp.eq('S1 Nov still approved', (SELECT state FROM wardah_internal.mfg_stage_cost_calcs_209 WHERE id = v_nov), 'approved');
+  PERFORM pg_temp.eq('S1 Jan gate names November (indirect)', pg_temp.gates(v_jan),
+                     'STAGE_COST_SOURCE_INPUTS_CHANGED: source ' || v_nov || ' (period ' || pg_temp.p(5) || ')');
+  PERFORM pg_temp.approve('S1 Jan approve on a changed indirect source', v_jan, 'STAGE_COST_SOURCE_INPUTS_CHANGED: source ' || v_nov);
+  -- December was approved before the correction and keeps that state until November is recalculated (which makes it
+  -- stale, contract §10); its live gate already names November.
+  PERFORM pg_temp.eq('S1 Dec approved before the correction stays approved', (SELECT state FROM wardah_internal.mfg_stage_cost_calcs_209
+                                                                                WHERE id = v_dec), 'approved');
+  PERFORM pg_temp.eq('S1 Dec gate names November (direct)', pg_temp.gates(v_dec),
+                     'STAGE_COST_SOURCE_INPUTS_CHANGED: source ' || v_nov || ' (period ' || pg_temp.p(5) || ')');
+
+  -- The way out: recalculate November (a new version, its dependants stale), approve it, then December and January.
+  v := pg_temp.calc('S1 Nov v2', 'S1', 1, 5);
+  PERFORM pg_temp.eq('S1 Nov v2 version', (v->>'version_no')::integer, 2);
+  PERFORM pg_temp.eq('S1 Dec and Jan stale', (SELECT string_agg(state, ',' ORDER BY period_start DESC) FROM wardah_internal.mfg_stage_cost_calcs_209
+                                              WHERE id IN (v_dec, v_jan)), 'stale,stale');
+  PERFORM pg_temp.eq('S1 Nov v2 ewip moved', (v->'outputs'->>'ewip')::numeric < 255556, true);
+  PERFORM pg_temp.approve('S1 Nov v2 approve', (v->>'id')::uuid);
+  v := pg_temp.calc('S1 Dec v2', 'S1', 1, 4);
+  PERFORM pg_temp.eq('S1 Dec v2 follows the corrected November', (v->'outputs'->>'to')::numeric <> v_dec_to, true);
+  PERFORM pg_temp.eq('S1 Dec v2 gates', pg_temp.gates((v->>'id')::uuid), '');
+  PERFORM pg_temp.approve('S1 Dec v2 approve', (v->>'id')::uuid);
+  v := pg_temp.calc('S1 Jan v2', 'S1', 1, 3);
+  PERFORM pg_temp.approve('S1 Jan v2 approve', (v->>'id')::uuid);
+  RAISE NOTICE 'SC209_SOURCE_INPUTS_CHANGED_OK';
+END
+$p1$;
 
 -- ---------------------------------------------------------------------
 -- 4. T1 (R3): 640 of E1's 800 completed units move to stage 2 in P(4); 160 stay held in stage 1's layer.
@@ -612,6 +701,12 @@ BEGIN
   BEGIN
     UPDATE wardah_internal.mfg_stage_period_variance_approvals_209 SET amount_cents = 0;
     RAISE EXCEPTION 'SC209_APPROVAL_CHANGED';
+  EXCEPTION WHEN OTHERS THEN
+    IF SQLERRM NOT LIKE 'STAGE_COST_HISTORY_IMMUTABLE%' THEN RAISE; END IF;
+  END;
+  BEGIN
+    UPDATE wardah_internal.mfg_stage_cost_calc_requests_209 SET created_new = NOT created_new;
+    RAISE EXCEPTION 'SC209_REQUEST_CHANGED';
   EXCEPTION WHEN OTHERS THEN
     IF SQLERRM NOT LIKE 'STAGE_COST_HISTORY_IMMUTABLE%' THEN RAISE; END IF;
   END;
