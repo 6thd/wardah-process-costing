@@ -17,8 +17,11 @@
 -- the local date of now(). Everything else is carried verbatim, including the originals path: a reversal or a
 -- return still credits the log the original issue charged, and a closed one still refuses
 -- (MFG_ISSUE_ORIGINAL_WIP_CLOSED). The current log is needed only by the automatic issue
--- (mfg_backflush_on_approve_207), which already holds the 206 shared calendar lock taken by
--- mfg_production_lock_mo_206, so the calendar version read here cannot change under it.
+-- (mfg_backflush_on_approve_207), reached from the approval in rpc_transition_production_entry_206.
+-- That approval (206/207) took only the per-order advisory lock: it never read the calendar before 208.
+-- Now that it does, section 3 makes it take the 206 shared calendar lock (mfg_production_lock_org_shared_206)
+-- first, in 206's documented order (shared calendar lock, then order lock), so a calendar version cannot be
+-- committed between the approval's read of the calendar and its commit (independent review, 2026-12-03).
 --
 -- Deliberately unchanged (out of scope; listed in docs/db/MATERIAL_ISSUE_LOCAL_PERIOD_208_RUNBOOK.md):
 --   * the manual issue of M192/M194 (rpc_consume_material_event), already applied to Production, which still picks
@@ -26,11 +29,14 @@
 --   * the stock ledger posting_date of 207 movements (CURRENT_DATE, as every other stock writer), so stock
 --     ledger ordering is not split between two date conventions;
 --   * the WIP-log maintenance of 196-198, which still checks CURRENT_DATE when a log is opened.
--- Consequence, stated not hidden: between local midnight and UTC midnight on the first day of a month, if the
--- new month's log does not exist yet, the automatic issue refuses (OPEN_STAGE_WIP_LOG_NOT_FOUND) and the
--- approval rolls back, instead of charging the previous month. Nothing is moved.
+-- Consequence, stated not hidden: in the window between local midnight and UTC midnight at any period boundary
+-- (its length is the UTC offset), if the new period's log does not exist yet, the automatic issue refuses
+-- (OPEN_STAGE_WIP_LOG_NOT_FOUND) and the approval rolls back, instead of charging the other period. Nothing is
+-- moved. The manual M192 issue stays on the UTC period in that window (previous period ahead of UTC, next
+-- period behind UTC): OPEN-208-1 in the runbook.
 --
--- No table, grant, trigger or data changes. No GL. Transaction: runner-owned; apply with psql --single-transaction.
+-- Two function bodies change (lock_wip_207 and the transition's lock step); no table, grant, trigger or data
+-- changes. No GL. Transaction: runner-owned; apply with psql --single-transaction.
 SET LOCAL lock_timeout = '10s';
 
 DO $preflight$
@@ -50,6 +56,15 @@ BEGIN
       WHERE oid = to_regprocedure('wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean)'))
      IS DISTINCT FROM '84bb03e50dbeed0225aa7a8cbff5b690' THEN
     RAISE EXCEPTION 'M208_FROZEN_M207_LOCK_WIP_DRIFT';
+  END IF;
+  -- The 207 body of the transition, edited in section 3.
+  IF (SELECT md5(prosrc) FROM pg_proc
+      WHERE oid = to_regprocedure('public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)'))
+     IS DISTINCT FROM '47367d3d10daa85c87e5642ea8b517b2' THEN
+    RAISE EXCEPTION 'M208_FROZEN_M207_TRANSITION_DRIFT';
+  END IF;
+  IF to_regprocedure('wardah_internal.mfg_production_lock_org_shared_206(uuid)') IS NULL THEN
+    RAISE EXCEPTION 'M208_REQUIRES_M206_CALENDAR';
   END IF;
 END
 $preflight$;
@@ -151,7 +166,39 @@ END
 $fn$;
 
 -- ---------------------------------------------------------------------------
--- 3. Postflight.
+-- 3. rpc_transition_production_entry_206: take the 206 shared calendar lock before the order lock.
+--    The approval now reads the calendar (section 2). The body is the 207 body (pinned in the preflight)
+--    with one line inserted on the pinned text; owner, ACL, SECURITY DEFINER and search_path are those of
+--    the existing function (CREATE OR REPLACE from its own pg_get_functiondef), as 207 did for 206.
+--    Every action (submit, withdraw, approve, reject) takes it: shared locks do not block each other, only
+--    a calendar or late-window write (exclusive), which is what 206 intends for every attributing path.
+-- ---------------------------------------------------------------------------
+DO $transition$
+DECLARE
+  c_sig CONSTANT text := 'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)';
+  c_old CONSTANT text := E'  PERFORM wardah_internal.mfg_production_lock_mo_206(v_mo);\n';
+  c_new CONSTANT text := E'  -- 208: the approval reads the 206 calendar (WIP log by local date); calendar lock first, as 206 orders it.\n'
+                      || E'  PERFORM wardah_internal.mfg_production_lock_org_shared_206(p_org_id);\n'
+                      || E'  PERFORM wardah_internal.mfg_production_lock_mo_206(v_mo);\n';
+  v_src text;
+  v_new text;
+  v_def text;
+BEGIN
+  SELECT prosrc, pg_get_functiondef(oid) INTO v_src, v_def FROM pg_proc WHERE oid = to_regprocedure(c_sig);
+  IF (length(v_src) - length(replace(v_src, c_old, ''))) / length(c_old) <> 1
+     OR (length(v_def) - length(replace(v_def, v_src, ''))) / length(v_src) <> 1 THEN
+    RAISE EXCEPTION 'M208_TRANSITION_BODY_UNEXPECTED';
+  END IF;
+  v_new := replace(v_src, c_old, c_new);
+  EXECUTE replace(v_def, v_src, v_new);
+  IF (SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure(c_sig)) IS DISTINCT FROM v_new THEN
+    RAISE EXCEPTION 'M208_TRANSITION_BODY_NOT_WRITTEN';
+  END IF;
+END
+$transition$;
+
+-- ---------------------------------------------------------------------------
+-- 4. Postflight.
 -- ---------------------------------------------------------------------------
 DO $postflight$
 DECLARE
@@ -163,6 +210,15 @@ BEGIN
   IF position('CURRENT_DATE' IN v_src) > 0
      OR position('wardah_internal.mfg_issue_local_date_208(p_org, now())' IN v_src) = 0 THEN
     RAISE EXCEPTION 'M208_POSTFLIGHT_LOCK_WIP_BODY';
+  END IF;
+  SELECT prosrc INTO v_src FROM pg_proc
+  WHERE oid = 'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)'::regprocedure;
+  IF position(E'PERFORM wardah_internal.mfg_production_lock_org_shared_206(p_org_id);\n  PERFORM wardah_internal.mfg_production_lock_mo_206(v_mo);' IN v_src) = 0
+     OR v_src NOT LIKE '%mfg_backflush_on_approve_207%'
+     OR NOT has_function_privilege('authenticated', 'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)', 'EXECUTE')
+     OR has_function_privilege('anon', 'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)', 'EXECUTE')
+     OR NOT (SELECT prosecdef FROM pg_proc WHERE oid = 'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)'::regprocedure) THEN
+    RAISE EXCEPTION 'M208_POSTFLIGHT_TRANSITION';
   END IF;
   FOREACH v_sig IN ARRAY ARRAY['wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone)',
                                'wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean)'] LOOP

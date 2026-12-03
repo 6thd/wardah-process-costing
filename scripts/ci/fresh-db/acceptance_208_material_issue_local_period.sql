@@ -181,7 +181,7 @@ CREATE FUNCTION pg_temp.record(p_k text, p_good numeric) RETURNS jsonb LANGUAGE 
 DECLARE v jsonb;
 BEGIN
   v := pg_temp.pr('recorder', p_k || ' record', format(
-    'public.rpc_record_production_206(%L, %L, 10, %L, %s, 0, now() - interval ''3 minutes'', now() - interval ''2 minutes'', %L, gen_random_uuid())',
+    'public.rpc_record_production_206(%L, %L, 10, %L, %s, 0, now() - interval ''2 minutes'', now() - interval ''1 minute'', %L, gen_random_uuid())',
     '52080208-0000-0000-0000-0000000000a1', '52080208-0000-0000-0000-0000000003a1', '52080208-0000-0000-0000-0000000004a1', p_good, p_k));
   INSERT INTO pr_ids VALUES (p_k, (v->>'id')::uuid);
   PERFORM pg_temp.pr('recorder', p_k || ' submit', format(
@@ -393,6 +393,14 @@ BEGIN
   IF (SELECT prosrc FROM pg_proc WHERE oid = 'wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean)'::regprocedure)
      LIKE '%CURRENT_DATE%' THEN
     RAISE EXCEPTION 'PR208_LOCK_WIP_STILL_USES_CURRENT_DATE';
+  END IF;
+  -- Independent review (2026-12-03): the approval reads the calendar, so it takes the 206 shared calendar
+  -- lock before the order lock (206's documented order), and the calendar lock is taken before any read.
+  SELECT prosrc INTO v_sig FROM pg_proc WHERE oid = 'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)'::regprocedure;
+  IF position('mfg_production_lock_org_shared_206(p_org_id)' IN v_sig) = 0
+     OR position('mfg_production_lock_org_shared_206(p_org_id)' IN v_sig) > position('mfg_production_lock_mo_206(v_mo)' IN v_sig)
+     OR position('mfg_production_lock_mo_206(v_mo)' IN v_sig) > position('mfg_backflush_on_approve_207' IN v_sig) THEN
+    RAISE EXCEPTION 'PR208_TRANSITION_CALENDAR_LOCK_ORDER';
   END IF;
   RAISE NOTICE 'PR208_CATALOG_OK';
 END
