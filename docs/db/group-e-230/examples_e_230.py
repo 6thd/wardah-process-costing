@@ -1,6 +1,6 @@
 """Numeric examples of the Group E / #230 decision paper (docs/db/GROUP_E_230_DECISION_PAPER.md).
 
-Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
+Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 4 adds K9 unbuild; revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
 Every number quoted in the paper is asserted here; a failure stops with the example id.
 Weighted average, as decided for 209 (FIFO refused). Decimal arithmetic, rounding to the halala only at output.
 No database. Imports only docs/db/stage-costing-260/reference_calculator.py (unchanged).
@@ -443,6 +443,76 @@ check("K5c-6 net W1", t6["bin:W1"], "-3.43")
 check("K5c-6 net W2", t6["bin:W2"], "1.07")
 check("K5c-6 net MO-C", t6["mo_c"], "5.36")
 check("K5c-6 net total", sum(t6.values()), "6.00")
+
+# K9 — unbuild (owner request 2026-12-04). MO produced 1,000 cartons; net actual issue cost from 207 (after returns): PP 9,500 kg = 15,200.00
+# (1.60/kg), packing cartons 1,000 = 1,000.00 (1.00), inner bags 1,000 = 500.00 (0.50); conversion (labor + overhead) 3,300.00. FG 20.00/carton.
+mo_mat = {"pp": (D(9500), D("15200")), "carton": (D(1000), D("1000")), "bag": (D(1000), D("500"))}
+mo_total = sum(v for _, v in mo_mat.values()) + D(3300)
+check("K9 MO total", mo_total, "20000.00")
+check("K9 FG unit cost", mo_total / 1000, "20.00")
+fg_out = D(100) * D(20)                                   # FG bin moving average x qty unbuilt (H4: value at posting, bin AVCO)
+check("K9 FG credited (100 cartons)", fg_out, "2000.00")
+unit = {k: v / q for k, (q, v) in mo_mat.items()}        # original net issue cost per unit of each component
+
+
+def recover(lines, fg_value):
+    """lines: [(name, qty, unit_value)]. Recovered value = qty x unit_value per line, capped in total at the FG value removed (no gain):
+    if over, scaled down by largest remainder to the halala; loss = FG value - recovered."""
+    vals = [q * u for _, q, u in lines]
+    tot = sum(vals)
+    if tot > fg_value:
+        cents = int(fg_value * 100)
+        ex = [rc.F(int(v * 100)) * cents / rc.F(int(tot * 100)) for v in vals]
+        vals = [D(c) / 100 for c in rc.largest_remainder(cents, ex)]
+    return dict(zip([n for n, _, _ in lines], vals)), fg_value - sum(vals)
+
+
+# K9-1 matching recovery: theoretical quantities of the MO's actual consumption per carton (substitutes included as actually issued).
+m, loss_m = recover([("pp", D(950), unit["pp"]), ("carton", D(100), unit["carton"]), ("bag", D(100), unit["bag"])], fg_out)
+check("K9-1 matching: PP 950 kg", m["pp"], "1520.00")
+check("K9-1 matching: cartons 100", m["carton"], "100.00")
+check("K9-1 matching: bags 100", m["bag"], "50.00")
+check("K9-1 matching: unbuild loss (conversion only)", loss_m, "330.00")
+# K9-2 actual recovery (owner's quantities): PP 920 kg, cartons 85, bags 90, 30 kg plastic to the scrap location at 0.00.
+a, loss_a = recover([("pp", D(920), unit["pp"]), ("carton", D(85), unit["carton"]), ("bag", D(90), unit["bag"]),
+                     ("scrap", D(30), D(0))], fg_out)
+check("K9-2 actual: PP 920 kg", a["pp"], "1472.00")
+check("K9-2 actual: cartons 85", a["carton"], "85.00")
+check("K9-2 actual: bags 90", a["bag"], "45.00")
+check("K9-2 actual: scrap 30 kg", a["scrap"], "0.00")
+check("K9-2 actual: unbuild loss", loss_a, "398.00")
+check("K9-2 loss = conversion 330 + physical 68", D(330) + (D(30) * unit["pp"] + D(15) * unit["carton"] + D(10) * unit["bag"]), "398.00")
+# K9-3 recycle: the cartons become PP regrind (a different item) at an approved recovery price 1.10/kg; packing cartons recovered as is;
+# bags scrapped; 30 kg to scrap at 0.00.
+c, loss_c = recover([("regrind", D(920), D("1.10")), ("carton", D(85), unit["carton"]), ("scrap", D(30), D(0))], fg_out)
+check("K9-3 recycle: regrind 920 kg", c["regrind"], "1012.00")
+check("K9-3 recycle: cartons 85", c["carton"], "85.00")
+check("K9-3 recycle: unbuild loss", loss_c, "903.00")
+# K9-4 cap: the FG bin holds older cheaper stock, moving average 15.00, so 100 cartons leave at 1,500.00 < matching value 1,670.00:
+# recovered values scale down to 1,500.00, loss 0.00, never a gain.
+k, loss_k = recover([("pp", D(950), unit["pp"]), ("carton", D(100), unit["carton"]), ("bag", D(100), unit["bag"])], D(1500))
+check("K9-4 cap: PP", k["pp"], "1365.27")
+check("K9-4 cap: cartons", k["carton"], "89.82")
+check("K9-4 cap: bags", k["bag"], "44.91")
+check("K9-4 cap: loss", loss_k, "0.00")
+# K9-6 unlinked unbuild (opening stock from the old system, exceptional approval): no MO consumption exists, so every line is valued at
+# an approved recovery price; composition from the BOM version effective on the unbuild date. 50 cartons, FG bin average 18.00.
+u, loss_u = recover([("regrind", D(460), D("1.10")), ("carton", D(45), D("1.00")), ("scrap", D(15), D(0))], D(50) * D(18))
+check("K9-6 unlinked: FG credited", D(50) * D(18), "900.00")
+check("K9-6 unlinked: regrind 460 kg", u["regrind"], "506.00")
+check("K9-6 unlinked: cartons 45", u["carton"], "45.00")
+check("K9-6 unlinked: unbuild loss", loss_u, "349.00")
+# K9-5 unbuild before the provisional true-up (K5): an unbuild is an outgoing event of the FG bin, so it takes its share of D, and that
+# share goes to the unbuild loss account (recovered values do not depend on the FG value unless the cap bound).
+E9 = [R(-4500), ("out", "s1", "W1", 60, "sales"), ("out", "u1", "W1", 10, "unbuild_loss")]
+r9 = replay(E9)
+check("K9-5 true-up: COGS", r9["sales"], "-30.00")
+check("K9-5 true-up: unbuild loss", r9["unbuild_loss"], "-5.00")
+check("K9-5 true-up: FG W1 (20 left)", r9["bin:W1"], "-10.00")
+oracle_check("K9-5 oracle", E9)
+E9b = [("open", "W1", 50), ("out", "u0", "W1", 10, "unbuild_loss"), R(-4500), ("out", "s1", "W1", 60, "sales")]
+check("K9-5b unbuild of opening stock before the receipt", replay(E9b).get("unbuild_loss", D(0)), "0.00")
+oracle_check("K9-5b oracle", E9b)
 
 # K2 date reconciliation (owner review): provisional FG receipts dated in November, November calc posted on 8 December.
 # Entries touching an inventory account take their SLE date; the true-up revalues stock on 8 December, so at 30 November
