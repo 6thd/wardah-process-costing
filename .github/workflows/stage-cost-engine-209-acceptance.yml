@@ -65,8 +65,9 @@ jobs:
           grep -q '^207_material_backflush.sql$' /tmp/chain_order_full.txt
           grep -q '^209_stage_cost_engine.sql$' /tmp/chain_order_full.txt
           sed '/^207_material_backflush.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre207_order.txt
-          # 207, 208, 209 must be the last three, in that order (they are applied by hand below).
-          test "$(tail -n 3 /tmp/chain_order_full.txt | tr '\n' ' ')" = '207_material_backflush.sql 208_material_issue_org_local_wip_period.sql 209_stage_cost_engine.sql '
+          # 207, 208, 209 must follow one another, in that order (they are applied by hand below; later migrations,
+          # 210 onwards, are not part of this suite).
+          test "$(sed -n '/^207_material_backflush.sql$/,$p' /tmp/chain_order_full.txt | head -n 3 | tr '\n' ' ')" = '207_material_backflush.sql 208_material_issue_org_local_wip_period.sql 209_stage_cost_engine.sql '
 
       - name: Build fresh database through 206, then 207 and 208 (one runner-owned transaction each)
         shell: bash

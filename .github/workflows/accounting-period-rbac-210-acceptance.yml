@@ -1,0 +1,172 @@
+name: Accounting Period RBAC 210 Acceptance
+
+# Migration 210 closes #162: exact keys for generating accounting periods and changing their status (reopen and
+# permanent close by explicit grant only), direct writes on accounting_periods closed, every effective change audited.
+# RED on 209, GREEN after 210; re-apply refused; every other function, trigger, ACL and policy is byte-identical; the
+# accounting, RBAC 170-176 and manufacturing suites stay green. See sql/migrations/210_accounting_period_rbac.sql and
+# docs/db/ACCOUNTING_PERIOD_RBAC_210_RUNBOOK.md. Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/210_accounting_period_rbac.sql'
+      - 'scripts/ci/fresh-db/acceptance_210_*'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/accounting-period-rbac-210-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Accounting period RBAC (210)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve Baseline pair and the chain before 210
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 210)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          grep -q '^209_stage_cost_engine.sql$' /tmp/chain_order_full.txt
+          # 210 follows 209 directly; it is applied by hand below.
+          test "$(sed -n '/^209_stage_cost_engine.sql$/,$p' /tmp/chain_order_full.txt | head -n 2 | tr '\n' ' ')" \
+            = '209_stage_cost_engine.sql 210_accounting_period_rbac.sql '
+          sed '/^210_accounting_period_rbac.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre210_order.txt
+
+      - name: Build fresh database through 209
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_209
+          psql -v ON_ERROR_STOP=1 -d wardah_209 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_209 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_209 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_209.txt PGDATABASE=wardah_209 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre210_order.txt
+          # Periods in all three states, so the snapshot proves 210 changes no existing period row.
+          psql -v ON_ERROR_STOP=1 -q -d wardah_209 -c "INSERT INTO public.accounting_periods
+            (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status) VALUES
+            ('52100210-0000-0000-0000-00000000ffff', 'S-01', 'S1', 'month', '2030-01-01', '2030-01-31', 2030, 'permanently_closed'),
+            ('52100210-0000-0000-0000-00000000ffff', 'S-02', 'S2', 'month', '2030-02-01', '2030-02-28', 2030, 'closed'),
+            ('52100210-0000-0000-0000-00000000ffff', 'S-03', 'S3', 'month', '2030-03-01', '2030-03-31', 2030, 'open')"
+          psql -v ON_ERROR_STOP=1 -q -d wardah_209 -f scripts/ci/fresh-db/acceptance_210_unchanged_snapshot.sql \
+            -o /tmp/snapshot_before.txt
+
+      - name: RED on 209 (no period permissions)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if psql -v ON_ERROR_STOP=1 -d wardah_209 \
+               -f scripts/ci/fresh-db/acceptance_210_accounting_period_rbac.sql > /tmp/red.out 2>&1; then
+            echo "210 acceptance unexpectedly passed before 210"; exit 1
+          fi
+          grep -q 'AP210_PERMISSION_KEYS' /tmp/red.out
+
+      - name: Apply 210 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_209 wardah_210
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_210 -f sql/migrations/210_accounting_period_rbac.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_210 \
+               -f sql/migrations/210_accounting_period_rbac.sql > /tmp/reapply.out 2>&1; then
+            echo "210 re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M210_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Everything else unchanged by 210 (functions, triggers, ACLs, policies, period rows)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -q -d wardah_210 -f scripts/ci/fresh-db/acceptance_210_unchanged_snapshot.sql \
+            -o /tmp/snapshot_after.txt
+          wc -l /tmp/snapshot_before.txt
+          diff -u /tmp/snapshot_before.txt /tmp/snapshot_after.txt
+          test "$(psql -Atq -d wardah_210 -c "SELECT md5(prosrc) FROM pg_proc WHERE oid = 'public.create_role_from_template(uuid,uuid,character varying,uuid)'::regprocedure")" \
+            = '22c4a6d6a3c31618270b199c2137f3e9'
+
+      - name: Run Migration 210 acceptance (E3 ج and د, #162 matrix)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_210 acc_210
+          psql -v ON_ERROR_STOP=1 -d acc_210 \
+            -f scripts/ci/fresh-db/acceptance_210_accounting_period_rbac.sql 2>&1 | tee /tmp/acc210.out
+          grep -q 'ACCOUNTING_PERIOD_RBAC_210_ACCEPTANCE_OK' /tmp/acc210.out
+
+      - name: Run Migration 210 concurrency (two sessions, period row lock)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_210 conc_210
+          PGDATABASE=conc_210 bash scripts/ci/fresh-db/acceptance_210_concurrency.sh | tee /tmp/conc210.out
+          grep -q 'ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK' /tmp/conc210.out
+
+      - name: Trial balance ledger truth unchanged by 210 (writes accounting_periods as owner)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_210 reg_tb
+          psql -v ON_ERROR_STOP=1 -v rpc_contract=enforced -q -d reg_tb \
+            -f scripts/ci/fresh-db/acceptance_trial_balance_ledger_truth.sql > /tmp/tb.out 2>&1 \
+            || { tail -5 /tmp/tb.out; exit 1; }
+
+      - name: Existing suites unchanged by 210 (accounting, RBAC 170-176, manufacturing)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_166_current_permission_contract.sql \
+                   acceptance_167_current_allocation_contract.sql \
+                   acceptance_168_current_tenant_cancel_contract.sql \
+                   acceptance_170_tenant_isolation_and_permission_hardening.sql \
+                   acceptance_172_has_permission_exact_key_match.sql \
+                   acceptance_173_has_permission_active_role_check.sql \
+                   acceptance_174_sensitive_permission_class.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_178_journal_rbac.sql \
+                   acceptance_183_financial_report_read_rbac.sql \
+                   acceptance_184_gl_posting_integrity.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_definer_guard_contract.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_206_production_recording.sql \
+                   acceptance_207_material_backflush.sql \
+                   acceptance_208_material_issue_local_period.sql \
+                   acceptance_209_stage_cost_engine.sql; do
+            createdb -T wardah_210 "reg_${f%.sql}"
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+          done

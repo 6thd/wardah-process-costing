@@ -296,6 +296,14 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   واعتماد ببوابات، عدّ نهاية الفترة، سجلات بدء وتحويل من طبقات التام، فروق فترة بتصنيف واعتماد صريحين بلا قبول آلي. أسماء
   التصميم `_208` تقابلها `_209`. لا GL ولا كتابة على `stage_wip_log` أو `stage_costs`؛ المجموعة هـ تُرفض مغلقة
   (`STAGE_COST_LATE_PERIOD_UNDECIDED`)، و#230 وOPEN-208-1..3 مستقلة. القبول يطابق الحاسبة المرجعية حتى الهللة (8,030 حالة).
+- `sql/migrations/210_accounting_period_rbac.sql` +
+  `docs/db/ACCOUNTING_PERIOD_RBAC_210_RUNBOOK.md` +
+  `.github/workflows/accounting-period-rbac-210-acceptance.yml` — **Migration 210 (في المستودع فقط على فرع Draft PR، غير مدموجة وغير
+  مطبّقة؛ بعد 209 بالترتيب فقط)**: إغلاق #162، شرط هـ3 في ورقة القرارات (#343). أربعة مفاتيح `accounting.periods.*`: التوليد والإغلاق
+  عبر `has_permission`، وإعادة الفتح والإقفال النهائي **بمنح صريح فقط** (بلا تجاوز Org Admin أو Super Admin، وخارج توسيع القوالب
+  بالـwildcard). الدالتان تُستبدلان ببصمة، وتفحصان صلاحية الحالة الهدف قبل قراءة الفترة، وتقفلان الصف، وتدقّقان كل تغيير. الكتابة
+  المباشرة على `accounting_periods` مغلقة (`SELECT` فقط)، وحارس الجدول يمنع حتى المالك من إعادة `permanently_closed` أو حذف فترة غير
+  مفتوحة. **بصمات الدالتين بعد 210 في §3 من الـrunbook — 217 تضيف حارس الإغلاق فوقها.** الشرط التشغيلي (دور صريح لإعادة الفتح) في §5.
 
 ## Baseline
 
