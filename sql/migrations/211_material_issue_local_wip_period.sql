@@ -80,8 +80,11 @@ BEGIN
 END
 $preflight$;
 
--- Owner, ACL, SECURITY DEFINER and search_path of the replaced functions, compared in the postflight.
-CREATE TEMP TABLE m211_preimage ON COMMIT DROP AS
+-- Owner, ACL, SECURITY DEFINER and search_path of the replaced functions, compared in the postflight. A plain session
+-- temp table (not ON COMMIT DROP): the fresh-DB chain runner applies this file statement by statement in autocommit,
+-- like 206-210, so it must outlive each statement; the postflight drops it.
+DROP TABLE IF EXISTS pg_temp.m211_preimage;
+CREATE TEMP TABLE m211_preimage AS
 SELECT oid, proowner, proacl, prosecdef, proconfig
 FROM pg_proc
 WHERE oid IN (to_regprocedure('public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)'),
@@ -501,3 +504,4 @@ BEGIN
   END IF;
 END
 $postflight$;
+DROP TABLE pg_temp.m211_preimage;

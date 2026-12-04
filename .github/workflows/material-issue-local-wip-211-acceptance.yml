@@ -140,7 +140,8 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
-          psql -X -At -v ON_ERROR_STOP=1 -d wardah_211 -c "SELECT p.oid::regprocedure::text || ' ' || md5(p.prosrc)
+          # search_path pg_catalog so regprocedure prints every name schema-qualified.
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_211 -c 'SET search_path TO pg_catalog' -c "SELECT p.oid::regprocedure::text || ' ' || md5(p.prosrc)
             FROM pg_proc p WHERE p.oid IN (
               'public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)'::regprocedure,
               'public.rpc_manage_material_issue_setup(uuid,uuid,jsonb,uuid)'::regprocedure,

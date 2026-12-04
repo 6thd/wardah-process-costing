@@ -3,7 +3,7 @@
 --   psql -X -At -F '|' -v ON_ERROR_STOP=1 -c 'SET default_transaction_read_only = on' -f readiness_211.sql
 -- It changes nothing and grants nothing. Every row is a decision for the owner, not an automatic fix.
 --
--- One row per finding: check | org_id | subject | detail (json)
+-- One row per finding: finding | org_id | subject | detail (json)
 --   ORG_WITHOUT_CALENDAR       an organization with manufacturing activity (an order in draft, confirmed, in_progress
 --                              or on_hold, or an open stage WIP log) and no 206 period calendar in force today: after
 --                              211 its issue screen, manual issue, open_stage_wip and new logs are refused (Q3).
@@ -37,7 +37,7 @@ WITH member AS (
   CROSS JOIN (VALUES ('manufacturing.material_consumption.consume'), ('manufacturing.production_records.approve'),
                      ('manufacturing.stage_costs.create')) k(key)
 )
-SELECT 'ORG_WITHOUT_CALENDAR' AS check, o.id AS org_id, o.name::text AS subject,
+SELECT 'ORG_WITHOUT_CALENDAR' AS finding, o.id AS org_id, o.name::text AS subject,
        jsonb_build_object('organization_timezone', o.timezone,
          'active_orders', (SELECT count(*) FROM public.manufacturing_orders mo
                            WHERE mo.org_id = o.id AND mo.status IN ('draft', 'confirmed', 'in_progress', 'on_hold')),
