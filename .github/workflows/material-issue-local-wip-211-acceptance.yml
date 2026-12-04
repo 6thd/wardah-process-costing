@@ -152,11 +152,11 @@ jobs:
               'wardah_internal.stage_wip_month_bounds_211()'::regprocedure) ORDER BY 1" > /tmp/fp.txt
           cat > /tmp/fp_want.txt <<'EOF'
           public.rpc_consume_material_event(uuid,uuid,uuid,jsonb) 47d1565e25308507c2634c9677956f8e
-          public.rpc_get_material_issue_context(uuid) 7a3c274424f53fec3cc4c1a5b17241ce
+          public.rpc_get_material_issue_context(uuid) 9e7e5375638a009aa481feb7e7e6bc2d
           public.rpc_manage_material_issue_setup(uuid,uuid,jsonb,uuid) c37eaccbde28ed65ab1907d0b2370173
           wardah_internal.mfg_issue_capture_manual_207() f7018d7f868e7a9478e7445683110af2
           wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean) b42cc3e8363125d86a20e4175b33e83f
-          wardah_internal.mfg_wip_open_current_211(uuid,uuid,uuid,text) 3149ed81ae368f91139757422cfccdb5
+          wardah_internal.mfg_wip_open_current_211(uuid,uuid,uuid,text) a5114014ae1e0d2617a9cf49b8f01e6f
           wardah_internal.stage_wip_month_bounds_211() 783f8c30a38b9ad7f58005c7f825472c
           EOF
           sed -i 's/^ *//' /tmp/fp_want.txt

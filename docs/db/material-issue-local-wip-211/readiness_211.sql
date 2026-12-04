@@ -6,7 +6,10 @@
 -- One row per finding: finding | org_id | subject | detail (json)
 --   ORG_WITHOUT_CALENDAR       an organization with manufacturing activity (an order in draft, confirmed, in_progress
 --                              or on_hold, or an open stage WIP log) and no 206 period calendar in force today: after
---                              211 its issue screen, manual issue, open_stage_wip and new logs are refused (Q3).
+--                              211 its issue screen, manual issue, automatic issue (production record approval),
+--                              auto-open and open_stage_wip are refused (Q3). Documented exception: a direct client
+--                              INSERT of a whole-month stage WIP log is NOT refused (the month trigger reads the row
+--                              alone), but it does not let the organization issue anything.
 --   LOG_NOT_CALENDAR_MONTH     a stage WIP log whose bounds are not one whole calendar month: 211 leaves it as it is
 --                              (it still takes issues while open); 209 refuses to cost it (STAGE_COST_PERIOD_MISMATCH).
 --   OPEN_LOGS_OVERLAP          two open logs of the same order and stage with overlapping bounds: an issue on a date

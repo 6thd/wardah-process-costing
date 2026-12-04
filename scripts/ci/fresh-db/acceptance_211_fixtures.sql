@@ -59,6 +59,11 @@ FROM generate_series(1, 9) n;
 INSERT INTO public.user_organizations (user_id, org_id, role, is_active, is_org_admin) VALUES
   ('52110211-0000-0000-0000-000000000a06', '52110211-0000-0000-0000-0000000000a3', 'user', true, false),
   ('52110211-0000-0000-0000-000000000a09', '52110211-0000-0000-0000-0000000000a3', 'user', true, false);
+-- A member of N only (a10, role ca), for the direct INSERT path: the legacy row policies resolve a single organization
+-- per user, so a two-organization member cannot be used there.
+INSERT INTO auth.users (id, email) VALUES ('52110211-0000-0000-0000-000000000a10', 'u10@ap211.example.test');
+INSERT INTO public.user_organizations (user_id, org_id, role, is_active, is_org_admin) VALUES
+  ('52110211-0000-0000-0000-000000000a10', '52110211-0000-0000-0000-0000000000a3', 'user', true, false);
 INSERT INTO public.roles (id, org_id, name, name_ar, is_active)
 SELECT ('52110211-0000-0000-0000-0000000000c' || n)::uuid, '52110211-0000-0000-0000-0000000000a1', 'AP211 r' || n, 'د' || n, true
 FROM generate_series(1, 9) n;
@@ -92,7 +97,8 @@ SELECT ('52110211-0000-0000-0000-000000000a0' || n)::uuid, ('52110211-0000-0000-
 FROM generate_series(1, 9) n;
 INSERT INTO public.user_roles (user_id, role_id, org_id) VALUES
   ('52110211-0000-0000-0000-000000000a06', '52110211-0000-0000-0000-0000000000ca', '52110211-0000-0000-0000-0000000000a3'),
-  ('52110211-0000-0000-0000-000000000a09', '52110211-0000-0000-0000-0000000000ca', '52110211-0000-0000-0000-0000000000a3');
+  ('52110211-0000-0000-0000-000000000a09', '52110211-0000-0000-0000-0000000000ca', '52110211-0000-0000-0000-0000000000a3'),
+  ('52110211-0000-0000-0000-000000000a10', '52110211-0000-0000-0000-0000000000ca', '52110211-0000-0000-0000-0000000000a3');
 
 -- Master data for A and N (same codes per organization).
 INSERT INTO public.work_centers (id, org_id, code, name, is_active) VALUES

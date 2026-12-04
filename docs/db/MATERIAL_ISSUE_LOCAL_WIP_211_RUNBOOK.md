@@ -23,7 +23,7 @@
 | الضابط | التنفيذ | الإثبات |
 |---|---|---|
 | الصلاحية عند إنشاء الصف فقط، لا لاستعمال صف مفتوح | `mfg_wip_open_current_211` يفحص `wardah_assert_stage_wip_editor_194(org,'create')` بعد التأكد أن لا صف يغطي اليوم | قبول 1b و1c و2c و2e |
-| الفتح للمرحلة المستمرة فقط؛ أول صف صريح | يعيد NULL إن لم يكن للأمر والمرحلة صف سابق، أو كانت المرحلة غير نشطة أو لمؤسسة أخرى، فيبقى الرفض `OPEN_STAGE_WIP_LOG_NOT_FOUND` | قبول 2a و2g |
+| الفتح للمرحلة المستمرة فقط؛ أول صف صريح | يعيد NULL إن لم يكن للأمر والمرحلة صف **انتهى قبل الشهر الجاري** (`period_end < أول الشهر`)، أو كانت المرحلة غير نشطة أو لمؤسسة أخرى، فيبقى الرفض `OPEN_STAGE_WIP_LOG_NOT_FOUND`. صف لشهر لاحق وحده ليس استمرارًا | قبول 2a و2g و2h |
 | الإنشاء والصرف والتدقيق في معاملة واحدة | المساعد يُستدعى داخل معاملة الصرف (اليدوي) أو الاعتماد (الآلي)، بلا معاملة مستقلة ولا dblink | قبول 2b و2f |
 | اختبار تزامن يدوي/آلي عند أول حركة في الشهر | `acceptance_211_concurrency.sh`، الترتيبان | صف واحد، وصف تدقيق واحد، والحركتان على الصف نفسه، والثانية تنتظر ولا تفشل |
 | تقرير جاهزية قبل التطبيق | `docs/db/material-issue-local-wip-211/readiness_211.sql` (§5) | `acceptance_211_readiness.sh` |
@@ -69,7 +69,9 @@
 3. التاريخ المحلي من `mfg_issue_local_date_208`، وحدود شهره.
 4. صف مفتوح يغطي اليوم؟ يُعاد كما هو، **بلا فحص صلاحية**.
 5. صف مغلق يتداخل مع الشهر؟ `MFG_WIP_PERIOD_CLOSED`.
-6. لا صف سابق للأمر والمرحلة، أو المرحلة غير نشطة أو لمؤسسة أخرى؟ يُعاد NULL، فيرفض المستدعي بـ`OPEN_STAGE_WIP_LOG_NOT_FOUND` القائم.
+6. لا صف للأمر والمرحلة **انتهى قبل الشهر الجاري** (مفتوحًا كان أو مغلقًا)، أو المرحلة غير نشطة أو لمؤسسة أخرى؟ يُعاد NULL، فيرفض المستدعي
+   بـ`OPEN_STAGE_WIP_LOG_NOT_FOUND` القائم. صف لشهر لاحق وحده لا يجعل المرحلة مستمرة (ملاحظة المراجعة P1). الشاشة تطبّق الشرط نفسه
+   على `opens_period`.
 7. `wardah_assert_stage_wip_editor_194(org, 'create')`.
 8. إدراج صف الشهر (`created_by = auth.uid()`)، فيمر بحارس 194 (تداخل الصفوف المفتوحة) وبـtrigger حدود الشهر.
 9. صف `audit_logs`: الإجراء `manufacturing.stage_wip.auto_open`، الكيان `stage_wip_log`، و`new_data` {mo_id, stage_id, period_start,
@@ -86,10 +88,10 @@
 |---|---|---|
 | `public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)` | `949a7f880695a4d6b6cd78dde3ed1adc` (194) | `47d1565e25308507c2634c9677956f8e` |
 | `public.rpc_manage_material_issue_setup(uuid,uuid,jsonb,uuid)` | `b2576a5e9cf4dbab07be959434add8ab` (198) | `c37eaccbde28ed65ab1907d0b2370173` |
-| `public.rpc_get_material_issue_context(uuid)` | `2e5ee450d81f7bbb62e0a88fd18bc591` (195) | `7a3c274424f53fec3cc4c1a5b17241ce` |
+| `public.rpc_get_material_issue_context(uuid)` | `2e5ee450d81f7bbb62e0a88fd18bc591` (195) | `9e7e5375638a009aa481feb7e7e6bc2d` |
 | `wardah_internal.mfg_issue_capture_manual_207()` | `537b4930c4f5e4004e03056cfedd1653` (207) | `f7018d7f868e7a9478e7445683110af2` |
 | `wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean)` | `e804379d3dc32a6b6eccd82c72aa6437` (208) | `b42cc3e8363125d86a20e4175b33e83f` |
-| `wardah_internal.mfg_wip_open_current_211(uuid,uuid,uuid,text)` | — | `3149ed81ae368f91139757422cfccdb5` |
+| `wardah_internal.mfg_wip_open_current_211(uuid,uuid,uuid,text)` | — | `a5114014ae1e0d2617a9cf49b8f01e6f` |
 | `wardah_internal.stage_wip_month_bounds_211()` | — | `783f8c30a38b9ad7f58005c7f825472c` |
 
 الـpreflight يرفض أي بصمة «قبل» مختلفة (`M211_FROZEN_<name>_DRIFT`) ويرفض إعادة التطبيق (`M211_ALREADY_APPLIED`)، ويشترط 210
@@ -108,7 +110,7 @@ psql -X -At -F '|' -v ON_ERROR_STOP=1 -c 'SET default_transaction_read_only = on
 
 | الفحص | المعنى | ماذا يحدث بعد 211 إن لم يُعالج |
 |---|---|---|
-| `ORG_WITHOUT_CALENDAR` | مؤسسة لها نشاط تصنيع (أمر غير منتهٍ أو صف WIP مفتوح) بلا تقويم 206 نافذ | الشاشة والصرف اليدوي و`open_stage_wip` ترفض (ق3) |
+| `ORG_WITHOUT_CALENDAR` | مؤسسة لها نشاط تصنيع (أمر غير منتهٍ أو صف WIP مفتوح) بلا تقويم 206 نافذ | الشاشة والصرف اليدوي والصرف الآلي والفتح التلقائي و`open_stage_wip` ترفض (ق3). **استثناء موثّق:** الإدراج المباشر من العميل لصف بحدود شهر كامل لا يُرفض، لأن trigger حدود الشهر يقرأ الصف وحده؛ لكنه لا يمكّن المؤسسة من أي صرف (قبول 4b) |
 | `LOG_NOT_CALENDAR_MONTH` | صف بحدود ليست شهرًا كاملًا | يبقى كما هو ويقبل الصرف ما دام مفتوحًا؛ 209 ترفض حسابه |
 | `OPEN_LOGS_OVERLAP` | صفان مفتوحان متداخلان للأمر والمرحلة | الصرف في يوم يغطيانه يُرفض (`AMBIGUOUS_OPEN_STAGE_WIP_LOG`) |
 | `USER_LACKS_OPEN_PERMISSION` | عضو نشط يحمل الصرف أو اعتماد الإنتاج بلا `manufacturing.stage_costs.create` (يُقيَّم كما تقيّم `has_permission`) | أول صرف له في شهر بلا صف يُرفض (`WIP_CREATE_PERMISSION_DENIED`) حتى يصرف من يحمل المفتاح أو يُفتح الصف |

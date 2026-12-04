@@ -273,6 +273,26 @@ BEGIN
   PERFORM pg_temp.eq('2g audits', (SELECT count(*) FROM public.audit_logs WHERE action = 'manufacturing.stage_wip.auto_open'
                                     AND new_data->>'mo_id' IN (pg_temp.mo('D')::text, pg_temp.mo('E')::text, pg_temp.mo('F')::text)), 0);
   RAISE NOTICE 'AP211_2G_NEVER_OPENED_OK';
+
+  -- 2h. Review P1: a stage whose only log is of a LATER month (next month, open) is not a continuing stage. The
+  --     screen offers nothing to open and neither issue opens the current month. Rolled back afterwards, so D
+  --     still has no log for section 3.
+  BEGIN
+    INSERT INTO public.stage_wip_log (org_id, mo_id, stage_id, period_start, period_end)
+    VALUES ('52110211-0000-0000-0000-0000000000a1', pg_temp.mo('D'), '52110211-0000-0000-0000-0000000000e1',
+            (MS + interval '1 month')::date, (MS + interval '2 months' - interval '1 day')::date);
+    v := pg_temp.context('issuer2', '2h context D', 'D');
+    IF jsonb_array_length(v->'stages') <> 0 THEN RAISE EXCEPTION 'AP211_2H_CONTEXT: %', v->'stages'; END IF;
+    PERFORM pg_temp.issue('issuer', '2h future-only manual', 'D', 4, 'OPEN_STAGE_WIP_LOG_NOT_FOUND');
+    PERFORM pg_temp.approve('approver', 'RD', 'D', 'OPEN_STAGE_WIP_LOG_NOT_FOUND');
+    PERFORM pg_temp.eq('2h D logs', pg_temp.logs('D'), 1);
+    PERFORM pg_temp.eq('2h D audits', pg_temp.audits('D'), 0);
+    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'AP211_2H_ROLLBACK';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM <> 'AP211_2H_ROLLBACK' THEN RAISE; END IF;
+  END;
+  PERFORM pg_temp.eq('2h D logs after rollback', pg_temp.logs('D'), 0);
+  RAISE NOTICE 'AP211_2H_FUTURE_LOG_IS_NOT_CONTINUATION_OK';
 END
 $open$;
 
@@ -337,6 +357,22 @@ BEGIN
   PERFORM pg_temp.eq('4 logs', pg_temp.logs('N'), 0);
   PERFORM pg_temp.eq('4 ledger', pg_temp.sle(), v_sle);
   RAISE NOTICE 'AP211_4_NO_CALENDAR_REFUSED_OK';
+  -- 4b. Review P2, the documented exception (runbook §5, design §3.7): the direct client INSERT path does not read
+  --     the calendar, so a whole-month log is accepted without one (the month trigger reads the row alone; the 194
+  --     guard checks membership and the create key). It does not make the organization operable: the screen, the
+  --     manual issue and open_stage_wip still refuse, and no stock moves.
+  PERFORM set_config('request.jwt.claim.sub', '52110211-0000-0000-0000-000000000a10', true);
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', '52110211-0000-0000-0000-000000000a10', 'role', 'authenticated')::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+  INSERT INTO public.stage_wip_log (org_id, mo_id, stage_id, period_start, period_end)
+  VALUES ('52110211-0000-0000-0000-0000000000a3', pg_temp.mo('N'), '52110211-0000-0000-0000-0000000000e9',
+          current_setting('f.ms')::date, (current_setting('f.ms')::date + interval '1 month' - interval '1 day')::date);
+  PERFORM set_config('role', 'none', true);
+  PERFORM pg_temp.eq('4b direct month log', pg_temp.logs('N'), 1);
+  PERFORM pg_temp.context('issuer', '4b context', 'N', 'MFG_PERIOD_CALENDAR_NOT_IN_FORCE');
+  PERFORM pg_temp.issue('issuer', '4b manual', 'N', 4, 'MFG_PERIOD_CALENDAR_NOT_IN_FORCE');
+  PERFORM pg_temp.eq('4b ledger', pg_temp.sle(), v_sle);
+  RAISE NOTICE 'AP211_4B_DIRECT_INSERT_WITHOUT_CALENDAR_DOCUMENTED_OK';
 END
 $nocal$;
 

@@ -199,9 +199,10 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_WIP_PERIOD_CLOSED',
       HINT = 'A closed stage WIP log covers the current month for this order and stage; it is not reopened.';
   END IF;
-  -- Continuing stage only: the first log of a stage on an order is an explicit open_stage_wip.
+  -- Continuing stage only: a log of this order and stage that ENDED BEFORE the current month (open or closed). The
+  -- first log of a stage on an order is an explicit open_stage_wip; a log of a later month alone is not a history.
   IF NOT EXISTS (SELECT 1 FROM public.stage_wip_log w
-                 WHERE w.org_id = p_org AND w.mo_id = p_mo AND w.stage_id = p_stage)
+                 WHERE w.org_id = p_org AND w.mo_id = p_mo AND w.stage_id = p_stage AND w.period_end < v_start)
      OR NOT EXISTS (SELECT 1 FROM public.manufacturing_stages s
                     WHERE s.id = p_stage AND s.org_id = p_org AND s.is_active) THEN
     RETURN NULL;
@@ -408,7 +409,8 @@ BEGIN
       (SELECT count(*) FROM public.stage_wip_log l WHERE l.mo_id=m.id AND l.org_id=m.org_id AND l.stage_id=s.id
         AND NOT l.is_closed AND v_today BETWEEN l.period_start AND l.period_end) AS n_open,
       (s.is_active
-        AND EXISTS(SELECT 1 FROM public.stage_wip_log l WHERE l.mo_id=m.id AND l.org_id=m.org_id AND l.stage_id=s.id)
+        AND EXISTS(SELECT 1 FROM public.stage_wip_log l WHERE l.mo_id=m.id AND l.org_id=m.org_id AND l.stage_id=s.id
+          AND l.period_end<v_month_start)
         AND NOT EXISTS(SELECT 1 FROM public.stage_wip_log l WHERE l.mo_id=m.id AND l.org_id=m.org_id AND l.stage_id=s.id
           AND l.period_start<=v_month_end AND l.period_end>=v_month_start)) AS opens) x
     WHERE s.org_id=m.org_id AND (x.n_open=1 OR x.opens)),'[]'::jsonb),
