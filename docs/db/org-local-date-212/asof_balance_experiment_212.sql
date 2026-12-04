@@ -25,7 +25,7 @@ INSERT INTO public.warehouses (id,org_id,code,name) VALUES
  ('21200000-0000-0000-0000-0000000000f2','21200000-0000-0000-0000-00000000000b','E212-WB','WB'),
  ('21200000-0000-0000-0000-0000000000f3','21200000-0000-0000-0000-00000000000c','E212-WC','WC');
 INSERT INTO public.products (id,org_id,code,name,is_stockable,base_uom_id)
-SELECT v.id::uuid, v.org::uuid, v.code, v.code, true, u.id
+SELECT v.id::uuid, v.org::uuid, v.code, v.code || ' product', true, u.id
 FROM (VALUES ('21200000-0000-0000-0000-0000000000c1','21200000-0000-0000-0000-00000000000a','E212-P1'),
              ('21200000-0000-0000-0000-0000000000c2','21200000-0000-0000-0000-00000000000b','E212-P2')) v(id,org,code)
 CROSS JOIN LATERAL (SELECT id FROM public.uoms WHERE org_id IS NULL AND is_active AND NOT is_product_specific ORDER BY code LIMIT 1) u;
