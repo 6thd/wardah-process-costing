@@ -1,0 +1,331 @@
+name: Org Local Date 212 Acceptance
+
+# Migration 212 (decision E7 option 1, closes OPEN-208-2 in the database): every stock and GL writer's "today" is the
+# organization-local date (206 calendar, else organizations.timezone; no UTC fallback; calendar/organization mismatch
+# refused); organizations.timezone is frozen; stock_ledger_entries.entry_seq records the insertion order (unique,
+# immutable, server-generated under the product lock); the cancel of an adjustment orders by it; the balance at a date
+# and the stock side of the reconciliation are sums of recorded values (no retroactive revaluation).
+# RED on 211 (acceptance refused; the behaviour probe finds exactly the five known defects), GREEN after 212; re-apply
+# refused; every other function, trigger, ACL, policy and every existing row unchanged; post-212 fingerprints; the
+# readiness report runs read-only and finds exactly the seeded defects; entry_seq under four concurrent sessions; the
+# earlier suites stay green with the documented exceptions (runbook §7).
+# See sql/migrations/212_org_local_posting_date.sql and docs/db/ORG_LOCAL_DATE_212_RUNBOOK.md.
+# Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/212_org_local_posting_date.sql'
+      - 'scripts/ci/fresh-db/acceptance_212_*'
+      - 'docs/db/org-local-date-212/**'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/org-local-date-212-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Organization-local date (212)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve Baseline pair and the chain before 212
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 212)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          grep -q '^211_material_issue_local_wip_period.sql$' /tmp/chain_order_full.txt
+          # 212 follows 211 directly; it is applied by hand below.
+          test "$(sed -n '/^211_material_issue_local_wip_period.sql$/,$p' /tmp/chain_order_full.txt | head -n 2 | tr '\n' ' ')" \
+            = '211_material_issue_local_wip_period.sql 212_org_local_posting_date.sql '
+          sed '/^212_org_local_posting_date.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre212_order.txt
+
+      - name: Build fresh database through 211, with history rows
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_211
+          psql -v ON_ERROR_STOP=1 -d wardah_211 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_211 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_211 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_211.txt PGDATABASE=wardah_211 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre212_order.txt
+          # History before 212: a receipt, an issue, a submitted and cancelled adjustment (with its GL). The snapshot
+          # proves 212 rewrites none of these rows; the acceptance below checks they keep entry_seq NULL.
+          psql -v ON_ERROR_STOP=1 -q -d wardah_211 <<'SQL'
+          INSERT INTO auth.users (id, email) VALUES ('52120212-0000-0000-0000-00000000ff01', 'h@ap212.example.test');
+          INSERT INTO public.organizations (id, name, code, timezone) VALUES ('52120212-0000-0000-0000-00000000ffff', 'S212', 'S212', 'Asia/Riyadh');
+          INSERT INTO public.user_organizations (user_id, org_id, role, is_active, is_org_admin)
+          VALUES ('52120212-0000-0000-0000-00000000ff01', '52120212-0000-0000-0000-00000000ffff', 'admin', true, true);
+          INSERT INTO public.warehouses (id, org_id, code, name) VALUES ('52120212-0000-0000-0000-00000000ff0f', '52120212-0000-0000-0000-00000000ffff', 'S212-W', 'W');
+          INSERT INTO public.products (id, org_id, code, name, base_uom_id, valuation_method, is_stockable)
+          VALUES ('52120212-0000-0000-0000-00000000ff0a', '52120212-0000-0000-0000-00000000ffff', 'S212-P', 'P',
+                  (SELECT id FROM public.uoms WHERE code = 'KG' AND org_id IS NULL), 'Weighted Average', true);
+          INSERT INTO public.gl_accounts (id, org_id, code, name, category, subtype, normal_balance, allow_posting, is_active)
+          SELECT gen_random_uuid(), '52120212-0000-0000-0000-00000000ffff', a.c, a.n, a.cat, a.sub, a.nb, true, true
+          FROM (VALUES ('1310', 'Inventory', 'ASSET', 'CURRENT_ASSET', 'DEBIT'), ('4910', 'Gain', 'REVENUE', 'OTHER_INCOME', 'CREDIT'),
+                       ('5110', 'Loss', 'EXPENSE', 'OPERATING_EXPENSE', 'DEBIT')) a(c, n, cat, sub, nb);
+          SET request.jwt.claim.sub = '52120212-0000-0000-0000-00000000ff01';
+          SELECT public.wardah_apply_stock_incoming('52120212-0000-0000-0000-00000000ffff', '52120212-0000-0000-0000-00000000ff0a', '52120212-0000-0000-0000-00000000ff0f', 40, 10, 'Manual Stock Movement', gen_random_uuid(), 'S212-1', '2026-11-20');
+          SELECT public.wardah_apply_stock_outgoing('52120212-0000-0000-0000-00000000ffff', '52120212-0000-0000-0000-00000000ff0a', '52120212-0000-0000-0000-00000000ff0f', 5, 'Manual Stock Movement', gen_random_uuid(), 'S212-2', '2026-11-21');
+          SELECT set_config('s.adj', public.rpc_create_stock_adjustment(jsonb_build_object('org_id', '52120212-0000-0000-0000-00000000ffff',
+            'adjustment_type', 'PHYSICAL_COUNT', 'reason', 'history', 'warehouse_id', '52120212-0000-0000-0000-00000000ff0f',
+            'adjustment_date', '2026-11-22', 'posting_date', '2026-11-22', 'requires_approval', false,
+            'inventory_account_id', (SELECT id FROM public.gl_accounts WHERE org_id = '52120212-0000-0000-0000-00000000ffff' AND code = '1310'),
+            'increase_account_id', (SELECT id FROM public.gl_accounts WHERE org_id = '52120212-0000-0000-0000-00000000ffff' AND code = '4910'),
+            'decrease_account_id', (SELECT id FROM public.gl_accounts WHERE org_id = '52120212-0000-0000-0000-00000000ffff' AND code = '5110'),
+            'items', jsonb_build_array(jsonb_build_object('product_id', '52120212-0000-0000-0000-00000000ff0a', 'warehouse_id', '52120212-0000-0000-0000-00000000ff0f',
+              'current_qty', 35, 'new_qty', 38, 'difference_qty', 3, 'current_rate', 10, 'new_rate', 10, 'value_difference', 30))))->>'adjustment_id', false);
+          SELECT public.rpc_submit_stock_adjustment(current_setting('s.adj')::uuid);
+          SELECT public.rpc_cancel_stock_adjustment(current_setting('s.adj')::uuid, 'history');
+          SQL
+          psql -v ON_ERROR_STOP=1 -q -d wardah_211 -f scripts/ci/fresh-db/acceptance_212_unchanged_snapshot.sql \
+            -o /tmp/snapshot_before.txt
+
+      - name: RED on 211 (acceptance refused; the behaviour probe finds the five known defects)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if psql -v ON_ERROR_STOP=1 -d wardah_211 \
+               -f scripts/ci/fresh-db/acceptance_212_org_local_date.sql > /tmp/red.out 2>&1; then
+            echo "212 acceptance unexpectedly passed before 212"; exit 1
+          fi
+          grep -q 'AP212_NOT_APPLIED' /tmp/red.out
+          if ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d wardah_211 -f acceptance_212_red_probe.sql ) > /tmp/probe211.out 2>&1; then
+            echo "212 behaviour probe unexpectedly passed before 212"; exit 1
+          fi
+          cat /tmp/probe211.out
+          grep -q 'AP212_PROBE_FAILED: B 1 Dec, B 30 Nov, B rec 1 Dec, B rec 30 Nov, cancel$' /tmp/probe211.out
+
+      - name: Readiness report runs read-only before 212
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -F '|' -v ON_ERROR_STOP=1 -d wardah_211 -c 'SET default_transaction_read_only = on' \
+            -f docs/db/org-local-date-212/readiness_212.sql | tee /tmp/readiness_211.out
+          # The history rows are clean: no zone, bin or reversal finding for S212.
+          if grep -E '^(ORG_TIMEZONE_INVALID|ORG_CALENDAR_TIMEZONE_MISMATCH|SLE_BIN_|SLE_CANCELLED_|SLE_REVERSAL_)' /tmp/readiness_211.out; then
+            echo "unexpected readiness finding on the history rows"; exit 1
+          fi
+
+      - name: Apply 212 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_211 wardah_212
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_212 -f sql/migrations/212_org_local_posting_date.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_212 \
+               -f sql/migrations/212_org_local_posting_date.sql > /tmp/reapply.out 2>&1; then
+            echo "212 re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M212_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Everything else unchanged by 212 (functions, triggers, ACLs, policies, existing rows)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -q -d wardah_212 -f scripts/ci/fresh-db/acceptance_212_unchanged_snapshot.sql \
+            -o /tmp/snapshot_after.txt
+          wc -l /tmp/snapshot_before.txt
+          grep -q '^sle 4 ' /tmp/snapshot_before.txt
+          diff -u /tmp/snapshot_before.txt /tmp/snapshot_after.txt
+          test "$(psql -X -At -d wardah_212 -c 'SELECT count(*) FROM public.stock_ledger_entries WHERE entry_seq IS NOT NULL')" = 0
+
+      - name: Post-212 body fingerprints (runbook §4)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_212 -c 'SET search_path TO pg_catalog' -c "SELECT p.oid::regprocedure::text || ' ' || md5(p.prosrc)
+            FROM pg_proc p WHERE p.proname LIKE '%\_212' ESCAPE '\' OR p.oid IN (SELECT unnest(ARRAY[
+              'public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date)'::regprocedure,
+              'public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid)'::regprocedure,
+              'public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date)'::regprocedure,
+              'public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date,uuid)'::regprocedure,
+              'public.rpc_cancel_stock_adjustment(uuid,text)'::regprocedure,
+              'public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)'::regprocedure,
+              'wardah_internal.mfg_backflush_on_approve_207(uuid,uuid)'::regprocedure,
+              'public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid)'::regprocedure,
+              'wardah_internal.mfg_issue_capture_manual_207()'::regprocedure,
+              'public.rpc_manual_stock_movement_v2(jsonb)'::regprocedure,
+              'public.rpc_post_goods_receipt(jsonb)'::regprocedure,
+              'public.rpc_post_delivery_note(jsonb)'::regprocedure,
+              'public.rpc_create_stock_adjustment(jsonb)'::regprocedure,
+              'public.rpc_create_journal_entry(jsonb)'::regprocedure,
+              'public.wardah_create_posted_voucher_gl(uuid,text,uuid,text,date,text,uuid,uuid,numeric,uuid)'::regprocedure,
+              'public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date)'::regprocedure,
+              'public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date)'::regprocedure,
+              'public.rpc_post_settlement(jsonb)'::regprocedure,
+              'public.rpc_create_matched_supplier_invoice_v149(jsonb)'::regprocedure,
+              'wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone)'::regprocedure,
+              'public.get_stock_balance_at_date(uuid,uuid,date)'::regprocedure,
+              'public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])'::regprocedure])) ORDER BY 1" > /tmp/fp.txt
+          cat > /tmp/fp_want.txt <<'EOF'
+          public.get_stock_balance_at_date(uuid,uuid,date) 91e9d9bf7ff487bd78dc79c3840d2539
+          public.rpc_cancel_stock_adjustment(uuid,text) 91159ad4275c7bd66652ad4f7b3f553e
+          public.rpc_consume_material_event(uuid,uuid,uuid,jsonb) b60f2ec24e05aae8134f0d1bdca9b1a7
+          public.rpc_create_journal_entry(jsonb) 982926ab8a35a5c45ccda71ea7ebe5e7
+          public.rpc_create_matched_supplier_invoice_v149(jsonb) ea2c7b0dd3fde6930b51a691613791a2
+          public.rpc_create_stock_adjustment(jsonb) 7432961613942ba6b151ff3bd38df808
+          public.rpc_manual_stock_movement_v2(jsonb) 5a6dc3f12559771694369b346f9f9e2e
+          public.rpc_post_delivery_note(jsonb) 4aeed6f3cffe25effd85dd503e7edad9
+          public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date) 02176d122274b9914fc99b554d152e16
+          public.rpc_post_goods_receipt(jsonb) e1afe925ededbf97e5c1c17c8b79135c
+          public.rpc_post_settlement(jsonb) d1a87018c9e99aa88b2e4d4d8c6f31bd
+          public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date) cea94e2cdd17e83b9db4ade54e57143c
+          public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid) cc2e82558badf7eea44f8515c5adc84f
+          public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[]) ebe53575df0bda1c4cb78e3aa320e9f1
+          public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date) b4bb1121afcabb865a42843ae01328c4
+          public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid) e493657c9ede6c33c0d0fd3bf6eea226
+          public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date) 6f86c4109c149737bb5a4f68df9c96c2
+          public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date,uuid) 09b4f33e1323653eda398d3e44f1b38d
+          public.wardah_create_posted_voucher_gl(uuid,text,uuid,text,date,text,uuid,uuid,numeric,uuid) 51fd990d792421156b4464ac78d04ada
+          wardah_internal.mfg_backflush_on_approve_207(uuid,uuid) bb2f10405b95b174c90177883bd53f24
+          wardah_internal.mfg_issue_capture_manual_207() 55c427b135627cdb7961d09d7dc02923
+          wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone) de79b8ae0da8ee25b29de2f753e04f36
+          wardah_internal.org_local_date_212(uuid,timestamp with time zone) 55f58283e26e0ebc8d4ef5cc6234a365
+          wardah_internal.org_local_now_212(uuid,timestamp with time zone) bc0a77bcbed189634e1b93796cc57a2c
+          wardah_internal.org_timezone_freeze_212() 665c0e35d576677c7c50c7ec120111b6
+          wardah_internal.sle_entry_seq_immutable_212() 01f45e9afb564fa51ed58c094b6d861d
+          wardah_internal.sle_entry_seq_local_time_212() 7cf623a372dcd0b3b4a95d517caf4bc6
+          EOF
+          sed -i 's/^ *//' /tmp/fp_want.txt
+          diff -u <(sort /tmp/fp_want.txt) <(sort /tmp/fp.txt)
+
+      - name: Run Migration 212 acceptance (clock, freeze, writers, entry_seq, ordering, as-of, cancel, reconciliation)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_212 acc_212
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_212 -f acceptance_212_org_local_date.sql ) 2>&1 | tee /tmp/acc212.out
+          grep -q 'ORG_LOCAL_DATE_212_ACCEPTANCE_OK' /tmp/acc212.out
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d acc_212 -f acceptance_212_red_probe.sql ) 2>&1 | tee /tmp/probe212.out
+          grep -q 'ORG_LOCAL_DATE_212_PROBE_OK' /tmp/probe212.out
+
+      - name: Run Migration 212 concurrency (entry_seq under four sessions)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_212 bash scripts/ci/fresh-db/acceptance_212_concurrency.sh | tee /tmp/conc212.out
+          grep -q 'ORG_LOCAL_DATE_212_CONCURRENCY_OK' /tmp/conc212.out
+
+      - name: Run Migration 212 readiness report acceptance
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_212 bash scripts/ci/fresh-db/acceptance_212_readiness.sh | tee /tmp/ready212.out
+          grep -q 'ORG_LOCAL_DATE_212_READINESS_OK' /tmp/ready212.out
+
+      - name: Existing suites unchanged by 212 (accounting, RBAC, stock, manufacturing)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_144_base_uom_guard.sql \
+                   acceptance_145_uom_stock_write_guard.sql \
+                   acceptance_146_trusted_product_insert_guard.sql \
+                   acceptance_146_uom_master_data_hardening.sql \
+                   acceptance_147_atomic_uom_purchase_order.sql \
+                   acceptance_148_uom_partial_receipts.sql \
+                   acceptance_166_current_permission_contract.sql \
+                   acceptance_167_current_allocation_contract.sql \
+                   acceptance_168_current_tenant_cancel_contract.sql \
+                   acceptance_170_tenant_isolation_and_permission_hardening.sql \
+                   acceptance_171_ai_usage_daily.sql \
+                   acceptance_172_has_permission_exact_key_match.sql \
+                   acceptance_173_has_permission_active_role_check.sql \
+                   acceptance_174_sensitive_permission_class.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_178_journal_rbac.sql \
+                   acceptance_180_legacy_journal_approval_retirement.sql \
+                   acceptance_183_financial_report_read_rbac.sql \
+                   acceptance_184_gl_posting_integrity.sql \
+                   acceptance_185_stock_write_surface_closure.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_209_stage_cost_engine.sql \
+                   acceptance_210_accounting_period_rbac.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_reference_uom.sql \
+                   acceptance_definer_guard_contract.sql; do
+            createdb -T wardah_212 "reg_${f%.sql}"
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+          done
+          PGDATABASE=wardah_212 bash scripts/ci/fresh-db/acceptance_211_concurrency.sh | tail -1 | grep -q 'MATERIAL_ISSUE_LOCAL_WIP_211_CONCURRENCY_OK'
+          echo "PASS acceptance_211_concurrency.sh"
+          PGDATABASE=wardah_212 bash scripts/ci/fresh-db/acceptance_211_readiness.sh | tail -1 | grep -q 'MATERIAL_ISSUE_LOCAL_WIP_211_READINESS_OK'
+          echo "PASS acceptance_211_readiness.sh"
+
+      - name: Suites with documented exceptions under 212 (runbook §7)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # 204 and 206 change organizations.timezone to test their own date rules; 212 freezes the zone on purpose.
+          # With only the 212 freeze trigger disabled, both pass in full.
+          for f in acceptance_204_manufacturing_cost_policies.sql acceptance_206_production_recording.sql; do
+            createdb -T wardah_212 "exc_${f%.sql}"
+            psql -v ON_ERROR_STOP=1 -q -d "exc_${f%.sql}" -c 'ALTER TABLE public.organizations DISABLE TRIGGER zz_org_timezone_freeze_212'
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "exc_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f (212 freeze trigger disabled)"
+          done
+          # As in the 211 workflow: 207 passes with the 211 month-bounds trigger disabled; 208 stops at PR208_1C_MANUAL_ROW.
+          for f in acceptance_207_material_backflush.sql acceptance_208_material_issue_local_period.sql; do
+            createdb -T wardah_212 "exc_${f%.sql}"
+            psql -v ON_ERROR_STOP=1 -q -d "exc_${f%.sql}" \
+              -c 'ALTER TABLE public.stage_wip_log DISABLE TRIGGER zz_stage_wip_month_bounds_211'
+          done
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d exc_acceptance_207_material_backflush \
+              -f acceptance_207_material_backflush.sql ) > /tmp/207.out 2>&1 || { tail -5 /tmp/207.out; exit 1; }
+          echo "PASS acceptance_207_material_backflush.sql (211 bounds trigger disabled)"
+          if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d exc_acceptance_208_material_issue_local_period \
+                 -f acceptance_208_material_issue_local_period.sql ) > /tmp/208.out 2>&1; then
+            echo "208 suite unexpectedly passed"; exit 1
+          fi
+          test "$(grep -c 'ERROR' /tmp/208.out)" = 1
+          grep -q 'ERROR:  PR208_1C_MANUAL_ROW' /tmp/208.out
+          echo "EXPECTED acceptance_208_material_issue_local_period.sql stops at PR208_1C_MANUAL_ROW"
+          # 211 passes everything up to its last catalog check, which counts one CURRENT_DATE in the manual issue's
+          # body: 212 replaces that fallback with the organization-local date on purpose.
+          createdb -T wardah_212 exc_acceptance_211
+          if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d exc_acceptance_211 \
+                 -f acceptance_211_material_issue_local_wip.sql ) > /tmp/211.out 2>&1; then
+            echo "211 suite unexpectedly passed"; exit 1
+          fi
+          test "$(grep -c 'ERROR' /tmp/211.out)" = 1
+          grep -q 'ERROR:  AP211_5_CURRENT_DATE: public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)' /tmp/211.out
+          echo "EXPECTED acceptance_211_material_issue_local_wip.sql stops at AP211_5_CURRENT_DATE (manual issue)"
