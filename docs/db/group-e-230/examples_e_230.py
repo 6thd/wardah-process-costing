@@ -1,6 +1,6 @@
 """Numeric examples of the Group E / #230 decision paper (docs/db/GROUP_E_230_DECISION_PAPER.md).
 
-Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 5: K9 recoverable quantity, cap re-run at the true-up; revision 4 adds K9 unbuild; revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
+Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 6: exact recovery split for decimal qty/price, several true-ups per unbuild; revision 5: K9 recoverable quantity, cap re-run at the true-up; revision 4 adds K9 unbuild; revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
 Every number quoted in the paper is asserted here; a failure stops with the example id.
 Weighted average, as decided for 209 (FIFO refused). Decimal arithmetic, rounding to the halala only at output.
 No database. Imports only docs/db/stage-costing-260/reference_calculator.py (unchanged).
@@ -470,15 +470,40 @@ check("K9 favorable consumption caps at actual (8,800 kg issued)",
 
 
 def recover(lines, fg_value):
-    """lines: [(name, qty, unit_value)]. Recovered value = qty x unit_value per line, capped in total at the FG value removed (no gain):
-    if over, scaled down by largest remainder to the halala; loss = FG value - recovered."""
-    vals = [q * u for _, q, u in lines]
-    tot = sum(vals)
-    if tot > fg_value:
-        cents = int(fg_value * 100)
-        ex = [rc.F(int(v * 100)) * cents / rc.F(int(tot * 100)) for v in vals]
-        vals = [D(c) / 100 for c in rc.largest_remainder(cents, ex)]
+    """lines: [(name, qty, unit_value)] with any decimal qty/price. Review 6: exact Fractions until the single final split, never a per-line
+    truncation first. Exact line values v_i (cents); total T. Target = FG value out if T exceeds it (cap, no gain), else T rounded half-up to
+    the halala; the target is split over the lines by largest remainder in proportion to v_i. Loss = FG value - recovered."""
+    F = rc.F
+    exact = [F(str(q)) * F(str(u)) * 100 for _, q, u in lines]
+    tot = sum(exact, F(0))
+    fg_cents = F(str(fg_value)) * 100
+    assert fg_cents.denominator == 1
+    if tot > fg_cents:
+        target = int(fg_cents)
+    else:
+        target = int(r(D(tot.numerator) / D(tot.denominator) / 100) * 100)
+    ex = [v * target / tot if tot else F(0) for v in exact]
+    vals = [D(c) / 100 for c in rc.largest_remainder(target, ex)]
     return dict(zip([n for n, _, _ in lines], vals)), fg_value - sum(vals)
+
+
+# Review 6 (owner): decimal quantities. 100.125 kg + 40.125 kg at 1.50 = 150.1875 + 60.1875 = 210.375 > 185.00. Revision 5 truncated each
+# line to whole halalas before the split and failed inside largest_remainder; now exact to the final split.
+dq, dl = recover([("m1", D("100.125"), D("1.50")), ("m2", D("40.125"), D("1.50"))], D(185))
+check("K9-0 decimals, capped: m1 (150.1875 x 185 / 210.375)", dq["m1"], "132.07")
+check("K9-0 decimals, capped: m2", dq["m2"], "52.93")
+check("K9-0 decimals, capped: loss", dl, "0.00")
+dq2, dl2 = recover([("m1", D("100.125"), D("1.50")), ("m2", D("40.125"), D("1.50"))], D(250))
+check("K9-0 decimals, uncapped: total 210.375 -> 210.38", dq2["m1"] + dq2["m2"], "210.38")
+check("K9-0 decimals, uncapped: m1", dq2["m1"], "150.19")
+check("K9-0 decimals, uncapped: m2", dq2["m2"], "60.19")
+check("K9-0 decimals, uncapped: loss", dl2, "39.62")
+dq3, dl3 = recover([("pp", D("333.333"), D("1.6025")), ("bag", D("7.5"), D("0.4999")), ("scrap", D("12.75"), D(0))], D("400.01"))
+check("K9-0 three decimal lines, capped at 400.01", sum(dq3.values()), "400.01")
+check("K9-0 three decimal lines, scrap at 0 stays 0", dq3["scrap"], "0.00")
+dq4, dl4 = recover([("pp", D("333.333"), D("1.6025")), ("bag", D("7.5"), D("0.4999")), ("scrap", D("12.75"), D(0))], D(600))
+check("K9-0 three decimal lines, uncapped: 537.9153825 -> 537.92", sum(dq4.values()), "537.92")
+check("K9-0 three decimal lines, uncapped: loss", dl4, "62.08")
 
 
 # K9-1 matching recovery: the recoverable quantity, not the issued one: PP 100 x 9.0 = 900 kg (not 950).
@@ -620,6 +645,90 @@ check("K9-5f uncapped: loss 462 -> 457", l8, "457.00")
 d9, _, l9 = unbuild_trueup([("pp", D(880), unit["pp"]), ("carton", D(85), unit["carton"]), ("bag", D(90), unit["bag"])], fg_out, D(-500))
 check("K9-5g large drop: recovered delta", sum(d9.values()), "-38.00")
 check("K9-5g large drop: loss", l9, "0.00")
+
+# K9-8 (review 6): several true-ups hit one unbuild document (its FG units came from bins carrying D of two provisional receipts, or the same
+# receipt's true-up is followed by a second one). Each true-up starts from the CURRENT state of the document, never from the unbuild moment:
+#   cumulative s = sum of all applied shares; target recovered = recover(uncapped lines, provisional out + cumulative s);
+#   entry = target - currently recorded (per line and loss). The final state depends only on the cumulative s, so any order ends equal, and the
+#   per-line entries telescope (sum of entries = final - initial, no rounding drift). Each true-up is keyed (true-up event, unbuild document):
+#   the same key again posts nothing; the same key with another s is refused.
+class UnbuildDoc:
+    def __init__(self, lines, prov_out):
+        self.lines, self.prov_out = lines, D(prov_out)
+        self.rec, self.loss = recover(lines, self.prov_out)
+        self.initial = (dict(self.rec), self.loss)
+        self.applied, self.entries = {}, []
+
+    def trueup(self, key, s):
+        s = D(s)
+        if key in self.applied:
+            return "REPLAY_NO_ENTRY" if self.applied[key] == s else "MFG_UNBUILD_TRUEUP_KEY_CONFLICT"
+        self.applied[key] = s
+        target, loss = recover(self.lines, self.prov_out + sum(self.applied.values()))
+        entry = {k: target[k] - self.rec[k] for k in target}
+        entry["loss"] = loss - self.loss
+        self.entries.append((key, entry))
+        self.rec, self.loss = target, loss
+        assert self.loss >= 0
+        return entry
+
+
+# Owner's case: FG out provisional 185.00, recovered 183.00 (uncapped), loss 2.00; true-up A s = -4.00, true-up B s = -4.00.
+lines8 = [("pp", D(100), D("1.50")), ("carton", D(33), D(1))]          # 150.00 + 33.00 = 183.00
+for order in (("A", "B"), ("B", "A")):
+    doc = UnbuildDoc(lines8, 185)
+    sv = {"A": -4, "B": -4}
+    for key in order:
+        doc.trueup(key, sv[key])
+    tag = "".join(order)
+    check(f"K9-8 owner case {tag}: FG actual", doc.prov_out + sum(doc.applied.values()), "177.00")
+    check(f"K9-8 owner case {tag}: recovered final", sum(doc.rec.values()), "177.00")
+    check(f"K9-8 owner case {tag}: loss final", doc.loss, "0.00")
+    check(f"K9-8 owner case {tag}: Σ entries = final - initial (recovered)",
+          sum(sum(v for k, v in e.items() if k != "loss") for _, e in doc.entries), str(D(177) - D(183)))
+    check(f"K9-8 owner case {tag}: Σ entries + loss entries = Σ s",
+          sum(sum(e.values()) for _, e in doc.entries), "-8.00")
+doc = UnbuildDoc(lines8, 185)
+e1 = doc.trueup("A", -4)
+check("K9-8 first true-up: recovered entry (loss 2.00 absorbs first)", e1["pp"] + e1["carton"], "-2.00")
+check("K9-8 first true-up: loss entry", e1["loss"], "-2.00")
+e2 = doc.trueup("B", -4)
+check("K9-8 second true-up starts from 181.00: recovered entry", e2["pp"] + e2["carton"], "-4.00")
+check("K9-8 second true-up: loss entry", e2["loss"], "0.00")
+expect("K9-8 same key replayed: no entry", doc.trueup("B", -4), "REPLAY_NO_ENTRY")
+expect("K9-8 same key, other amount: refused", doc.trueup("B", -3), "MFG_UNBUILD_TRUEUP_KEY_CONFLICT")
+check("K9-8 entries posted once each", D(len(doc.entries)), "2")
+# Mixed signs, both orders: A = -4.00, B = +5.00 -> cumulative +1.00 -> FG 186.00 >= 183.00 -> recovered 183.00, loss 3.00.
+finals = []
+for order in (("A", "B"), ("B", "A")):
+    doc = UnbuildDoc(lines8, 185)
+    sv = {"A": -4, "B": 5}
+    path = []
+    for key in order:
+        doc.trueup(key, sv[key])
+        path.append((sum(doc.rec.values()), doc.loss))
+    tag = "".join(order)
+    check(f"K9-8 mixed {tag}: recovered final", sum(doc.rec.values()), "183.00")
+    check(f"K9-8 mixed {tag}: loss final", doc.loss, "3.00")
+    check(f"K9-8 mixed {tag}: loss after the first true-up (never negative)", path[0][1], "0.00" if tag == "AB" else "7.00")
+    finals.append((dict(doc.rec), doc.loss))
+check("K9-8 mixed: both orders end per line equal", D(int(finals[0] == finals[1])), "1")
+# Mixed signs crossing the cap with decimals, both orders, compared per line: 100.125 kg + 40.125 kg at 1.50 (210.375), FG 205.00,
+# A = -30.00, B = +12.34 -> FG 187.34 (capped).
+dec = [("m1", D("100.125"), D("1.50")), ("m2", D("40.125"), D("1.50"))]
+ends = []
+for order in (("A", "B"), ("B", "A")):
+    doc = UnbuildDoc(dec, 205)
+    sv = {"A": D("-30"), "B": D("12.34")}
+    for key in order:
+        doc.trueup(key, sv[key])
+    ends.append((dict(doc.rec), doc.loss))
+    check(f"K9-8 decimal mixed {''.join(order)}: recovered = FG 187.34 (cap)", sum(doc.rec.values()), "187.34")
+    check(f"K9-8 decimal mixed {''.join(order)}: Σ all entries = Σ s",
+          sum(sum(e.values()) for _, e in doc.entries), "-17.66")
+check("K9-8 decimal mixed: m1 equal in both orders", ends[0][0]["m1"], str(ends[1][0]["m1"]))
+check("K9-8 decimal mixed: m2 equal in both orders", ends[0][0]["m2"], str(ends[1][0]["m2"]))
+check("K9-8 decimal mixed: equal to a single true-up of the sum", ends[0][0]["m1"], str(recover(dec, D("187.34"))[0]["m1"]))
 
 # K2 date reconciliation (owner review): provisional FG receipts dated in November, November calc posted on 8 December.
 # Entries touching an inventory account take their SLE date; the true-up revalues stock on 8 December, so at 30 November
