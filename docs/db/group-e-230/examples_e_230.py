@@ -1,6 +1,6 @@
 """Numeric examples of the Group E / #230 decision paper (docs/db/GROUP_E_230_DECISION_PAPER.md).
 
-Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 6: exact recovery split for decimal qty/price, several true-ups per unbuild; revision 5: K9 recoverable quantity, cap re-run at the true-up; revision 4 adds K9 unbuild; revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
+Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 7: cumulative destination allocation per recovered line; revision 6: exact recovery split for decimal qty/price, several true-ups per unbuild; revision 5: K9 recoverable quantity, cap re-run at the true-up; revision 4 adds K9 unbuild; revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
 Every number quoted in the paper is asserted here; a failure stops with the example id.
 Weighted average, as decided for 209 (FIFO refused). Decimal arithmetic, rounding to the halala only at output.
 No database. Imports only docs/db/stage-costing-260/reference_calculator.py (unchanged).
@@ -729,6 +729,85 @@ for order in (("A", "B"), ("B", "A")):
 check("K9-8 decimal mixed: m1 equal in both orders", ends[0][0]["m1"], str(ends[1][0]["m1"]))
 check("K9-8 decimal mixed: m2 equal in both orders", ends[0][0]["m2"], str(ends[1][0]["m2"]))
 check("K9-8 decimal mixed: equal to a single true-up of the sum", ends[0][0]["m1"], str(recover(dec, D("187.34"))[0]["m1"]))
+
+# K9-9 (review 7): cumulative allocation at destination level too. When a recovered line receives several true-up entries, rounding each
+# entry's replay on its own can leave the halalas on different destinations depending on the order. Rule: at every true-up, the line's
+# CUMULATIVE delta (recorded now - recorded at the unbuild) is replayed exactly and rounded once; the posting per destination is that target
+# minus what was already posted there. Final destination amounts then depend only on the cumulative delta.
+def follow_line(events_after_unbuild, line_bin, qty, cum_cents):
+    ev = [("receipt", "UL", line_bin, qty, cum_cents)] + events_after_unbuild
+    return replay(ev) if cum_cents else {}
+
+
+class UnbuildDocTracked(UnbuildDoc):
+    def __init__(self, lines, prov_out, line_bins, after):
+        super().__init__(lines, prov_out)
+        self.line_bins, self.after = line_bins, after          # line -> (bin, qty); line -> events after the unbuild
+        self.posted = {k: {} for k in line_bins}               # line -> destination -> amount posted so far
+        self.dest_entries = []
+
+    def trueup(self, key, s):
+        e = super().trueup(key, s)
+        if not isinstance(e, dict):
+            return e
+        for line, (b, q) in self.line_bins.items():
+            cum = int((self.rec[line] - self.initial[0][line]) * 100)
+            target = follow_line(self.after[line], b, q, cum)
+            done = self.posted[line]
+            post = {d: target.get(d, D(0)) - done.get(d, D(0)) for d in set(target) | set(done)}
+            post = {d: v for d, v in post.items() if v}
+            for d, v in post.items():
+                done[d] = done.get(d, D(0)) + v
+            self.dest_entries.append((key, line, post))
+        return e
+
+
+def naive_follow(doc_entries, line_bins, after):
+    """Revision 6 behaviour (rejected): each entry replayed and rounded on its own, then summed."""
+    out = {}
+    for _, e in doc_entries:
+        for line, (b, q) in line_bins.items():
+            for d, v in follow_line(after[line], b, q, int(e[line] * 100)).items():
+                out[d] = out.get(d, D(0)) + v
+    return out
+
+
+# Owner's case: FG provisional 185.00; one recovered line 100 kg x 1.8501 = 185.01 > 185.00 (capped to 185.00); half of it sold after the
+# unbuild; true-ups -0.01 and +0.02 in both orders. Document state: 185.00 -> 184.99 -> 185.01, or 185.00 -> 185.00 -> 185.01.
+lines9 = [("pp", D(100), D("1.8501"))]
+bins9 = {"pp": ("RM-PP", 100)}
+after9 = {"pp": [("out", "s9", "RM-PP", 50, "sales")]}
+res, naive = {}, {}
+for order in (("A", "B"), ("B", "A")):
+    doc = UnbuildDocTracked(lines9, 185, bins9, after9)
+    sv = {"A": D("-0.01"), "B": D("0.02")}
+    for key in order:
+        doc.trueup(key, sv[key])
+    tag = "".join(order)
+    check(f"K9-9 {tag}: document recovered final", sum(doc.rec.values()), "185.01")
+    res[tag] = dict(doc.posted["pp"])
+    naive[tag] = naive_follow(doc.entries, bins9, after9)
+    check(f"K9-9 {tag}: Σ destination postings = cumulative line delta", sum(res[tag].values()), "0.01")
+check("K9-9 naive per-entry rounding differs by order (rejected): RM-PP",
+      D(int(naive["AB"].get("bin:RM-PP", D(0)) != naive["BA"].get("bin:RM-PP", D(0)))), "1")
+check("K9-9 cumulative: RM-PP equal in both orders", res["AB"].get("bin:RM-PP", D(0)), str(res["BA"].get("bin:RM-PP", D(0))))
+check("K9-9 cumulative: COGS equal in both orders", res["AB"].get("sales", D(0)), str(res["BA"].get("sales", D(0))))
+check("K9-9 cumulative = one replay of +0.01 (tie to the earlier key)", res["AB"].get("bin:RM-PP", D(0)), "0.01")
+check("K9-9 cumulative: COGS", res["AB"].get("sales", D(0)), "0.00")
+# Three true-ups in all six orders with two lines and a transfer: final destination postings identical.
+from itertools import permutations
+lines10 = [("m1", D("100.125"), D("1.50")), ("m2", D("40.125"), D("1.50"))]
+bins10 = {"m1": ("W-A", 100125), "m2": ("W-B", 40125)}         # quantities in grams for the replay
+after10 = {"m1": [("in", "W-A", 7000), ("out", "x1", "W-A", 33300, "mo_z")],
+           "m2": [("xfer", "W-B", 10000, "W-C"), ("out", "x2", "W-B", 12500, "sales")]}
+sv10 = {"A": D("-30"), "B": D("12.34"), "C": D("-0.07")}
+finals10 = set()
+for order in permutations("ABC"):
+    doc = UnbuildDocTracked(lines10, 205, bins10, after10)
+    for key in order:
+        doc.trueup(key, sv10[key])
+    finals10.add(tuple(sorted((ln, d, v) for ln, m in doc.posted.items() for d, v in m.items())))
+check("K9-9 three true-ups, six orders: one final destination allocation", D(len(finals10)), "1")
 
 # K2 date reconciliation (owner review): provisional FG receipts dated in November, November calc posted on 8 December.
 # Entries touching an inventory account take their SLE date; the true-up revalues stock on 8 December, so at 30 November
