@@ -12,7 +12,10 @@ dropdb --if-exists "$DB" >/dev/null 2>&1
 createdb -T "$SRC" "$DB"
 psql -X -q -v ON_ERROR_STOP=1 -d "$DB" --single-transaction -f "$HERE/acceptance_211_fixtures.sql" > /dev/null 2>&1
 # The report also runs before 211 (the 206 calendar table is its only manufacturing dependency) and read-only.
-GOT=$(psql -X -At -F '|' -v ON_ERROR_STOP=1 -d "$DB" -c 'SET default_transaction_read_only = on' -f "$REPORT" | grep -v '^SET$' | cut -d'|' -f1-3)
+# Only the fixture organizations (A and N) are compared: the source database may hold other seeded rows (the CI
+# snapshot seeds an organization of its own).
+GOT=$(psql -X -At -F '|' -v ON_ERROR_STOP=1 -d "$DB" -c 'SET default_transaction_read_only = on' -f "$REPORT" | grep -v '^SET$' \
+  | grep -E '^[A-Z_]+\|52110211-0000-0000-0000-0000000000a[13]\|' | cut -d'|' -f1-3)
 WANT='LOG_NOT_CALENDAR_MONTH|52110211-0000-0000-0000-0000000000a1|52110211-0000-0000-0000-0000000006a1
 LOG_NOT_CALENDAR_MONTH|52110211-0000-0000-0000-0000000000a1|52110211-0000-0000-0000-0000000006a2
 ORG_WITHOUT_CALENDAR|52110211-0000-0000-0000-0000000000a3|AP211 no calendar
