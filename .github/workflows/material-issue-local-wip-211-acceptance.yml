@@ -1,0 +1,239 @@
+name: Material Issue Local WIP 211 Acceptance
+
+# Migration 211 closes OPEN-208-1 and OPEN-208-3: the manual issue (M192/194), the manual-issue capture trigger (207),
+# the issue screen (195) and open_stage_wip (198) choose the stage WIP log by the organization's local date from the
+# 206 calendar, like the automatic issue since 208; the first issue of a month opens the month log of a continuing
+# stage (manual and automatic, owner decision Q1 = a, Q1-b); every new log is one calendar month (Q2); no calendar in
+# force refuses (Q3). RED on 210, GREEN after 211; re-apply refused; every other function, trigger, ACL and policy is
+# byte-identical; manual-versus-automatic first issue of a month opens one log and writes one audit row; the readiness
+# report finds exactly the seeded gaps; the earlier suites stay green (207 and 208 with the documented exceptions).
+# See sql/migrations/211_material_issue_local_wip_period.sql and docs/db/MATERIAL_ISSUE_LOCAL_WIP_211_RUNBOOK.md.
+# Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/211_material_issue_local_wip_period.sql'
+      - 'scripts/ci/fresh-db/acceptance_211_*'
+      - 'docs/db/material-issue-local-wip-211/**'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/material-issue-local-wip-211-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Material issue local WIP period (211)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Resolve Baseline pair and the chain before 211
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 211)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          grep -q '^210_accounting_period_rbac.sql$' /tmp/chain_order_full.txt
+          # 211 follows 210 directly; it is applied by hand below.
+          test "$(sed -n '/^210_accounting_period_rbac.sql$/,$p' /tmp/chain_order_full.txt | head -n 2 | tr '\n' ' ')" \
+            = '210_accounting_period_rbac.sql 211_material_issue_local_wip_period.sql '
+          sed '/^211_material_issue_local_wip_period.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre211_order.txt
+
+      - name: Build fresh database through 210
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_210
+          psql -v ON_ERROR_STOP=1 -d wardah_210 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_210 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_210 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_210.txt PGDATABASE=wardah_210 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre211_order.txt
+          # A legacy log that is not a calendar month, so the snapshot proves 211 reads and changes no existing row.
+          psql -v ON_ERROR_STOP=1 -q -d wardah_210 <<'SQL'
+          INSERT INTO public.organizations (id, name, code) VALUES ('52110211-0000-0000-0000-00000000ffff', 'S211', 'S211');
+          INSERT INTO public.items (id, org_id, code, name)
+          VALUES ('52110211-0000-0000-0000-00000000ff01', '52110211-0000-0000-0000-00000000ffff', 'S211-FG', 'FG');
+          INSERT INTO public.manufacturing_stages (id, org_id, code, name, order_sequence, is_active)
+          VALUES ('52110211-0000-0000-0000-00000000ff02', '52110211-0000-0000-0000-00000000ffff', 'S211-ST', 'Stage', 10, true);
+          INSERT INTO public.manufacturing_orders (id, org_id, order_number, item_id, quantity, status)
+          VALUES ('52110211-0000-0000-0000-00000000ff03', '52110211-0000-0000-0000-00000000ffff', 'S211-MO',
+                  '52110211-0000-0000-0000-00000000ff01', 10, 'in_progress');
+          INSERT INTO public.stage_wip_log (org_id, mo_id, stage_id, period_start, period_end)
+          VALUES ('52110211-0000-0000-0000-00000000ffff', '52110211-0000-0000-0000-00000000ff03',
+                  '52110211-0000-0000-0000-00000000ff02', '2030-01-10', '2030-02-09');
+          SQL
+          psql -v ON_ERROR_STOP=1 -q -d wardah_210 -f scripts/ci/fresh-db/acceptance_211_unchanged_snapshot.sql \
+            -o /tmp/snapshot_before.txt
+
+      - name: RED on 210 (manual issue still on the database date, no auto-open)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if psql -v ON_ERROR_STOP=1 -d wardah_210 \
+               -f scripts/ci/fresh-db/acceptance_211_material_issue_local_wip.sql > /tmp/red.out 2>&1; then
+            echo "211 acceptance unexpectedly passed before 211"; exit 1
+          fi
+          grep -q 'AP211_NOT_APPLIED' /tmp/red.out
+
+      - name: Readiness report runs read-only before 211
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -v ON_ERROR_STOP=1 -d wardah_210 -c 'SET default_transaction_read_only = on' \
+            -f docs/db/material-issue-local-wip-211/readiness_211.sql | tee /tmp/readiness_210.out
+          # The seeded legacy log is the one finding.
+          grep -q '^LOG_NOT_CALENDAR_MONTH|52110211-0000-0000-0000-00000000ffff|' /tmp/readiness_210.out
+
+      - name: Apply 211 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_210 wardah_211
+          psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_211 -f sql/migrations/211_material_issue_local_wip_period.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_211 \
+               -f sql/migrations/211_material_issue_local_wip_period.sql > /tmp/reapply.out 2>&1; then
+            echo "211 re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M211_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Everything else unchanged by 211 (functions, triggers, ACLs, policies, WIP and audit rows)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -q -d wardah_211 -f scripts/ci/fresh-db/acceptance_211_unchanged_snapshot.sql \
+            -o /tmp/snapshot_after.txt
+          wc -l /tmp/snapshot_before.txt
+          diff -u /tmp/snapshot_before.txt /tmp/snapshot_after.txt
+
+      - name: Post-211 body fingerprints (runbook §4)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # search_path pg_catalog so regprocedure prints every name schema-qualified.
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_211 -c 'SET search_path TO pg_catalog' -c "SELECT p.oid::regprocedure::text || ' ' || md5(p.prosrc)
+            FROM pg_proc p WHERE p.oid IN (
+              'public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)'::regprocedure,
+              'public.rpc_manage_material_issue_setup(uuid,uuid,jsonb,uuid)'::regprocedure,
+              'public.rpc_get_material_issue_context(uuid)'::regprocedure,
+              'wardah_internal.mfg_issue_capture_manual_207()'::regprocedure,
+              'wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean)'::regprocedure,
+              'wardah_internal.mfg_wip_open_current_211(uuid,uuid,uuid,text)'::regprocedure,
+              'wardah_internal.stage_wip_month_bounds_211()'::regprocedure) ORDER BY 1" > /tmp/fp.txt
+          cat > /tmp/fp_want.txt <<'EOF'
+          public.rpc_consume_material_event(uuid,uuid,uuid,jsonb) 47d1565e25308507c2634c9677956f8e
+          public.rpc_get_material_issue_context(uuid) 9e7e5375638a009aa481feb7e7e6bc2d
+          public.rpc_manage_material_issue_setup(uuid,uuid,jsonb,uuid) c37eaccbde28ed65ab1907d0b2370173
+          wardah_internal.mfg_issue_capture_manual_207() f7018d7f868e7a9478e7445683110af2
+          wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean) b42cc3e8363125d86a20e4175b33e83f
+          wardah_internal.mfg_wip_open_current_211(uuid,uuid,uuid,text) a5114014ae1e0d2617a9cf49b8f01e6f
+          wardah_internal.stage_wip_month_bounds_211() 783f8c30a38b9ad7f58005c7f825472c
+          EOF
+          sed -i 's/^ *//' /tmp/fp_want.txt
+          diff -u <(sort /tmp/fp_want.txt) <(sort /tmp/fp.txt)
+
+      - name: Run Migration 211 acceptance (local date, auto-open, month bounds, no calendar, catalog)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_211 acc_211
+          psql -v ON_ERROR_STOP=1 -d acc_211 \
+            -f scripts/ci/fresh-db/acceptance_211_material_issue_local_wip.sql 2>&1 | tee /tmp/acc211.out
+          grep -q 'MATERIAL_ISSUE_LOCAL_WIP_211_ACCEPTANCE_OK' /tmp/acc211.out
+
+      - name: Run Migration 211 concurrency (manual and automatic first issue of the month, both orders)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_211 bash scripts/ci/fresh-db/acceptance_211_concurrency.sh | tee /tmp/conc211.out
+          grep -q 'MATERIAL_ISSUE_LOCAL_WIP_211_CONCURRENCY_OK' /tmp/conc211.out
+
+      - name: Run Migration 211 readiness report acceptance
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_211 bash scripts/ci/fresh-db/acceptance_211_readiness.sh | tee /tmp/ready211.out
+          grep -q 'MATERIAL_ISSUE_LOCAL_WIP_211_READINESS_OK' /tmp/ready211.out
+
+      - name: Existing suites unchanged by 211 (accounting, RBAC 170-176, manufacturing)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_166_current_permission_contract.sql \
+                   acceptance_167_current_allocation_contract.sql \
+                   acceptance_168_current_tenant_cancel_contract.sql \
+                   acceptance_170_tenant_isolation_and_permission_hardening.sql \
+                   acceptance_172_has_permission_exact_key_match.sql \
+                   acceptance_173_has_permission_active_role_check.sql \
+                   acceptance_174_sensitive_permission_class.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_178_journal_rbac.sql \
+                   acceptance_183_financial_report_read_rbac.sql \
+                   acceptance_184_gl_posting_integrity.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_definer_guard_contract.sql \
+                   acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_203_stage_wip_mo_lock.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_206_production_recording.sql \
+                   acceptance_209_stage_cost_engine.sql \
+                   acceptance_210_accounting_period_rbac.sql; do
+            createdb -T wardah_211 "reg_${f%.sql}"
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+          done
+
+      - name: 207 and 208 suites under 211 (documented exceptions, runbook §7)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          # Their fixtures insert one-day or three-day stage WIP logs, which 211 now refuses (Q2). With only the 211
+          # bounds trigger disabled, 207 passes in full. 208 then fails exactly at PR208_1C_MANUAL_ROW: that check
+          # asserted the manual issue still chose the UTC-date log, which 211 changes on purpose (OPEN-208-1).
+          for f in acceptance_207_material_backflush.sql acceptance_208_material_issue_local_period.sql; do
+            createdb -T wardah_211 "reg_${f%.sql}"
+            psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" \
+              -c 'ALTER TABLE public.stage_wip_log DISABLE TRIGGER zz_stage_wip_month_bounds_211'
+          done
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d reg_acceptance_207_material_backflush \
+              -f acceptance_207_material_backflush.sql ) > /tmp/207.out 2>&1 || { tail -5 /tmp/207.out; exit 1; }
+          echo "PASS acceptance_207_material_backflush.sql (211 bounds trigger disabled)"
+          if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d reg_acceptance_208_material_issue_local_period \
+                 -f acceptance_208_material_issue_local_period.sql ) > /tmp/208.out 2>&1; then
+            echo "208 suite unexpectedly passed: the manual issue should no longer use the UTC-date log"; exit 1
+          fi
+          test "$(grep -c 'ERROR' /tmp/208.out)" = 1
+          grep -q 'ERROR:  PR208_1C_MANUAL_ROW' /tmp/208.out
+          echo "EXPECTED acceptance_208_material_issue_local_period.sql stops at PR208_1C_MANUAL_ROW"

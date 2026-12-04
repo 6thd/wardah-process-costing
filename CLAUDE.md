@@ -304,6 +304,14 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   بالـwildcard). الدالتان تُستبدلان ببصمة، وتفحصان صلاحية الحالة الهدف قبل قراءة الفترة، وتقفلان الصف، وتدقّقان كل تغيير. الكتابة
   المباشرة على `accounting_periods` مغلقة (`SELECT` فقط)، وحارس الجدول يمنع حتى المالك من إعادة `permanently_closed` أو حذف فترة غير
   مفتوحة. **بصمات الدالتين بعد 210 في §3 من الـrunbook — 217 تضيف حارس الإغلاق فوقها.** الشرط التشغيلي (دور صريح لإعادة الفتح) في §5.
+- `sql/migrations/211_material_issue_local_wip_period.sql` +
+  `docs/db/MATERIAL_ISSUE_LOCAL_WIP_211_RUNBOOK.md` +
+  `.github/workflows/material-issue-local-wip-211-acceptance.yml` — **Migration 211 (في المستودع فقط على فرع Draft PR #345، غير مدموجة وغير
+  مطبّقة؛ بعد 210 بالترتيب فقط)**: OPEN-208-1 وOPEN-208-3 بقرارات المالك ق1–ق3 (2026-12-04). الصرف اليدوي M192/194 وtrigger الالتقاط 207 وشاشة
+  الصرف 195 و`open_stage_wip` 198 تختار صف WIP بتاريخ المؤسسة المحلي (`mfg_issue_local_date_208`) لا `CURRENT_DATE`؛ أول صرف في الشهر (يدوي أو
+  آلي) يفتح صف الشهر لمرحلة مستمرة فقط، بصلاحية `manufacturing.stage_costs.create` عند الإنشاء وحده، وبتدقيق، في معاملة الصرف نفسها؛ كل صف جديد
+  شهر تقويمي كامل؛ بلا تقويم يُرفض. `posting_date` باقٍ على UTC حتى 212. **بصمات الأجسام الخمسة بعد 211 في §4 من الـrunbook**، وتقرير الجاهزية
+  (بلا إصلاح ولا منح تلقائي) في §5، واستثناءات حزمتي 207/208 في §7.
 
 ## Baseline
 
