@@ -17,7 +17,7 @@ INSERT INTO public.user_organizations (user_id, org_id, role, is_active, is_org_
 VALUES ('52120212-0000-0000-0000-0000000000b1', '52120212-0000-0000-0000-0000000000ba', 'admin', true, true);
 INSERT INTO public.warehouses (id, org_id, code, name) VALUES ('52120212-0000-0000-0000-0000000000bf', '52120212-0000-0000-0000-0000000000ba', 'AP212-PBW', 'W');
 INSERT INTO public.products (id, org_id, code, name, base_uom_id, valuation_method, is_stockable)
-SELECT v.id::uuid, '52120212-0000-0000-0000-0000000000ba', v.code, v.code, (SELECT id FROM public.uoms WHERE code = 'KG' AND org_id IS NULL), 'Weighted Average', true
+SELECT v.id::uuid, '52120212-0000-0000-0000-0000000000ba', v.code, v.code || ' product', (SELECT id FROM public.uoms WHERE code = 'KG' AND org_id IS NULL), 'Weighted Average', true
 FROM (VALUES ('52120212-0000-0000-0000-0000000000c1', 'AP212-PB-1'), ('52120212-0000-0000-0000-0000000000c2', 'AP212-PB-2')) v(id, code);
 INSERT INTO public.gl_accounts (id, org_id, code, name, category, subtype, normal_balance, allow_posting, is_active)
 SELECT gen_random_uuid(), '52120212-0000-0000-0000-0000000000ba', a.c, a.n, a.cat, a.sub, a.nb, true, true
