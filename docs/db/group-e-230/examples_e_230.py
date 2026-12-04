@@ -1,6 +1,6 @@
 """Numeric examples of the Group E / #230 decision paper (docs/db/GROUP_E_230_DECISION_PAPER.md).
 
-Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 1: EH1 via the contract reference calculator)
+Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
 Every number quoted in the paper is asserted here; a failure stops with the example id.
 Weighted average, as decided for 209 (FIFO refused). Decimal arithmetic, rounding to the halala only at output.
 No database. Imports only docs/db/stage-costing-260/reference_calculator.py (unchanged).
@@ -174,90 +174,275 @@ check("K5c true-up total", diff, "-45.00")
 check("K5c on-hand share (30)", diff * D(30) / D(90), "-15.00")
 check("K5c COGS share (60)", diff * D(60) / D(90), "-30.00")
 
-# K5c true-up replay (revision 2, owner review 2026-12-04): moving average is linear in value, so the true-up D of a provisional
+# K5c true-up replay (revision 3, owner review 3 2026-12-04). Moving average is linear in value, so the true-up D of a provisional
 # receipt is exactly what re-running the per-bin moving average with the actual value would change. D attaches to the receiving bin
-# at the receipt and then moves with every later event: an issue of x from a bin holding Q takes x/Q of that bin's open D; a transfer
-# carries its share into the destination bin; a customer return brings back the share its quantity took; events BEFORE the receipt
-# take nothing. Exact fractions, then largest remainder to the halala over all destinations.
-def replay(d_cents, receipt_bin, events):
-    """events: ('open'|'in', bin, qty) | ('out', bin, qty, dest) | ('xfer', src, qty, dst) | ('return', dest_from, qty, bin)
-    in time order; exactly one ('receipt', bin, qty) marks the provisional receipt."""
-    F = rc.F
-    q, open_d, dest, taken = {}, {}, {}, {}
+# at the receipt and then moves with every later event:
+#   - an issue/sale event of x from a bin holding Q takes x/Q of that bin's open D, and the event REMEMBERS its own share;
+#   - a transfer carries its share into the destination bin (a transfer before the receipt carries 0, it never fails);
+#   - a customer return is LINKED to its original sale event and brings back share_event * x / qty_event of that event only,
+#     so a return of a sale made before the receipt brings back exactly 0 (never a pooled average of the customer's sales);
+#   - events before the receipt take nothing.
+# Several provisional receipts: each receipt has its own D, replayed independently (linearity) and rounded to the halala on its
+# own (largest remainder per receipt), because each receipt's true-up is its own journal entry. `avco_oracle` below re-runs the
+# full moving average twice (provisional vs actual) as an independent check: its exact per-destination differences must equal the
+# replay's exact allocation, before rounding, in every scenario.
+F = rc.F
+
+
+def _replay_one(rid, d_cents, events):
+    q, open_d, dest = {}, {}, {}
+    sale = {}  # event id -> [destination, remaining qty, remaining share]
     seen = False
     for ev in events:
         kind = ev[0]
         if kind in ("open", "in"):
             q[ev[1]] = q.get(ev[1], 0) + ev[2]
         elif kind == "receipt":
-            q[ev[1]] = q.get(ev[1], 0) + ev[2]
-            open_d[ev[1]] = open_d.get(ev[1], F(0)) + F(d_cents)
-            seen = True
+            _, r_id, b, x, d = ev
+            q[b] = q.get(b, 0) + x
+            if r_id == rid:
+                assert d == d_cents
+                open_d[b] = open_d.get(b, F(0)) + F(d)
+                seen = True
         elif kind == "out":
-            _, b, x, to = ev
-            share = open_d.get(b, F(0)) * x / q[b] if q[b] else F(0)
+            _, eid, b, x, to = ev
+            assert eid not in sale and x <= q[b]
+            share = open_d.get(b, F(0)) * x / q[b]
             open_d[b] = open_d.get(b, F(0)) - share
             q[b] -= x
             dest[to] = dest.get(to, F(0)) + share
-            taken[to] = taken.get(to, 0) + x
+            sale[eid] = [to, x, share]
         elif kind == "xfer":
             _, b, x, to = ev
-            share = open_d.get(b, F(0)) * x / q[b] if q[b] else F(0)
-            open_d[b] -= share
+            assert x <= q.get(b, 0)
+            share = open_d.get(b, F(0)) * x / q[b]
+            open_d[b] = open_d.get(b, F(0)) - share
             q[b] -= x
             q[to] = q.get(to, 0) + x
             open_d[to] = open_d.get(to, F(0)) + share
         elif kind == "return":
-            _, frm, x, b = ev
-            share = dest[frm] * x / taken[frm]
-            dest[frm] -= share
-            taken[frm] -= x
-            q[b] += x
-            open_d[b] = open_d.get(b, F(0)) + share
-    assert seen
-    parts = [("bin:" + k, v) for k, v in sorted(open_d.items())] + sorted(dest.items())
-    total = sum(v for _, v in parts)
-    assert total == d_cents
+            _, eid, x, b = ev
+            to, left, sh = sale[eid]          # KeyError = return without its original sale event: refused, as in the design
+            assert 0 < x <= left
+            back = sh * x / left
+            sale[eid] = [to, left - x, sh - back]
+            dest[to] -= back
+            q[b] = q.get(b, 0) + x
+            open_d[b] = open_d.get(b, F(0)) + back
+        else:
+            raise ValueError(kind)
+    assert seen, rid
+    exact = {"bin:" + k: v for k, v in open_d.items()}
+    exact.update(dest)
+    assert sum(exact.values(), F(0)) == d_cents
+    return exact
+
+
+def _round(d_cents, exact):
+    keys = sorted(exact)
     sign = -1 if d_cents < 0 else 1
-    vals = rc.largest_remainder(abs(d_cents), [abs(v) for _, v in parts])
-    return {k: D(sign * v) / 100 for (k, _), v in zip(parts, vals)}
+    vals = rc.largest_remainder(abs(d_cents), [abs(exact[k]) for k in keys])
+    return dict(zip(keys, (sign * v for v in vals)))
 
 
-r0 = replay(-4500, "W1", [("receipt", "W1", 90), ("out", "W1", 60, "sales")])
+def replay(events, detail=False):
+    """events in time order: ('open'|'in', bin, qty) | ('receipt', rid, bin, qty, d_cents) | ('out', event_id, bin, qty, dest)
+    | ('xfer', src, qty, dst) | ('return', sale_event_id, qty, bin). Returns {destination: Decimal} summed over receipts, each
+    receipt rounded on its own; with detail=True also {rid: {destination: Decimal}} and the exact Fractions."""
+    rids = [(ev[1], ev[4]) for ev in events if ev[0] == "receipt"]
+    assert len({r_ for r_, _ in rids}) == len(rids)
+    per, exact_all = {}, {}
+    for rid, d in rids:
+        ex = _replay_one(rid, d, events)
+        per[rid] = {k: D(v) / 100 for k, v in _round(d, ex).items()}
+        for k, v in ex.items():
+            exact_all[k] = exact_all.get(k, F(0)) + v
+    tot = {}
+    for alloc in per.values():
+        for k, v in alloc.items():
+            tot[k] = tot.get(k, D(0)) + v
+    return (tot, per, exact_all) if detail else tot
+
+
+def avco_oracle(events, unit_cost_open, prov_rate, actual_rate):
+    """Independent check: full per-bin moving average run twice, provisional rates vs actual rates (cents per unit, Fractions);
+    returns are re-received at their own sale event's unit cost. Returns exact {destination: actual - provisional} in cents."""
+    def run(rates):
+        q, v, dest, sale = {}, {}, {}, {}
+        for ev in events:
+            kind = ev[0]
+            if kind in ("open", "in"):
+                b, x = ev[1], ev[2]
+                q[b] = q.get(b, 0) + x
+                v[b] = v.get(b, F(0)) + F(unit_cost_open) * x
+            elif kind == "receipt":
+                _, rid, b, x, _d = ev
+                q[b] = q.get(b, 0) + x
+                v[b] = v.get(b, F(0)) + rates[rid] * x
+            elif kind in ("out", "xfer"):
+                if kind == "out":
+                    _, eid, b, x, to = ev
+                else:
+                    _, b, x, to = ev
+                cost = v[b] * x / q[b]
+                v[b] -= cost
+                q[b] -= x
+                if kind == "out":
+                    dest[to] = dest.get(to, F(0)) + cost
+                    sale[eid] = [to, x, cost]
+                else:
+                    q[to] = q.get(to, 0) + x
+                    v[to] = v.get(to, F(0)) + cost
+            elif kind == "return":
+                _, eid, x, b = ev
+                to, left, c = sale[eid]
+                back = c * x / left
+                sale[eid] = [to, left - x, c - back]
+                dest[to] -= back
+                q[b] = q.get(b, 0) + x
+                v[b] = v.get(b, F(0)) + back
+        out = {"bin:" + k: val for k, val in v.items()}
+        out.update(dest)
+        return out
+    a, p = run(actual_rate), run(prov_rate)
+    return {k: a.get(k, F(0)) - p.get(k, F(0)) for k in set(a) | set(p)}
+
+
+def oracle_matches(events, open_rate=1700):
+    """Provisional/actual unit rates from each receipt's qty and D (D = qty * (actual - provisional)); assert exact equality."""
+    prov, act = {}, {}
+    for ev in events:
+        if ev[0] == "receipt":
+            _, rid, _b, x, d = ev
+            prov[rid] = F(1850)
+            act[rid] = F(1850) + F(d) / x
+    _, _, exact = replay(events, detail=True)
+    orc = avco_oracle(events, open_rate, prov, act)
+    keys = set(exact) | {k for k, v in orc.items() if v != 0}
+    return all(exact.get(k, F(0)) == orc.get(k, F(0)) for k in keys)
+
+
+def oracle_check(label, events):
+    if not oracle_matches(events):
+        raise SystemExit(f"FAIL {label}: replay differs from the full moving-average re-run")
+    print(f"PASS {label}: replay == full moving-average re-run (exact)")
+
+
+def R(d, x=90, b="W1", rid="R1"):
+    return ("receipt", rid, b, x, d)
+
+
+E0 = [R(-4500), ("out", "s1", "W1", 60, "sales")]
+r0 = replay(E0)
 check("K5c-0 no opening, 60 sold: COGS", r0["sales"], "-30.00")
 check("K5c-0 no opening, 30 left: inventory", r0["bin:W1"], "-15.00")
-# Owner's test: 50 opening units all sold BEFORE the receipt carry nothing.
-r1 = replay(-4500, "W1", [("open", "W1", 50), ("out", "W1", 50, "sales_before"), ("receipt", "W1", 90), ("out", "W1", 60, "sales")])
+oracle_check("K5c-0 oracle", E0)
+# Owner's test (review 2): 50 opening units all sold BEFORE the receipt carry nothing.
+E1 = [("open", "W1", 50), ("out", "s0", "W1", 50, "sales_before"), R(-4500), ("out", "s1", "W1", 60, "sales")]
+r1 = replay(E1)
 check("K5c-1 sales before the receipt", r1.get("sales_before", D(0)), "0.00")
 check("K5c-1 sales after the receipt", r1["sales"], "-30.00")
 check("K5c-1 inventory", r1["bin:W1"], "-15.00")
+oracle_check("K5c-1 oracle", E1)
 # The quantity-base method of revision 1 would have charged 35.36 to sales including the 50 sold before the receipt.
 check("K5c-1 revision-1 method (rejected)", D(-4500) * (50 + 60) / (50 + 90) / 100, "-35.36")
-r1b = replay(-4500, "W1", [("receipt", "W1", 90), ("out", "W1", 90, "sales")])
+r1b = replay([R(-4500), ("out", "s1", "W1", 90, "sales")])
 check("K5c-1b all sold before true-up", r1b["sales"], "-45.00")
-r2 = replay(-4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"), ("out", "W1", 20, "mo_b")])
+
+# Owner's test (review 3): the same customer returns 10 units OF THE FIRST (pre-receipt) SALES. The return is linked to event s0,
+# whose share is 0, so it brings back 0. Pooled by customer (revision 2 code) it gave inventory -17.73 / COGS -27.27: wrong.
+E1r = E1 + [("return", "s0", 10, "W1")]
+r1r = replay(E1r)
+check("K5c-1r return of a pre-receipt sale: brings back", r1r.get("sales_before", D(0)), "0.00")
+check("K5c-1r inventory (30 from receipt + 10 returned)", r1r["bin:W1"], "-15.00")
+check("K5c-1r COGS", r1r["sales"], "-30.00")
+oracle_check("K5c-1r oracle", E1r)
+pooled = F(-4500) * 60 / 90 * 10 / 110                       # rejected: share of the customer's pooled 110 units
+check("K5c-1r pooled method (rejected): inventory", D(pooled.numerator) / D(pooled.denominator) / 100 - D(15), "-17.73")
+# Same customer returns 10 of the POST-receipt sale s1 instead: brings back 10/60 of -30.00.
+E1s = E1 + [("return", "s1", 10, "W1")]
+r1s = replay(E1s)
+check("K5c-1s return of a post-receipt sale: inventory", r1s["bin:W1"], "-20.00")
+check("K5c-1s COGS", r1s["sales"], "-25.00")
+oracle_check("K5c-1s oracle", E1s)
+
+# A return must name its original sale event and cannot exceed what that event still holds: otherwise refused.
+for bad in ([R(-4500), ("out", "s1", "W1", 60, "sales"), ("return", "unknown", 10, "W1")],
+            [R(-4500), ("out", "s1", "W1", 60, "sales"), ("return", "s1", 61, "W1")]):
+    try:
+        replay(bad)
+    except (KeyError, AssertionError):
+        print("PASS K5c-1t unlinked or excess return refused")
+    else:
+        raise SystemExit("FAIL K5c-1t unlinked or excess return accepted")
+
+E2 = [("open", "W1", 50), R(-4500), ("out", "s1", "W1", 80, "sales"), ("out", "i1", "W1", 20, "mo_b")]
+r2 = replay(E2)
 check("K5c-2 mixed with opening: inventory", r2["bin:W1"], "-12.86")
 check("K5c-2 COGS", r2["sales"], "-25.71")
 check("K5c-2 MO-B stage WIP", r2["mo_b"], "-6.43")
-r2b = replay(-4500, "W1", [("open", "W1", 50), ("out", "W1", 20, "mo_b"), ("receipt", "W1", 90), ("out", "W1", 80, "sales")])
+oracle_check("K5c-2 oracle", E2)
+E2b = [("open", "W1", 50), ("out", "i0", "W1", 20, "mo_b"), R(-4500), ("out", "s1", "W1", 80, "sales")]
+r2b = replay(E2b)
 check("K5c-2b MO-B issue before the receipt", r2b.get("mo_b", D(0)), "0.00")
 check("K5c-2b COGS", r2b["sales"], "-30.00")
 check("K5c-2b inventory (40 of 120)", r2b["bin:W1"], "-15.00")
-r3 = replay(-4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"),
-                          ("xfer", "W1", 10, "W2"), ("out", "W1", 20, "mo_b")])
+oracle_check("K5c-2b oracle", E2b)
+E3 = [("open", "W1", 50), R(-4500), ("out", "s1", "W1", 80, "sales"), ("xfer", "W1", 10, "W2"), ("out", "i1", "W1", 20, "mo_b")]
+r3 = replay(E3)
 check("K5c-3 transfer: W1 (30 left)", r3["bin:W1"], "-9.64")
 check("K5c-3 transfer: W2 (10)", r3["bin:W2"], "-3.22")
 check("K5c-3 COGS", r3["sales"], "-25.71")
 check("K5c-3 MO-B", r3["mo_b"], "-6.43")
-r4 = replay(-4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"),
-                          ("return", "sales", 10, "W1"), ("out", "W1", 20, "mo_b")])
-check("K5c-4 return of 10: inventory", r4["bin:W1"], "-16.07")
-check("K5c-4 return of 10: COGS", r4["sales"], "-22.50")
-check("K5c-4 return of 10: MO-B", r4["mo_b"], "-6.43")
-r5 = replay(4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"), ("out", "W1", 20, "mo_b")])
+oracle_check("K5c-3 oracle", E3)
+# Owner's test (review 3): transfer of 10 to W2 BEFORE the receipt. Revision 2 code raised KeyError('W1'); now W2 takes 0.
+E3b = [("open", "W1", 50), ("xfer", "W1", 10, "W2"), R(-4500), ("out", "s1", "W1", 60, "sales")]
+r3b = replay(E3b)
+check("K5c-3b transfer before the receipt: W2", r3b.get("bin:W2", D(0)), "0.00")
+check("K5c-3b COGS (60 of 130)", r3b["sales"], "-20.77")
+check("K5c-3b W1 (70 of 130)", r3b["bin:W1"], "-24.23")
+oracle_check("K5c-3b oracle", E3b)
+E4 = [("open", "W1", 50), R(-4500), ("out", "s1", "W1", 80, "sales"), ("return", "s1", 10, "W1"), ("out", "i1", "W1", 20, "mo_b")]
+r4 = replay(E4)
+check("K5c-4 return of 10 (of post-receipt sale s1): inventory", r4["bin:W1"], "-16.07")
+check("K5c-4 COGS", r4["sales"], "-22.50")
+check("K5c-4 MO-B", r4["mo_b"], "-6.43")
+oracle_check("K5c-4 oracle", E4)
+E5 = [("open", "W1", 50), R(4500), ("out", "s1", "W1", 80, "sales"), ("out", "i1", "W1", 20, "mo_b")]
+r5 = replay(E5)
 check("K5c-5 positive D: inventory", r5["bin:W1"], "12.86")
 check("K5c-5 positive D: COGS", r5["sales"], "25.71")
 check("K5c-5 positive D: MO-B", r5["mo_b"], "6.43")
+oracle_check("K5c-5 oracle", E5)
+
+# K5c-6 (owner review 3): two provisional receipts at different prices, positive and negative D, a sale between them, a transfer,
+# a return of a sale made BETWEEN the receipts, and an MO issue from the transfer bin. Both rates provisional 18.50.
+#   R1: 100 units, actual 18.80 -> D = +30.00.  R2: 60 units, actual 18.10 -> D = -24.00.
+E6 = [("open", "W1", 40),
+      ("receipt", "R1", "W1", 100, 3000),
+      ("out", "s1", "W1", 70, "sales"),          # between the receipts: takes R1 share only
+      ("xfer", "W1", 30, "W2"),
+      ("receipt", "R2", "W1", 60, -2400),
+      ("out", "s2", "W1", 50, "sales"),          # after both
+      ("return", "s1", 20, "W1"),                # linked to s1: brings back R1 share only, R2 share 0
+      ("out", "i1", "W2", 25, "mo_c")]
+t6, p6, x6 = replay(E6, detail=True)
+oracle_check("K5c-6 oracle (two receipts)", E6)
+check("K5c-6 R1 sales (s1 70 -> 15.00, s2 50 -> 4.29, return 20 of s1 -> -4.29)", p6["R1"]["sales"], "15.00")
+check("K5c-6 R1 W1", p6["R1"]["bin:W1"], "8.57")
+check("K5c-6 R1 W2", p6["R1"]["bin:W2"], "1.07")
+check("K5c-6 R1 MO-C", p6["R1"]["mo_c"], "5.36")
+check("K5c-6 R1 total", sum(p6["R1"].values()), "30.00")
+check("K5c-6 R2 sales", p6["R2"]["sales"], "-12.00")
+check("K5c-6 R2 W1", p6["R2"]["bin:W1"], "-12.00")
+check("K5c-6 R2 W2 (transfer before R2)", p6["R2"].get("bin:W2", D(0)), "0.00")
+check("K5c-6 R2 MO-C (issued from W2)", p6["R2"].get("mo_c", D(0)), "0.00")
+check("K5c-6 R2 total", sum(p6["R2"].values()), "-24.00")
+check("K5c-6 net sales", t6["sales"], "3.00")
+check("K5c-6 net W1", t6["bin:W1"], "-3.43")
+check("K5c-6 net W2", t6["bin:W2"], "1.07")
+check("K5c-6 net MO-C", t6["mo_c"], "5.36")
+check("K5c-6 net total", sum(t6.values()), "6.00")
 
 # K2 date reconciliation (owner review): provisional FG receipts dated in November, November calc posted on 8 December.
 # Entries touching an inventory account take their SLE date; the true-up revalues stock on 8 December, so at 30 November
