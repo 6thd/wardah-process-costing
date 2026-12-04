@@ -28,8 +28,9 @@
 | `accounting.periods.permanent_close` | `open` أو `closed` ← `permanently_closed` | **منح صريح فقط** |
 
 - `has_permission` تُبقي تجاوز Super Admin وOrg Admin القائم منذ 170–174 دون تغيير.
-- **المنح الصريح** يعني دورًا نشطًا غير منتهٍ للمستدعي في تلك المؤسسة، يحمل المفتاح بعينه، مع عضوية نشطة. لا تجاوز لـOrg Admin
-  ولا لـSuper Admin. الدالة `wardah_internal.accounting_period_require_explicit_210` تتبع نمط `mfg_issue_require_explicit_207`،
+- **المنح الصريح** يعني دورًا نشطًا غير منتهٍ للمستدعي في تلك المؤسسة، يحمل المفتاح بعينه، مع عضوية نشطة. لا تجاوز ضمني لـOrg Admin
+  ولا لـSuper Admin. لكن Org Admin يستطيع إنشاء دور بالمفتاح عبر `rpc_upsert_org_role` وتعيينه لنفسه، كما في 174 و207. فالضمان هو أن
+  السلطة **صريحة ومدقَّقة** في `audit_logs`، لا أن المسؤول عاجز عنها. الدالة `wardah_internal.accounting_period_require_explicit_210` تتبع نمط `mfg_issue_require_explicit_207`،
   مغلقة أمام كل العملاء، ورسالة رفضها `ACCOUNTING_PERIOD_EXPLICIT_GRANT_REQUIRED` (SQLSTATE `42501`).
 - المفتاحان الصريحان دخلا قائمة «الاسم التام فقط» في `create_role_from_template`، فلا يمنحهما wildcard في قالب. الجسم مثبّت ببصمة
   M209 (`e3f909146094e5bf1e70005ea5bd86fe`)، والتعديل استبدالان نصيان، كما فعلت 207 و209. بصمة الجسم بعد 210:
@@ -53,9 +54,21 @@
    - `accounting.period.generate`: `entity_id` هو السنة، و`new_data.period_codes` هي الفترات المنشأة. لا صف إن لم يُنشأ شيء.
    - `accounting.period.status_change`: `entity_id` هو معرّف الفترة، و`old_data`/`new_data` تحملان الحالة، و`metadata.permission_key`
      المفتاح المستخدم.
-5. استُبدل SQL الديناميكي (`format('%I', v_col)`) بـSQL ثابت على `org_id`، والـpreflight يشترط `wardah_periods_org_col() = 'org_id'`.
+5. **التوليد لا يحجب فترة غير مفتوحة** (المراجعة المستقلة): `assert_period_open` يأخذ الفترة المغطية الأحدث بدءًا، والقيد الفريد
+   الوحيد هو `(org_id, period_code)`. فلو أُغلقت سنة `FY2035` (نوع `year`) ثم وُلّدت أشهر 2035 مفتوحة، لحجبت الأشهر السنة المغلقة، وفُتح
+   القيد فيها بمفتاح التوليد وحده. الآن يتخطى التوليد الرمز الموجود كما كان، ويرفض الشهر الجديد الذي يتقاطع مع فترة غير مفتوحة بـ
+   `ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN` (`23P01`)، ولا يكتب شيئًا.
+6. استُبدل SQL الديناميكي (`format('%I', v_col)`) بـSQL ثابت على `org_id`، والـpreflight يشترط `wardah_periods_org_col() = 'org_id'`.
 
 `permanently_closed` لا يعود: الدالة ترفض بـ`PERIOD_LOCKED` تحت القفل، وحارس الجدول يرفض حتى كتابة المالك (§2.4).
+
+**فروق سلوك مقصودة للمستدعي:**
+- من لا يحمل منحًا ويطلب إعادة فتح فترة مقفلة نهائيًا يتلقى `ACCOUNTING_PERIOD_EXPLICIT_GRANT_REQUIRED` بدل `PERIOD_LOCKED`، لأن الصلاحية
+  تُفحص قبل قراءة الفترة.
+- `p_status` الفارغ يُرفض الآن بـ`INVALID_STATUS`. قبل 210 كان يفشل بخطأ قيد NOT NULL.
+- عضو قيمة `is_active` في عضويته `NULL` كان يُحلّ عبر `get_current_tenant_id` (`COALESCE(is_active, TRUE)`)، والآن يُرفض بـ`NOT_ORG_MEMBER`،
+  اتساقًا مع تعريف العضوية النشطة `is_active IS TRUE`.
+- عضوية المستدعي في دالة المنح الصريح دفاع إضافي: من فقد عضويته يُرفض قبلها بـ`TENANT_MISSING`.
 
 ### 2.3 الكتابة المباشرة
 
@@ -75,6 +88,7 @@
 | أي تغيير في حالة فترة `permanently_closed`، أو مؤسستها أو رمزها أو تواريخها أو نوعها أو سنتها | `PERIOD_LOCKED` |
 | تغيير مؤسسة فترة `closed` أو تواريخها | `ACCOUNTING_PERIOD_CLOSED_BOUNDS_IMMUTABLE` |
 | حذف فترة ليست `open` | `ACCOUNTING_PERIOD_DELETE_DENIED` |
+| إدراج فترة `open`، أو نقلها بتغيير مؤسستها أو تواريخها، بحيث تتقاطع مع فترة غير مفتوحة | `ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN` |
 | `TRUNCATE` | `ACCOUNTING_PERIOD_TRUNCATE_DENIED` |
 
 ما يبقى مسموحًا للمالك: إعادة تسمية الفترة، وإعادة فتح فترة `closed` (تستخدمها suites قديمة مثل 166 كـfixture)، وتعديل فترة `open`
@@ -88,8 +102,10 @@
 - `wardah_periods_org_col`، و`has_permission` ودوال 170–176، و`gl_entries` وحراسه، وكل كائنات 204–209.
 - لا تغيير على أي صف فترة قائم، ولا backfill.
 - حارس إغلاق الفترة التي فيها استلامات مؤقتة بلا تسوية تضيفه 217 فوق دالة 210، بـ`CREATE OR REPLACE` مثبّت ببصمة 210 (الورقة، ك5-5
-  البند 4). بصمة `rpc_set_period_status` بعد 210: `60b966ea5204213e9d7b566a8e3a4095`، وبصمة `rpc_generate_fiscal_periods`:
-  `b91a658fcfd139f7234923761c0ca32e`.
+  البند 4). بصمة `rpc_set_period_status` بعد 210: `b91a658fcfd139f7234923761c0ca32e`، وبصمة `rpc_generate_fiscal_periods`:
+  `f202465a767a379c4b0ba6bbe5c124e8`.
+- **تداخل قائم:** الحارس يمنع تداخلًا جديدًا يفتح ما أُغلق. لكن إغلاق فترة كبيرة (سنة) بينما أشهرها مفتوحة لا يغلق تلك الأشهر، وهذا سلوك
+  `assert_period_open` منذ 79، ولم تغيّره 210. قبل التطبيق، استعلم للقراءة فقط عن التداخلات القائمة (§5).
 - **فصل المهام في الإقفال النهائي** (#162 البند 6): الإقفال النهائي هنا خطوة واحدة بمنح صريح مدقَّق. قاعدة الشخصين (طالب ومعتمِد) لم تُبنَ،
   لأن المالك لم يقرّها سياسةً. تُضاف لاحقًا إن قرّرها.
 - `scripts/ci/security/rbac-mutation-classification-rules.json` يصف Production، فيبقى `verified_gap` حتى تُطبَّق 210 ويُتحقَّق منها.
@@ -102,7 +118,7 @@
 |---|---|---|
 | RED على 209 | `acceptance_210_accounting_period_rbac.sql` | يفشل بـ`AP210_PERMISSION_KEYS` |
 | تطبيق، ثم رفض إعادة التطبيق | `210_accounting_period_rbac.sql` | `M210_ALREADY_APPLIED` |
-| لا تغيير خارج 210 | `acceptance_210_unchanged_snapshot.sql` | `diff` فارغ (1150 سطرًا محليًا) |
+| لا تغيير خارج 210 | `acceptance_210_unchanged_snapshot.sql` | `diff` فارغ، مع ثلاث فترات مبذورة بالحالات الثلاث قبل اللقطة |
 | القبول | `acceptance_210_accounting_period_rbac.sql` | `ACCOUNTING_PERIOD_RBAC_210_ACCEPTANCE_OK` |
 | التزامن | `acceptance_210_concurrency.sh` | `ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK` |
 | الانحدار | 166/167/168 (العقود الحالية)، 170، 172–174، 176، 178، 183، 184، ميزان المراجعة (`rpc_contract=enforced`)، `reference_rbac`، `definer_guard_contract`، 201، 205–209 | كلها خضراء |
@@ -121,6 +137,10 @@
 - **الإقفال النهائي (د):** يُرفض لـOrg Admin ولـSuper Admin وللمُغلِق وللعضو. ينجح من `closed` ومن `open` لحامل المنح. بعده تُرفض كل
   محاولة (إقفال مكرر، إعادة فتح، إغلاق) بـ`PERIOD_LOCKED`. كتابة المالك ترتطم بالحارس. `assert_period_open` ما زال يرفض القيد في
   الفترات المغلقة والمقفلة نهائيًا، ويقبله في المفتوحة.
+- **التداخل:** سنة مغلقة `FY2035`، ثم توليد 2035 من Org Admin ومن حامل المفتاح يُرفض بلا أشهر مكتوبة. إدراج المالك شهرًا مفتوحًا داخلها
+  يُرفض، ونقل شهر مفتوح إليها يُرفض. `assert_period_open` يبقى يرفض القيد فيها. إعادة توليد سنة كل أشهرها مغلقة تبقى بلا أثر. إدراج فترة
+  مغلقة فوق أشهر مفتوحة مسموح.
+- **مسار الـclaim:** claim يسمّي مؤسسة لا ينتمي إليها المستدعي يُتجاهل، فيُولَّد في مؤسسته هو.
 - **التدقيق:** صف لكل تغيير فعلي (2 توليد و8 تغييرات حالة)، وصفر للرفض وللطلبات التي لا تغيّر شيئًا. المستخدم والمفتاح والحالة السابقة
   صحيحة.
 - **القوالب:** قالب `accounting.%` يمنح `generate` و`close` فقط. قالب بالاسمين التامين يمنح `reopen` و`permanent_close`.
@@ -142,16 +162,25 @@ suites قديمة تفشل على 209 وعلى 210 بالنتيجة نفسها،
    - تحقق باستدعاء `wardah_internal.accounting_period_require_explicit_210` بوصفه المالك تحت هوية المستخدم، أو بتغيير تجريبي داخل
      معاملة تُلغى.
    - هذه بيانات خاصة بالمؤسسة، فمكانها معاملة تشغيلية موثقة، لا migration ولا Baseline.
-2. Staging أولًا، بعد أن يطابق `main`. الترتيب: 205…209 ثم 210. نفّذ فقط ما ينقص السجل الحي.
-3. `psql --single-transaction -f sql/migrations/210_accounting_period_rbac.sql`. الاسم في السجل: `210_accounting_period_rbac`.
-4. postflight للقراءة فقط:
+2. استعلام للقراءة فقط عن التداخلات القائمة بين فترة مفتوحة وأخرى غير مفتوحة، فكلٌّ منها اليوم قد يحجب إغلاقًا:
+   ```sql
+   SELECT o.org_id, o.period_code AS open_code, c.period_code AS non_open_code, c.status
+   FROM public.accounting_periods o JOIN public.accounting_periods c
+     ON c.org_id = o.org_id AND c.id <> o.id AND c.status <> 'open'
+    AND c.start_date <= o.end_date AND c.end_date >= o.start_date
+   WHERE o.status = 'open' ORDER BY 1, 2;
+   ```
+   أي صف قرار بيانات للمالك قبل التطبيق، لا تعديل تلقائي. 210 لا تغيّر الصفوف القائمة، ويمنع حارسها فقط تداخلًا جديدًا.
+3. Staging أولًا، بعد أن يطابق `main`. الترتيب: 205…209 ثم 210. نفّذ فقط ما ينقص السجل الحي.
+4. `psql --single-transaction -f sql/migrations/210_accounting_period_rbac.sql`. الاسم في السجل: `210_accounting_period_rbac`.
+5. postflight للقراءة فقط:
    - المفاتيح الأربعة موجودة.
    - امتيازات `accounting_periods`: `SELECT` فقط لـ`authenticated` و`service_role`، ولا شيء لـ`anon`.
    - الـtriggerان مفعّلان.
    - البصمات الثلاث بعد 210 كما في §2.1 و§3.
    - عدد صفوف `accounting_periods` وحالاتها كما قبل التطبيق.
    - صفر صفوف تدقيق جديدة.
-5. قبل نشر أي واجهة تستدعي الدالتين، تحقق أن من يستخدمونها يحملون المفاتيح المناسبة. صفحة الفترات القائمة ستعرض
+6. قبل نشر أي واجهة تستدعي الدالتين، تحقق أن من يستخدمونها يحملون المفاتيح المناسبة. صفحة الفترات القائمة ستعرض
    `ACCOUNTING_PERIOD_PERMISSION_DENIED` أو `ACCOUNTING_PERIOD_EXPLICIT_GRANT_REQUIRED` لمن لا يحملها.
 
 لا تطبيق على Staging أو Production ضمن هذا الـPR.

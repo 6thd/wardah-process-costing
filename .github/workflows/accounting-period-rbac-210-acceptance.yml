@@ -74,6 +74,12 @@ jobs:
           psql -v ON_ERROR_STOP=1 -d wardah_209 -f "$REFERENCE" -q
           REPORT=/tmp/chain_report_209.txt PGDATABASE=wardah_209 \
             bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre210_order.txt
+          # Periods in all three states, so the snapshot proves 210 changes no existing period row.
+          psql -v ON_ERROR_STOP=1 -q -d wardah_209 -c "INSERT INTO public.accounting_periods
+            (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status) VALUES
+            ('52100210-0000-0000-0000-00000000ffff', 'S-01', 'S1', 'month', '2030-01-01', '2030-01-31', 2030, 'permanently_closed'),
+            ('52100210-0000-0000-0000-00000000ffff', 'S-02', 'S2', 'month', '2030-02-01', '2030-02-28', 2030, 'closed'),
+            ('52100210-0000-0000-0000-00000000ffff', 'S-03', 'S3', 'month', '2030-03-01', '2030-03-31', 2030, 'open')"
           psql -v ON_ERROR_STOP=1 -q -d wardah_209 -f scripts/ci/fresh-db/acceptance_210_unchanged_snapshot.sql \
             -o /tmp/snapshot_before.txt
 

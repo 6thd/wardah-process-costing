@@ -31,8 +31,10 @@
 --   3. accounting_periods: anon loses every privilege; authenticated and service_role keep SELECT only. The RPCs
 --      (owner postgres) are the only client write path. The tenant RLS policy stays as it is (read isolation).
 --   4. A row trigger refuses, even for the owner, any change to a permanently closed period's status or bounds,
---      any change to a closed period's bounds, and deleting a period that is not open; a statement trigger refuses
---      TRUNCATE. Owner maintenance that needs otherwise must be a reviewed migration.
+--      any change to a closed period's bounds, deleting a period that is not open, and an open period (inserted, or
+--      moved by an update of its organization or dates) that overlaps a closed or permanently closed one — it would
+--      shadow it in assert_period_open; a statement trigger refuses TRUNCATE. rpc_generate_fiscal_periods refuses the
+--      same overlap first with its own error. Owner maintenance that needs otherwise must be a reviewed migration.
 --
 -- Not changed: rpc_list_periods, assert_period_open (its fail-open on a missing period stays; manufacturing refuses a
 -- missing period on its own path in 215), wardah_periods_org_col, has_permission and every 170-176 function,
@@ -211,6 +213,18 @@ BEGIN
         v_end   := (v_start + INTERVAL '1 month' - INTERVAL '1 day')::date;
         v_code  := to_char(v_start, 'YYYY-MM');
 
+        -- [210] an existing code is skipped (as ON CONFLICT did); a new open month must not shadow a closed or permanently
+        -- closed period of another code (a year or quarter row): assert_period_open takes the latest-starting covering
+        -- period, so a new open month would reopen those dates without the reopen key. Refused, nothing written.
+        IF EXISTS (SELECT 1 FROM accounting_periods WHERE org_id = v_org AND period_code = v_code) THEN
+            CONTINUE;
+        END IF;
+        IF EXISTS (SELECT 1 FROM accounting_periods
+                   WHERE org_id = v_org AND status <> 'open' AND start_date <= v_end AND end_date >= v_start) THEN
+            RAISE EXCEPTION USING ERRCODE = '23P01',
+              MESSAGE = 'ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN: ' || v_code;
+        END IF;
+
         INSERT INTO accounting_periods
             (org_id, period_code, period_name, period_type,
              start_date, end_date, fiscal_year, status)
@@ -353,6 +367,18 @@ BEGIN
     END IF;
     RETURN OLD;
   END IF;
+  -- INSERT, or UPDATE of the organization or dates: an open period may not overlap a non-open one.
+  IF NEW.status = 'open'
+     AND (TG_OP = 'INSERT' OR (NEW.org_id, NEW.start_date, NEW.end_date) IS DISTINCT FROM (OLD.org_id, OLD.start_date, OLD.end_date))
+     AND EXISTS (SELECT 1 FROM public.accounting_periods ap
+                 WHERE ap.org_id = NEW.org_id AND ap.id <> NEW.id AND ap.status <> 'open'
+                   AND ap.start_date <= NEW.end_date AND ap.end_date >= NEW.start_date) THEN
+    RAISE EXCEPTION USING ERRCODE = '23P01',
+      MESSAGE = 'ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN: ' || NEW.period_code;
+  END IF;
+  IF TG_OP = 'INSERT' THEN
+    RETURN NEW;
+  END IF;
   -- UPDATE
   IF OLD.status = 'permanently_closed'
      AND (NEW.status, NEW.org_id, NEW.period_code, NEW.start_date, NEW.end_date, NEW.period_type, NEW.fiscal_year)
@@ -373,7 +399,7 @@ REVOKE ALL ON FUNCTION wardah_internal.accounting_periods_guard_210()
   FROM PUBLIC, anon, authenticated, service_role;
 
 CREATE TRIGGER accounting_periods_guard_210
-  BEFORE UPDATE OR DELETE ON public.accounting_periods
+  BEFORE INSERT OR UPDATE OR DELETE ON public.accounting_periods
   FOR EACH ROW EXECUTE FUNCTION wardah_internal.accounting_periods_guard_210();
 CREATE TRIGGER accounting_periods_truncate_guard_210
   BEFORE TRUNCATE ON public.accounting_periods

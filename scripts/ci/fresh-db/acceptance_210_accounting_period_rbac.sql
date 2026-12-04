@@ -203,6 +203,17 @@ BEGIN
   PERFORM pg_temp.eq('no audit for nothing created', pg_temp.audits(), 1::bigint);
   v := pg_temp.ap('super', 'generate super admin', pg_temp.gen(2032));
   PERFORM pg_temp.eq('created 2032', (v->>'periods_created')::int, 12);
+  -- A claim naming an organization the caller is not a member of is ignored (get_current_tenant_id).
+  PERFORM set_config('request.jwt.claim.sub', '52100210-0000-0000-0000-000000000b01', true);
+  PERFORM set_config('request.jwt.claims', json_build_object('sub', '52100210-0000-0000-0000-000000000b01', 'role', 'authenticated',
+                     'org_id', '52100210-0000-0000-0000-0000000000a1')::text, true);
+  PERFORM set_config('role', 'authenticated', true);
+  PERFORM public.rpc_generate_fiscal_periods(2034);
+  PERFORM set_config('role', 'none', true);
+  PERFORM pg_temp.eq('foreign claim ignored', (SELECT count(*) FROM public.accounting_periods
+                     WHERE fiscal_year = 2034 AND org_id = '52100210-0000-0000-0000-0000000000a1'), 0::bigint);
+  PERFORM pg_temp.eq('foreign claim resolved to own org', (SELECT count(*) FROM public.accounting_periods
+                     WHERE fiscal_year = 2034 AND org_id = '52100210-0000-0000-0000-0000000000b1'), 12::bigint);
   -- The claim-based tenant path (p_tenant NULL) resolves to the caller's own organization: org B's admin generates in B,
   -- never in A; the audit row belongs to B.
   v := pg_temp.ap('b_admin', 'generate claim path', 'SELECT public.rpc_generate_fiscal_periods(2033)');
@@ -211,7 +222,7 @@ BEGIN
   PERFORM pg_temp.eq('claim path nothing in A', (SELECT count(*) FROM public.accounting_periods
                      WHERE org_id = '52100210-0000-0000-0000-0000000000a1' AND fiscal_year = 2033), 0::bigint);
   PERFORM pg_temp.eq('claim path audit in B', (SELECT count(*) FROM public.audit_logs
-                     WHERE org_id = '52100210-0000-0000-0000-0000000000b1' AND action = 'accounting.period.generate'), 1::bigint);
+                     WHERE org_id = '52100210-0000-0000-0000-0000000000b1' AND action = 'accounting.period.generate'), 2::bigint);
   PERFORM pg_temp.eq('audit rows', pg_temp.audits(), 2::bigint);
   RAISE NOTICE 'AP210 2 generate OK';
 END
@@ -318,8 +329,8 @@ BEGIN
     (pg_temp.ap('member', 'member read', $q$SELECT to_jsonb(count(*)) FROM public.accounting_periods
        WHERE org_id = '52100210-0000-0000-0000-0000000000a1'$q$))::text::bigint, 24::bigint);
   PERFORM pg_temp.eq('rpc_list_periods unchanged',
-    jsonb_typeof(pg_temp.ap('member', 'list periods', $q$SELECT to_jsonb(public.rpc_list_periods(2031,
-       '52100210-0000-0000-0000-0000000000a1'))$q$)) IS NOT NULL, true);
+    jsonb_array_length(pg_temp.ap('member', 'list periods', $q$SELECT public.rpc_list_periods(2031,
+       '52100210-0000-0000-0000-0000000000a1')$q$)), 12);
   PERFORM pg_temp.eq('2031-03 still closed', pg_temp.status('2031-03'), 'closed');
   PERFORM pg_temp.eq('24 periods', (SELECT count(*) FROM public.accounting_periods
                      WHERE org_id = '52100210-0000-0000-0000-0000000000a1'), 24::bigint);
@@ -396,6 +407,42 @@ BEGIN
   EXCEPTION WHEN raise_exception THEN
     IF SQLERRM <> 'AP210_ROLLBACK_OK' THEN RAISE; END IF;
   END;
+  -- Regenerating a year whose months are closed or permanently closed stays a no-op.
+  v := pg_temp.ap('admin', 'regenerate closed year', pg_temp.gen(2031));
+  PERFORM pg_temp.eq('regenerate existing', (v->>'periods_existing')::int, 12);
+
+  -- Overlap: a new open month must not shadow a closed period of another code (assert_period_open takes the
+  -- latest-starting covering period). A closed year row, then generate as Org Admin: refused, nothing written.
+  INSERT INTO public.accounting_periods (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status)
+  VALUES ('52100210-0000-0000-0000-0000000000a1', 'FY2035', 'FY 2035', 'year', DATE '2035-01-01', DATE '2035-12-31', 2035, 'closed');
+  PERFORM pg_temp.ap('admin', 'generate over closed year', pg_temp.gen(2035), '23P01:ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN: 2035-01');
+  PERFORM pg_temp.ap('gen', 'generate over closed year (granted)', pg_temp.gen(2035), 'ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN');
+  PERFORM pg_temp.eq('no 2035 months', (SELECT count(*) FROM public.accounting_periods
+                     WHERE org_id = '52100210-0000-0000-0000-0000000000a1' AND period_type = 'month' AND fiscal_year = 2035), 0::bigint);
+  BEGIN
+    INSERT INTO public.accounting_periods (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status)
+    VALUES ('52100210-0000-0000-0000-0000000000a1', 'M2035-05', 'x', 'month', DATE '2035-05-01', DATE '2035-05-31', 2035, 'open');
+    RAISE EXCEPTION 'AP210_OWNER_SHADOWED_CLOSED';
+  EXCEPTION WHEN exclusion_violation THEN
+    IF SQLERRM NOT LIKE 'ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN%' THEN RAISE; END IF;
+  END;
+  BEGIN
+    UPDATE public.accounting_periods SET start_date = DATE '2035-06-01', end_date = DATE '2035-06-30'
+    WHERE org_id = '52100210-0000-0000-0000-0000000000a1' AND period_code = '2031-12';
+    RAISE EXCEPTION 'AP210_OWNER_MOVED_OPEN_OVER_CLOSED';
+  EXCEPTION WHEN exclusion_violation THEN
+    IF SQLERRM NOT LIKE 'ACCOUNTING_PERIOD_OVERLAPS_NON_OPEN%' THEN RAISE; END IF;
+  END;
+  -- A closed row may still be inserted over open ones (it does not open anything).
+  INSERT INTO public.accounting_periods (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status)
+  VALUES ('52100210-0000-0000-0000-0000000000a1', 'Q2031-4', 'Q4', 'quarter', DATE '2031-10-01', DATE '2031-12-31', 2031, 'closed');
+  BEGIN
+    PERFORM public.assert_period_open('52100210-0000-0000-0000-0000000000a1', DATE '2035-05-15');
+    RAISE EXCEPTION 'AP210_POSTING_GUARD_OPEN_YEAR';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM NOT LIKE 'PERIOD_CLOSED%' THEN RAISE; END IF;
+  END;
+
   PERFORM pg_temp.eq('2031-03 permanent', pg_temp.status('2031-03'), 'permanently_closed');
   PERFORM pg_temp.eq('2031-05 permanent', pg_temp.status('2031-05'), 'permanently_closed');
 
