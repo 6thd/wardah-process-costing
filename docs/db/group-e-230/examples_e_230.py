@@ -174,31 +174,90 @@ check("K5c true-up total", diff, "-45.00")
 check("K5c on-hand share (30)", diff * D(30) / D(90), "-15.00")
 check("K5c COGS share (60)", diff * D(60) / D(90), "-30.00")
 
-# K5c cases (owner review): allocation of the true-up D over where the period's receipts went, by quantity, largest remainder.
-# Base = opening on-hand + period receipts of the product (all warehouses). On hand at true-up keeps its share; the rest follows
-# consumption by type. Transfers between warehouses are not consumption. Customer returns net off deliveries.
-def alloc(d_cents, parts):
-    total = sum(q for _, q in parts)
+# K5c true-up replay (revision 2, owner review 2026-12-04): moving average is linear in value, so the true-up D of a provisional
+# receipt is exactly what re-running the per-bin moving average with the actual value would change. D attaches to the receiving bin
+# at the receipt and then moves with every later event: an issue of x from a bin holding Q takes x/Q of that bin's open D; a transfer
+# carries its share into the destination bin; a customer return brings back the share its quantity took; events BEFORE the receipt
+# take nothing. Exact fractions, then largest remainder to the halala over all destinations.
+def replay(d_cents, receipt_bin, events):
+    """events: ('open'|'in', bin, qty) | ('out', bin, qty, dest) | ('xfer', src, qty, dst) | ('return', dest_from, qty, bin)
+    in time order; exactly one ('receipt', bin, qty) marks the provisional receipt."""
+    F = rc.F
+    q, open_d, dest, taken = {}, {}, {}, {}
+    seen = False
+    for ev in events:
+        kind = ev[0]
+        if kind in ("open", "in"):
+            q[ev[1]] = q.get(ev[1], 0) + ev[2]
+        elif kind == "receipt":
+            q[ev[1]] = q.get(ev[1], 0) + ev[2]
+            open_d[ev[1]] = open_d.get(ev[1], F(0)) + F(d_cents)
+            seen = True
+        elif kind == "out":
+            _, b, x, to = ev
+            share = open_d.get(b, F(0)) * x / q[b] if q[b] else F(0)
+            open_d[b] = open_d.get(b, F(0)) - share
+            q[b] -= x
+            dest[to] = dest.get(to, F(0)) + share
+            taken[to] = taken.get(to, 0) + x
+        elif kind == "xfer":
+            _, b, x, to = ev
+            share = open_d.get(b, F(0)) * x / q[b] if q[b] else F(0)
+            open_d[b] -= share
+            q[b] -= x
+            q[to] = q.get(to, 0) + x
+            open_d[to] = open_d.get(to, F(0)) + share
+        elif kind == "return":
+            _, frm, x, b = ev
+            share = dest[frm] * x / taken[frm]
+            dest[frm] -= share
+            taken[frm] -= x
+            q[b] += x
+            open_d[b] = open_d.get(b, F(0)) + share
+    assert seen
+    parts = [("bin:" + k, v) for k, v in sorted(open_d.items())] + sorted(dest.items())
+    total = sum(v for _, v in parts)
+    assert total == d_cents
     sign = -1 if d_cents < 0 else 1
-    vals = rc.largest_remainder(abs(d_cents), [rc.F(abs(d_cents) * q, total) for _, q in parts])
+    vals = rc.largest_remainder(abs(d_cents), [abs(v) for _, v in parts])
     return {k: D(sign * v) / 100 for (k, _), v in zip(parts, vals)}
 
 
-a1 = alloc(-4500, [("on_hand", 0), ("sales", 90)])
-check("K5c-1 all sold before true-up: COGS", a1["sales"], "-45.00")
-a2 = alloc(-4500, [("on_hand", 40), ("sales", 80), ("mo_b_issue", 20)])
-check("K5c-2 mixed with 50 opening: inventory", a2["on_hand"], "-12.86")
-check("K5c-2 COGS", a2["sales"], "-25.71")
-check("K5c-2 issued to MO-B stage WIP", a2["mo_b_issue"], "-6.43")
-w = alloc(-1286, [("W-FG1", 30), ("W-FG2", 10)])
-check("K5c-3 transfer: W-FG1 share", w["W-FG1"], "-9.65")
-check("K5c-3 transfer: W-FG2 share", w["W-FG2"], "-3.21")
-a4 = alloc(-4500, [("on_hand", 50), ("sales", 70), ("mo_b_issue", 20)])  # 80 delivered, 10 returned before the true-up
-check("K5c-4 return of 10: inventory", a4["on_hand"], "-16.07")
-check("K5c-4 return of 10: COGS", a4["sales"], "-22.50")
-a5 = alloc(4500, [("on_hand", 40), ("sales", 80), ("mo_b_issue", 20)])  # provisional 17.50 -> D = +45.00
-check("K5c-5 positive D: inventory", a5["on_hand"], "12.86")
-check("K5c-5 positive D: COGS", a5["sales"], "25.71")
+r0 = replay(-4500, "W1", [("receipt", "W1", 90), ("out", "W1", 60, "sales")])
+check("K5c-0 no opening, 60 sold: COGS", r0["sales"], "-30.00")
+check("K5c-0 no opening, 30 left: inventory", r0["bin:W1"], "-15.00")
+# Owner's test: 50 opening units all sold BEFORE the receipt carry nothing.
+r1 = replay(-4500, "W1", [("open", "W1", 50), ("out", "W1", 50, "sales_before"), ("receipt", "W1", 90), ("out", "W1", 60, "sales")])
+check("K5c-1 sales before the receipt", r1.get("sales_before", D(0)), "0.00")
+check("K5c-1 sales after the receipt", r1["sales"], "-30.00")
+check("K5c-1 inventory", r1["bin:W1"], "-15.00")
+# The quantity-base method of revision 1 would have charged 35.36 to sales including the 50 sold before the receipt.
+check("K5c-1 revision-1 method (rejected)", D(-4500) * (50 + 60) / (50 + 90) / 100, "-35.36")
+r1b = replay(-4500, "W1", [("receipt", "W1", 90), ("out", "W1", 90, "sales")])
+check("K5c-1b all sold before true-up", r1b["sales"], "-45.00")
+r2 = replay(-4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"), ("out", "W1", 20, "mo_b")])
+check("K5c-2 mixed with opening: inventory", r2["bin:W1"], "-12.86")
+check("K5c-2 COGS", r2["sales"], "-25.71")
+check("K5c-2 MO-B stage WIP", r2["mo_b"], "-6.43")
+r2b = replay(-4500, "W1", [("open", "W1", 50), ("out", "W1", 20, "mo_b"), ("receipt", "W1", 90), ("out", "W1", 80, "sales")])
+check("K5c-2b MO-B issue before the receipt", r2b.get("mo_b", D(0)), "0.00")
+check("K5c-2b COGS", r2b["sales"], "-30.00")
+check("K5c-2b inventory (40 of 120)", r2b["bin:W1"], "-15.00")
+r3 = replay(-4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"),
+                          ("xfer", "W1", 10, "W2"), ("out", "W1", 20, "mo_b")])
+check("K5c-3 transfer: W1 (30 left)", r3["bin:W1"], "-9.64")
+check("K5c-3 transfer: W2 (10)", r3["bin:W2"], "-3.22")
+check("K5c-3 COGS", r3["sales"], "-25.71")
+check("K5c-3 MO-B", r3["mo_b"], "-6.43")
+r4 = replay(-4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"),
+                          ("return", "sales", 10, "W1"), ("out", "W1", 20, "mo_b")])
+check("K5c-4 return of 10: inventory", r4["bin:W1"], "-16.07")
+check("K5c-4 return of 10: COGS", r4["sales"], "-22.50")
+check("K5c-4 return of 10: MO-B", r4["mo_b"], "-6.43")
+r5 = replay(4500, "W1", [("open", "W1", 50), ("receipt", "W1", 90), ("out", "W1", 80, "sales"), ("out", "W1", 20, "mo_b")])
+check("K5c-5 positive D: inventory", r5["bin:W1"], "12.86")
+check("K5c-5 positive D: COGS", r5["sales"], "25.71")
+check("K5c-5 positive D: MO-B", r5["mo_b"], "6.43")
 
 # K2 date reconciliation (owner review): provisional FG receipts dated in November, November calc posted on 8 December.
 # Entries touching an inventory account take their SLE date; the true-up revalues stock on 8 December, so at 30 November
