@@ -1,6 +1,6 @@
 """Numeric examples of the Group E / #230 decision paper (docs/db/GROUP_E_230_DECISION_PAPER.md).
 
-Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 4 adds K9 unbuild; revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
+Run: python3 -I docs/db/group-e-230/examples_e_230.py  (revision 5: K9 recoverable quantity, cap re-run at the true-up; revision 4 adds K9 unbuild; revision 3: K5c replay links returns to their sale event, transfers before a receipt carry 0, several receipts; avco_oracle cross-check)
 Every number quoted in the paper is asserted here; a failure stops with the example id.
 Weighted average, as decided for 209 (FIFO refused). Decimal arithmetic, rounding to the halala only at output.
 No database. Imports only docs/db/stage-costing-260/reference_calculator.py (unchanged).
@@ -444,8 +444,9 @@ check("K5c-6 net W2", t6["bin:W2"], "1.07")
 check("K5c-6 net MO-C", t6["mo_c"], "5.36")
 check("K5c-6 net total", sum(t6.values()), "6.00")
 
-# K9 — unbuild (owner request 2026-12-04). MO produced 1,000 cartons; net actual issue cost from 207 (after returns): PP 9,500 kg = 15,200.00
-# (1.60/kg), packing cartons 1,000 = 1,000.00 (1.00), inner bags 1,000 = 500.00 (0.50); conversion (labor + overhead) 3,300.00. FG 20.00/carton.
+# K9 — unbuild (owner request 2026-12-04; review 5 the same day). MO produced 1,000 cartons. Pinned BOM snapshot (206): PP net 9.0 kg per carton
+# with scrap_factor 5% (snapshot qty_per_unit = 9.45 gross), packing carton 1, inner bag 1. Net actual issue (207, after returns): PP 9,500 kg =
+# 15,200.00 (1.60/kg; 50 kg over plan, a C7 variance), cartons 1,000 = 1,000.00, bags 1,000 = 500.00; conversion 3,300.00. FG 20.00/carton.
 mo_mat = {"pp": (D(9500), D("15200")), "carton": (D(1000), D("1000")), "bag": (D(1000), D("500"))}
 mo_total = sum(v for _, v in mo_mat.values()) + D(3300)
 check("K9 MO total", mo_total, "20000.00")
@@ -453,6 +454,19 @@ check("K9 FG unit cost", mo_total / 1000, "20.00")
 fg_out = D(100) * D(20)                                   # FG bin moving average x qty unbuilt (H4: value at posting, bin AVCO)
 check("K9 FG credited (100 cartons)", fg_out, "2000.00")
 unit = {k: v / q for k, (q, v) in mo_mat.items()}        # original net issue cost per unit of each component
+snap = {"pp": (D("9.45"), D(5)), "carton": (D(1), D(0)), "bag": (D(1), D(0))}   # qty_per_unit (gross), scrap_factor %
+
+
+def recoverable_per_unit(line, good_units=D(1000)):
+    """Review 5: planned scrap is never recoverable. Per FG unit = min(embodied net qty = snapshot gross / (1 + scrap%), actual net issue per
+    good unit). Over-consumption (C7) and planned scrap stay in the unbuild loss."""
+    gross, sf = snap[line]
+    return min(gross / (1 + sf / 100), mo_mat[line][0] / good_units)
+
+
+check("K9 PP recoverable per carton (9.45 / 1.05, not 9.50)", recoverable_per_unit("pp"), "9.00")
+check("K9 favorable consumption caps at actual (8,800 kg issued)",
+      min(snap["pp"][0] / D("1.05"), D(8800) / D(1000)), "8.80")
 
 
 def recover(lines, fg_value):
@@ -467,52 +481,145 @@ def recover(lines, fg_value):
     return dict(zip([n for n, _, _ in lines], vals)), fg_value - sum(vals)
 
 
-# K9-1 matching recovery: theoretical quantities of the MO's actual consumption per carton (substitutes included as actually issued).
-m, loss_m = recover([("pp", D(950), unit["pp"]), ("carton", D(100), unit["carton"]), ("bag", D(100), unit["bag"])], fg_out)
-check("K9-1 matching: PP 950 kg", m["pp"], "1520.00")
+# K9-1 matching recovery: the recoverable quantity, not the issued one: PP 100 x 9.0 = 900 kg (not 950).
+m, loss_m = recover([("pp", 100 * recoverable_per_unit("pp"), unit["pp"]), ("carton", D(100), unit["carton"]),
+                     ("bag", D(100), unit["bag"])], fg_out)
+check("K9-1 matching: PP 900 kg", m["pp"], "1440.00")
 check("K9-1 matching: cartons 100", m["carton"], "100.00")
 check("K9-1 matching: bags 100", m["bag"], "50.00")
-check("K9-1 matching: unbuild loss (conversion only)", loss_m, "330.00")
-# K9-2 actual recovery (owner's quantities): PP 920 kg, cartons 85, bags 90, 30 kg plastic to the scrap location at 0.00.
-a, loss_a = recover([("pp", D(920), unit["pp"]), ("carton", D(85), unit["carton"]), ("bag", D(90), unit["bag"]),
-                     ("scrap", D(30), D(0))], fg_out)
-check("K9-2 actual: PP 920 kg", a["pp"], "1472.00")
+check("K9-1 matching: unbuild loss", loss_m, "410.00")
+check("K9-1 loss = conversion 330 + planned scrap and over-use 50 kg x 1.60", D(330) + D(50) * unit["pp"], "410.00")
+# K9-2 actual recovery: PP 880 kg, cartons 85, bags 90, 20 kg plastic to the scrap location at 0.00.
+a, loss_a = recover([("pp", D(880), unit["pp"]), ("carton", D(85), unit["carton"]), ("bag", D(90), unit["bag"]),
+                     ("scrap", D(20), D(0))], fg_out)
+check("K9-2 actual: PP 880 kg", a["pp"], "1408.00")
 check("K9-2 actual: cartons 85", a["carton"], "85.00")
 check("K9-2 actual: bags 90", a["bag"], "45.00")
-check("K9-2 actual: scrap 30 kg", a["scrap"], "0.00")
-check("K9-2 actual: unbuild loss", loss_a, "398.00")
-check("K9-2 loss = conversion 330 + physical 68", D(330) + (D(30) * unit["pp"] + D(15) * unit["carton"] + D(10) * unit["bag"]), "398.00")
-# K9-3 recycle: the cartons become PP regrind (a different item) at an approved recovery price 1.10/kg; packing cartons recovered as is;
-# bags scrapped; 30 kg to scrap at 0.00.
-c, loss_c = recover([("regrind", D(920), D("1.10")), ("carton", D(85), unit["carton"]), ("scrap", D(30), D(0))], fg_out)
-check("K9-3 recycle: regrind 920 kg", c["regrind"], "1012.00")
+check("K9-2 actual: scrap 20 kg", a["scrap"], "0.00")
+check("K9-2 actual: unbuild loss", loss_a, "462.00")
+check("K9-2 loss = 330 + 80 + physical 52", D(330) + D(80) + (D(20) * unit["pp"] + D(15) * unit["carton"] + D(10) * unit["bag"]), "462.00")
+# K9-3 recycle: the cartons become PP regrind (a different item) at an approved recovery price 1.10/kg, mass ratio 1:1 to PP, so at most 900 kg.
+c, loss_c = recover([("regrind", D(880), D("1.10")), ("carton", D(85), unit["carton"]), ("scrap", D(20), D(0))], fg_out)
+check("K9-3 recycle: regrind 880 kg", c["regrind"], "968.00")
 check("K9-3 recycle: cartons 85", c["carton"], "85.00")
-check("K9-3 recycle: unbuild loss", loss_c, "903.00")
-# K9-4 cap: the FG bin holds older cheaper stock, moving average 15.00, so 100 cartons leave at 1,500.00 < matching value 1,670.00:
-# recovered values scale down to 1,500.00, loss 0.00, never a gain.
-k, loss_k = recover([("pp", D(950), unit["pp"]), ("carton", D(100), unit["carton"]), ("bag", D(100), unit["bag"])], D(1500))
-check("K9-4 cap: PP", k["pp"], "1365.27")
-check("K9-4 cap: cartons", k["carton"], "89.82")
-check("K9-4 cap: bags", k["bag"], "44.91")
+check("K9-3 recycle: unbuild loss", loss_c, "947.00")
+# K9-4 cap: the FG bin holds older cheaper stock, moving average 15.00, so 100 cartons leave at 1,500.00 < matching value 1,590.00.
+k, loss_k = recover([("pp", D(900), unit["pp"]), ("carton", D(100), unit["carton"]), ("bag", D(100), unit["bag"])], D(1500))
+check("K9-4 cap: PP", k["pp"], "1358.49")
+check("K9-4 cap: cartons", k["carton"], "94.34")
+check("K9-4 cap: bags", k["bag"], "47.17")
 check("K9-4 cap: loss", loss_k, "0.00")
-# K9-6 unlinked unbuild (opening stock from the old system, exceptional approval): no MO consumption exists, so every line is valued at
-# an approved recovery price; composition from the BOM version effective on the unbuild date. 50 cartons, FG bin average 18.00.
-u, loss_u = recover([("regrind", D(460), D("1.10")), ("carton", D(45), D("1.00")), ("scrap", D(15), D(0))], D(50) * D(18))
+
+
+# K9-7 (review 5) recoverable-quantity guard across partial, repeated unbuilds of the same MO.
+class UnbuildLedger:
+    """Per document: each line <= units x recoverable per unit (unused capacity of an earlier document does NOT carry over: what was not
+    recovered then is physically gone). Across documents: units <= received - already unbuilt."""
+    def __init__(self, received):
+        self.received, self.units, self.recovered = D(received), D(0), {}
+
+    def post(self, units, lines):
+        units = D(units)
+        if self.units + units > self.received:
+            return "MFG_UNBUILD_QTY_EXCEEDS_AVAILABLE"
+        for line, qty in lines.items():
+            if D(qty) > units * recoverable_per_unit(line):
+                return "MFG_UNBUILD_RECOVERY_EXCEEDS_RECOVERABLE"
+        self.units += units
+        for line, qty in lines.items():
+            self.recovered[line] = self.recovered.get(line, D(0)) + D(qty)
+        return "OK"
+
+
+def expect(label, got, want):
+    if got != want:
+        raise SystemExit(f"FAIL {label}: got {got} want {want}")
+    print(f"PASS {label}: {got}")
+
+
+L = UnbuildLedger(1000)
+expect("K9-7 first 100: PP 920 kg (> 900) refused", L.post(100, {"pp": 920}), "MFG_UNBUILD_RECOVERY_EXCEEDS_RECOVERABLE")
+expect("K9-7 first 100: PP 880 kg", L.post(100, {"pp": 880, "carton": 85}), "OK")
+expect("K9-7 second 50: PP 470 kg refused (cap 450; 20 kg not carried over)", L.post(50, {"pp": 470}), "MFG_UNBUILD_RECOVERY_EXCEEDS_RECOVERABLE")
+expect("K9-7 second 50: PP 450 kg", L.post(50, {"pp": 450, "carton": 50}), "OK")
+expect("K9-7 third 850", L.post(850, {"pp": 7650, "carton": 850}), "OK")
+expect("K9-7 fourth 1 refused (1,000 of 1,000 unbuilt)", L.post(1, {"pp": 9}), "MFG_UNBUILD_QTY_EXCEEDS_AVAILABLE")
+check("K9-7 cumulative PP recovered", L.recovered["pp"], "8980.00")
+check("K9-7 cumulative PP <= 1,000 x 9.0", D(1000) * recoverable_per_unit("pp"), "9000.00")
+check("K9-7 cumulative cartons", L.recovered["carton"], "985.00")
+
+# K9-6 unlinked unbuild (opening stock, exceptional approval): no MO consumption, so every line at an approved recovery price; composition and
+# recoverable quantity from the BOM version effective on the unbuild date (net 9.0 kg PP per carton -> at most 450 kg for 50 cartons).
+u, loss_u = recover([("regrind", D(440), D("1.10")), ("carton", D(45), D("1.00")), ("scrap", D(10), D(0))], D(50) * D(18))
 check("K9-6 unlinked: FG credited", D(50) * D(18), "900.00")
-check("K9-6 unlinked: regrind 460 kg", u["regrind"], "506.00")
+check("K9-6 unlinked: regrind 440 kg", u["regrind"], "484.00")
 check("K9-6 unlinked: cartons 45", u["carton"], "45.00")
-check("K9-6 unlinked: unbuild loss", loss_u, "349.00")
-# K9-5 unbuild before the provisional true-up (K5): an unbuild is an outgoing event of the FG bin, so it takes its share of D, and that
-# share goes to the unbuild loss account (recovered values do not depend on the FG value unless the cap bound).
-E9 = [R(-4500), ("out", "s1", "W1", 60, "sales"), ("out", "u1", "W1", 10, "unbuild_loss")]
+check("K9-6 unlinked: unbuild loss", loss_u, "371.00")
+
+# K9-5 unbuild before the provisional true-up (K5). In the replay the unbuild is an outgoing event of the FG bin and takes share s of the
+# receipt's D. Review 5: s is NOT simply booked to the loss. The cap is re-evaluated at the true-up on the actual FG value out:
+#   final recovered = recover(uncapped lines, provisional out + s); per-line delta = final - recovered at the unbuild; loss delta = s - sum(delta).
+# Each recovered line's delta is a new D attached to the unbuild's receipt into that line's bin, replayed (K5-4) through whatever happened to the
+# recovered material since (issued to another MO, sold, transferred, returned). So the loss never goes below 0 and nothing is dropped.
+E9 = [R(-4500), ("out", "s1", "W1", 60, "sales"), ("out", "u1", "W1", 10, "unbuild")]
 r9 = replay(E9)
-check("K9-5 true-up: COGS", r9["sales"], "-30.00")
-check("K9-5 true-up: unbuild loss", r9["unbuild_loss"], "-5.00")
-check("K9-5 true-up: FG W1 (20 left)", r9["bin:W1"], "-10.00")
+check("K9-5 FG replay: COGS", r9["sales"], "-30.00")
+check("K9-5 FG replay: unbuild share s", r9["unbuild"], "-5.00")
+check("K9-5 FG replay: FG W1 (20 left)", r9["bin:W1"], "-10.00")
 oracle_check("K9-5 oracle", E9)
-E9b = [("open", "W1", 50), ("out", "u0", "W1", 10, "unbuild_loss"), R(-4500), ("out", "s1", "W1", 60, "sales")]
-check("K9-5b unbuild of opening stock before the receipt", replay(E9b).get("unbuild_loss", D(0)), "0.00")
+E9b = [("open", "W1", 50), ("out", "u0", "W1", 10, "unbuild"), R(-4500), ("out", "s1", "W1", 60, "sales")]
+check("K9-5b unbuild of opening stock before the receipt", replay(E9b).get("unbuild", D(0)), "0.00")
 oracle_check("K9-5b oracle", E9b)
+
+
+def unbuild_trueup(lines, prov_out, s):
+    """Returns (per-line delta, loss before, loss after)."""
+    before, loss0 = recover(lines, prov_out)
+    after, loss1 = recover(lines, prov_out + s)
+    return {k: after[k] - before[k] for k in before}, loss0, loss1
+
+
+# Owner's case (review 5): provisional FG out 185.00 (10 units at 18.50); recoverable PP 100 kg x 1.50 + cartons 40 x 1.00 = 190.00; capped to
+# 185.00, loss 0.00; actual 18.00 -> FG out 180.00, s = -5.00. Revision 4 put -5.00 on the loss (a gain): rejected.
+lines5 = [("pp", D(100), D("1.50")), ("carton", D(40), D(1))]
+v5, l5 = recover(lines5, D(185))
+check("K9-5c at unbuild: PP (capped)", v5["pp"], "146.05")
+check("K9-5c at unbuild: cartons (capped)", v5["carton"], "38.95")
+check("K9-5c at unbuild: loss", l5, "0.00")
+check("K9-5c revision 4 rule (rejected): loss after true-up", l5 + D(-5), "-5.00")
+d5, _, l5b = unbuild_trueup(lines5, D(185), D(-5))
+check("K9-5c true-up: PP delta", d5["pp"], "-3.94")
+check("K9-5c true-up: cartons delta", d5["carton"], "-1.06")
+check("K9-5c true-up: loss stays", l5b, "0.00")
+check("K9-5c true-up: deltas + loss delta = s", d5["pp"] + d5["carton"] + (l5b - l5), "-5.00")
+# Follow-through: the 100 kg PP went into RM-PP holding 400 kg; 250 kg then issued to MO-X before the true-up; the 40 cartons went into PK
+# (empty) and 10 were issued to MO-Y. Each line delta is replayed from the unbuild's receipt into its bin.
+E5c = [("open", "RM-PP", 400), ("receipt", "U-PP", "RM-PP", 100, int(d5["pp"] * 100)), ("out", "i1", "RM-PP", 250, "mo_x"),
+       ("receipt", "U-CT", "PK", 40, int(d5["carton"] * 100)), ("out", "i2", "PK", 10, "mo_y")]
+t5c, p5c, _ = replay(E5c, detail=True)
+oracle_check("K9-5c follow-through oracle", E5c)
+check("K9-5c follow-through: MO-X WIP (250 of 500)", p5c["U-PP"]["mo_x"], "-1.97")
+check("K9-5c follow-through: RM-PP (250 left)", p5c["U-PP"]["bin:RM-PP"], "-1.97")
+check("K9-5c follow-through: MO-Y WIP (10 of 40; tie 0.265 to the earlier key)", p5c["U-CT"]["mo_y"], "-0.26")
+check("K9-5c follow-through: PK (30 left)", p5c["U-CT"]["bin:PK"], "-0.80")
+check("K9-5c follow-through total = s", sum(t5c.values()), "-5.00")
+# Positive differences: actual 18.80 (s = +3.00): the cap still binds at 188.00, recovered rises by 3.00, loss stays 0.00.
+d6, _, l6 = unbuild_trueup(lines5, D(185), D(3))
+check("K9-5d s=+3: recovered delta", d6["pp"] + d6["carton"], "3.00")
+check("K9-5d s=+3: loss", l6, "0.00")
+# actual 19.50 (s = +10.00): FG out 195.00 > 190.00, the cap stops binding: recovered +5.00 to its uncapped 190.00, loss 5.00.
+d7, _, l7 = unbuild_trueup(lines5, D(185), D(10))
+check("K9-5e s=+10: PP delta to uncapped 150.00", d7["pp"], "3.95")
+check("K9-5e s=+10: cartons delta to uncapped 40.00", d7["carton"], "1.05")
+check("K9-5e s=+10: loss", l7, "5.00")
+# No cap at the unbuild (K9-2 shape, loss 462.00) and s = -5.00: recovered values unchanged, loss 457.00 (still >= 0).
+d8, l8a, l8 = unbuild_trueup([("pp", D(880), unit["pp"]), ("carton", D(85), unit["carton"]), ("bag", D(90), unit["bag"])], fg_out, D(-5))
+check("K9-5f uncapped: recovered delta", sum(d8.values()), "0.00")
+check("K9-5f uncapped: loss 462 -> 457", l8, "457.00")
+# A drop below the uncapped recovered value converts the loss into a cap: loss 462.00, s = -500.00 -> FG out 1,500 < 1,538 recovered.
+d9, _, l9 = unbuild_trueup([("pp", D(880), unit["pp"]), ("carton", D(85), unit["carton"]), ("bag", D(90), unit["bag"])], fg_out, D(-500))
+check("K9-5g large drop: recovered delta", sum(d9.values()), "-38.00")
+check("K9-5g large drop: loss", l9, "0.00")
 
 # K2 date reconciliation (owner review): provisional FG receipts dated in November, November calc posted on 8 December.
 # Entries touching an inventory account take their SLE date; the true-up revalues stock on 8 December, so at 30 November
