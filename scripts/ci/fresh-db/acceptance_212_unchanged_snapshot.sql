@@ -4,7 +4,7 @@
 -- replaced functions, and a digest of the existing stock ledger, bin, GL entry and organization rows (columns that
 -- existed before 212; entry_seq is checked separately: NULL on every existing row). The workflow runs it before and
 -- after 212 and diffs the two. Expected differences, checked by the acceptance suite and the postflight: the 22
--- replaced bodies, the five new *_212 functions, the three *_212 triggers, the new column, sequence and indexes.
+-- replaced bodies, the eight new *_212 functions, the four *_212 triggers, the new column, sequence and indexes.
 \pset tuples_only on
 \pset format unaligned
 CREATE TEMP TABLE snap212_replaced (oid oid PRIMARY KEY);

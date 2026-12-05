@@ -21,7 +21,7 @@
 --  8. Zero quantity with a residual value: rate 0, the value kept, no division error, the reconciliation shows it.
 --  9. The boundary between historical rows (entry_seq NULL, UTC defaults) and new rows, with explicitly backdated
 --     documents.
--- 10. Catalog: internal helpers and the sequence are not exposed; three 212 triggers are enabled.
+-- 10. Catalog: internal helpers and the sequence are not exposed; four 212 triggers are enabled.
 \set ON_ERROR_STOP on
 
 DO $red$
@@ -483,10 +483,13 @@ SELECT pg_temp.eqt('J today', pg_temp.bal('J', (now() AT TIME ZONE 'Asia/Riyadh'
 SELECT pg_temp.ok('helpers not executable by clients', NOT has_function_privilege('authenticated', 'wardah_internal.org_local_now_212(uuid,timestamptz)', 'EXECUTE')
   AND NOT has_function_privilege('authenticated', 'wardah_internal.org_local_date_212(uuid,timestamptz)', 'EXECUTE')
   AND NOT has_function_privilege('anon', 'wardah_internal.org_local_date_212(uuid,timestamptz)', 'EXECUTE')
-  AND NOT has_function_privilege('service_role', 'wardah_internal.org_local_date_212(uuid,timestamptz)', 'EXECUTE'));
+  AND NOT has_function_privilege('service_role', 'wardah_internal.org_local_date_212(uuid,timestamptz)', 'EXECUTE')
+  AND NOT has_function_privilege('authenticated', 'wardah_internal.org_posting_date_212(uuid,date)', 'EXECUTE')
+  AND NOT has_function_privilege('authenticated', 'wardah_internal.org_timezone_name_212(text)', 'EXECUTE')
+  AND NOT has_function_privilege('service_role', 'wardah_internal.gl_entry_org_zone_guard_212()', 'EXECUTE'));
 SELECT pg_temp.ok('sequence not usable by clients', NOT has_sequence_privilege('authenticated', 'wardah_internal.sle_entry_seq_212', 'USAGE')
   AND NOT has_sequence_privilege('service_role', 'wardah_internal.sle_entry_seq_212', 'USAGE'));
-SELECT pg_temp.eqn('three 212 triggers enabled', (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz\_%\_212' ESCAPE '\' AND tgenabled = 'O'), 3);
+SELECT pg_temp.eqn('four 212 triggers enabled', (SELECT count(*) FROM pg_trigger WHERE tgname LIKE 'zz\_%\_212' ESCAPE '\' AND tgenabled = 'O'), 4);
 
 \o
 ROLLBACK;

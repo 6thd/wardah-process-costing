@@ -30,11 +30,12 @@ RED: على 211 يرفض القبول (`AP212_NOT_APPLIED`)، ويجد مسبا�
 
 | # | الكائن | التغيير |
 |---|---|---|
-| 1 | `wardah_internal.org_local_now_212` / `org_local_date_212` (جديدتان) | الساعة المحلية للمؤسسة: منطقة تقويم 206 النافذ، وإلا `organizations.timezone`؛ رفض `ORG_TIMEZONE_CALENDAR_MISMATCH` و`ORG_TIMEZONE_INVALID` و`ORG_TIMEZONE_ORG_MISSING`؛ بلا UTC ولا منطقة الجلسة. لا EXECUTE لأي دور عميل |
+| 1 | `wardah_internal.org_local_now_212` / `org_local_date_212` / `org_timezone_name_212` (جديدة) | الساعة المحلية للمؤسسة: منطقة تقويم 206 النافذ، وإلا `organizations.timezone`؛ رفض `ORG_TIMEZONE_CALENDAR_MISMATCH` و`ORG_TIMEZONE_INVALID` و`ORG_TIMEZONE_ORG_MISSING`؛ بلا UTC ولا منطقة الجلسة. المنطقة الصالحة معيار واحد: الاسم بعد حذف المسافات موجود في `pg_timezone_names` (§10، R2). لا EXECUTE لأي دور عميل |
 | 2 | `wardah_internal.mfg_issue_local_date_208` | يبقى عقده (التقويم مطلوب) ويأخذ اليوم من المساعد، فيرث فحص التطابق |
 | 3 | trigger `zz_org_timezone_freeze_212` على `organizations` | تجميد المنطقة (`ORG_TIMEZONE_CHANGE_FROZEN`)، مع استثناء واحد: من منطقة فارغة أو غير معروفة إلى منطقة معروفة لمؤسسة بلا تقويم 206. العميل يتلقى `FROZEN` لا خطأ صلاحية |
 | 4 | `stock_ledger_entries.entry_seq` + تسلسل + فهرسان + trigger إدراج وtrigger تعديل | رقم ترتيب الإدخال: يولّده الخادم عند كل إدراج (القيمة المرسلة تُتجاهل)، فريد، لا يُعدَّل (`SLE_ENTRY_SEQ_IMMUTABLE`)، والفجوات مقبولة؛ الصفوف القائمة NULL. trigger الإدراج نفسه يضع `posting_time` بالوقت المحلي |
-| 5 | 19 كاتبًا (S1–S11، G1–G7) | كل رجوع إلى «اليوم» (`CURRENT_DATE`، `now()::date`) صار `org_local_date_212(org, now())`؛ التاريخ الصريح لا يتغير |
+| 5 | 19 كاتبًا (S1–S11، G1–G7) + `wardah_internal.org_posting_date_212` (جديدة) | كل رجوع إلى «اليوم» (`CURRENT_DATE`، `now()::date`) صار التاريخ المحلي للمؤسسة. التاريخ الصريح يبقى كما أرسله المستدعي، لكنه لا يتجاوز فحص المنطقة: كل كاتب يحلّ تاريخه عبر `org_posting_date_212(org, explicit)` بدل `COALESCE(explicit, helper)` (§10، R1) |
+| 5ب | trigger `zz_gl_entry_org_zone_guard_212` على `gl_entries` (`BEFORE INSERT OR UPDATE OF entry_date, org_id`) | كل قيد، أيًا كان كاتبه وسواء كان تاريخه صريحًا، يُرفض لمؤسسة منطقتها غير صالحة أو مختلفة عن تقويمها؛ مقابل trigger الإدراج في `stock_ledger_entries`. `SECURITY DEFINER` ليصل كل دور كاتب إلى خطأ `ORG_TIMEZONE_*` نفسه لا خطأ صلاحية |
 | 6 | `rpc_cancel_stock_adjustment` | ترتيب بمفتاح الإدخال `(entry_seq IS NOT NULL, entry_seq, posting_datetime, id)`؛ حركة أُدخلت بعد التسوية، ولو بتاريخ أقدم، ترفض الإلغاء |
 | 7 | `get_stock_balance_at_date` و`rpc_subledger_gl_reconciliation` (كتلة SLE فقط) | الرصيد في تاريخ = مجموع `actual_qty` و`stock_value_difference` لكل الصفوف المؤرخة في التاريخ أو قبله (الأصل الملغى وصفه العاكس معًا)، بالقيم المسجلة |
 
@@ -61,28 +62,31 @@ RED: على 211 يرفض القبول (`AP212_NOT_APPLIED`)، ويجد مسبا�
 public.get_stock_balance_at_date(uuid,uuid,date) 91e9d9bf7ff487bd78dc79c3840d2539
 public.rpc_cancel_stock_adjustment(uuid,text) 91159ad4275c7bd66652ad4f7b3f553e
 public.rpc_consume_material_event(uuid,uuid,uuid,jsonb) b60f2ec24e05aae8134f0d1bdca9b1a7
-public.rpc_create_journal_entry(jsonb) 982926ab8a35a5c45ccda71ea7ebe5e7
-public.rpc_create_matched_supplier_invoice_v149(jsonb) ea2c7b0dd3fde6930b51a691613791a2
-public.rpc_create_stock_adjustment(jsonb) 7432961613942ba6b151ff3bd38df808
+public.rpc_create_journal_entry(jsonb) e7b43a41768475b457580a216cd18ea7
+public.rpc_create_matched_supplier_invoice_v149(jsonb) 32e7b02fbc94fb8669eda26b05d26726
+public.rpc_create_stock_adjustment(jsonb) e1622ffa9285796bf6c25622863a0590
 public.rpc_manual_stock_movement_v2(jsonb) 5a6dc3f12559771694369b346f9f9e2e
-public.rpc_post_delivery_note(jsonb) 4aeed6f3cffe25effd85dd503e7edad9
-public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date) 02176d122274b9914fc99b554d152e16
-public.rpc_post_goods_receipt(jsonb) e1afe925ededbf97e5c1c17c8b79135c
-public.rpc_post_settlement(jsonb) d1a87018c9e99aa88b2e4d4d8c6f31bd
-public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date) cea94e2cdd17e83b9db4ade54e57143c
+public.rpc_post_delivery_note(jsonb) 99b40348f1a8d2997a28b9890a65402f
+public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date) 405a986874cba6a54b8ad1bcb6826f9c
+public.rpc_post_goods_receipt(jsonb) 12afd017a5f78de371c4396865b3fad6
+public.rpc_post_settlement(jsonb) d4afacbfeaab01b5bcae7a66d2e1eed8
+public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date) 9b864ce1716ff1bfe07e90c727a3370a
 public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid) cc2e82558badf7eea44f8515c5adc84f
 public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[]) ebe53575df0bda1c4cb78e3aa320e9f1
-public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date) b4bb1121afcabb865a42843ae01328c4
-public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid) e493657c9ede6c33c0d0fd3bf6eea226
-public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date) 6f86c4109c149737bb5a4f68df9c96c2
-public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date,uuid) 09b4f33e1323653eda398d3e44f1b38d
-public.wardah_create_posted_voucher_gl(uuid,text,uuid,text,date,text,uuid,uuid,numeric,uuid) 51fd990d792421156b4464ac78d04ada
+public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date) 31fb0f0e73f8a750ce2bc83aaac9aaff
+public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid) d546f42c9018c6d4e17f42188226bf27
+public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date) 952a6211a8dd7c77f499c2d8128666b7
+public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date,uuid) 01a5b618ac2dcbfc9293c851611a13d2
+public.wardah_create_posted_voucher_gl(uuid,text,uuid,text,date,text,uuid,uuid,numeric,uuid) efe979a86f2a09d2fc735189e5d63539
+wardah_internal.gl_entry_org_zone_guard_212() 0e554c904eb442a902525d90b861d1c1
 wardah_internal.mfg_backflush_on_approve_207(uuid,uuid) bb2f10405b95b174c90177883bd53f24
 wardah_internal.mfg_issue_capture_manual_207() 55c427b135627cdb7961d09d7dc02923
 wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone) de79b8ae0da8ee25b29de2f753e04f36
 wardah_internal.org_local_date_212(uuid,timestamp with time zone) 55f58283e26e0ebc8d4ef5cc6234a365
-wardah_internal.org_local_now_212(uuid,timestamp with time zone) bc0a77bcbed189634e1b93796cc57a2c
-wardah_internal.org_timezone_freeze_212() 665c0e35d576677c7c50c7ec120111b6
+wardah_internal.org_local_now_212(uuid,timestamp with time zone) 4c8184a4d25f7334890f71698a7fac0f
+wardah_internal.org_posting_date_212(uuid,date) 03735e339f870edb48e24054e64454b9
+wardah_internal.org_timezone_freeze_212() 4eaca2d5dcb8eb3bd810d69185e48ae0
+wardah_internal.org_timezone_name_212(text) 98d31643223aa202612581c4924be5c5
 wardah_internal.sle_entry_seq_immutable_212() 01f45e9afb564fa51ed58c094b6d861d
 wardah_internal.sle_entry_seq_local_time_212() 7cf623a372dcd0b3b4a95d517caf4bc6
 ```
@@ -109,7 +113,8 @@ wardah_internal.sle_entry_seq_local_time_212() 7cf623a372dcd0b3b4a95d517caf4bc6
    الخمسة الذين يدرجون في الجدول `SECURITY DEFINER` بمالك `postgres`، فلا يتأثرون. أي مسار تشغيلي خارجها يُرفض مغلقًا، وهذا مقصود (OPEN-212-1).
 2. **تقريب الكتّاب:** `stock_value` و`stock_value_difference` يُقرَّبان كلٌّ على حدة إلى أربع خانات، فقد يختلف تغيّر `stock_value` عن
    `stock_value_difference` بوحدة في الخانة الأخيرة (0.0001) في صف صرف. ظهر في اختبار التزامن (صف واحد من 102). مجموع الصفوف قد يبتعد عن
-   `bins.stock_value` بهذا المقدار مع كثرة الصرف؛ إن بلغ نصف هللة ظهر في الجاهزية `SLE_BIN_VALUE_MISMATCH`. سلوك سابق لـ212 لا تغيّره.
+   `bins.stock_value` بهذا المقدار مع كثرة الصرف؛ إن بلغ نصف هللة ظهر في الجاهزية `SLE_BIN_VALUE_MISMATCH`. سلوك سابق لـ212 لا تغيّره؛ حجمه
+   مقيس في §10 (OPEN-212-3).
 3. **`get_stock_balance_at_date`** بقيت `SECURITY INVOKER` بلا مرشّح مؤسسة كما كانت (RLS يحكمها)، ولا تعيد صفًا إن لم يوجد صف مؤرخ في التاريخ أو قبله.
 4. **افتراض `p_as_of_date` في المطابقة** ما زال `CURRENT_DATE` (UTC) حين لا يرسل المستدعي تاريخًا؛ الواجهة ترسله صراحةً. يُضم إلى OPEN-212-1.
 5. **ترتيب الإدخال للصفوف التاريخية** (NULL) يبقى `posting_datetime` ثم `id`، وكل صف جديد يأتي بعدها.
@@ -147,7 +152,70 @@ wardah_internal.sle_entry_seq_local_time_212() 7cf623a372dcd0b3b4a95d517caf4bc6
 - لا تطبيق على Staging أو Production، ولا تحقق مستضاف.
 - لا backfill لـ`entry_seq` أو لتواريخ تاريخية، ولا تصحيح لنتائج الجاهزية.
 - لا تغيير على الواجهة (التصميم §9.1) ولا على افتراضات الأعمدة (OPEN-212-1) ولا مسار تغيير المنطقة (§9.3).
-- اختبار الكتّاب سلوكيًا (تاريخ محلي فعلي في الصف) يشمل S1 وS2 وS3 وS11 وG1. مسارات الصرف (S4–S7) تعمل بعد 212 في حزمة 211 دون أن تفحص
+- اختبار الكتّاب سلوكيًا (تاريخ محلي فعلي في الصف) يشمل S1 وS2 وS3 وS11 وG1. التاريخ الصريح مختبر سلوكيًا في كل كتّاب القيود (G1–G5 وG7
+  والإدراج المباشر): رفض للمنطقة غير الصالحة والمختلفة، وحفظ التاريخ للمنطقة الصالحة (§10). مسارات الصرف (S4–S7) تعمل بعد 212 في حزمة 211 دون أن تفحص
   `posting_date`؛ وبقيتها وبقية الكتّاب (S8–S10، G2–G7) مثبتة بالفحص البنيوي في
   postflight (لا `CURRENT_DATE` ولا `now()::date` متبقٍ، ونداء المساعد موجود، وACL وSECURITY كما قبلها). اختبار فترة مغلقة على حد اليوم (التصميم §7
   بند 8) مثبت على مستوى المساعد بلحظات ثابتة لا على مستوى الكاتب.
+
+---
+
+## 10) المراجعة المستقلة على `46be15eb` (2026-12-05)
+
+قُبلت الشروط المحاسبية السابقة، وطُلب قبل التحويل إلى Ready ثلاثة أمور. كل خلل مثبت باختبار يفشل على 212 كما كانت عند `46be15eb` وينجح بعد
+الإصلاح: `scripts/ci/fresh-db/acceptance_212_review_guards.sql` (القبول في الـworkflow) وإضافات `acceptance_212_readiness.sh`.
+
+### R1 — التاريخ الصريح لا يتجاوز حارس المنطقة
+
+**الخلل:** كل كاتب قيود كان يحلّ تاريخه بـ`COALESCE(explicit, org_local_date_212(...))`، و`COALESCE` لا يقيّم الطرف الثاني حين يصل تاريخ، فيُكتب القيد
+لمؤسسة منطقتها غير صالحة أو مختلفة عن تقويم 206. على `46be15eb`: 24 قيدًا كُتبت في الاختبار (G1–G5 والإدراج المباشر × أربع مؤسسات)، وG7 تجاوز
+التاريخ إلى `AP_VENDOR_REQUIRED`.
+
+**الإصلاح:** `wardah_internal.org_posting_date_212(org, explicit)` يفحص المنطقة دائمًا ثم يعيد التاريخ الصريح أو اليوم المحلي، ويستعمله كل كاتب في §2
+بند 5 (كتّاب المخزون أيضًا؛ والـpostflight يرفض أي `COALESCE(…, org_local_date_212(…))` متبقٍ). وtrigger `zz_gl_entry_org_zone_guard_212` على
+`gl_entries` يغطي كل كاتب قيود آخر (كل مسارات القيود تمر بـ`rpc_create_journal_entry` أو `wardah_create_posted_voucher_gl`، والإدراج المباشر).
+
+**الاختبار:** لكل من G1 وG2 وG3 وG4 وG5 وG7 والإدراج المباشر، بتاريخ صريح 2026-11-15: رفض `ORG_TIMEZONE_INVALID` لمنطقة غير معروفة وفارغة وPOSIX،
+و`ORG_TIMEZONE_CALENDAR_MISMATCH` لتقويم مختلف، وصفر قيود لها؛ وللمنطقة الصالحة (وللاسم نفسه بمسافات) يبقى `entry_date` = 2026-11-15 في كل كاتب، وG7
+يتجاوز التاريخ إلى فحص المورد. G6 (إلغاء التسوية) بلا تاريخ صريح.
+
+**أثر تشغيلي:** بعد 212 يُرفض كل قيد جديد، وكل تعديل لتاريخ قيد، لمؤسسة منطقتها غير صالحة، من أي مسار. شرط الجاهزية صفر `ORG_TIMEZONE_INVALID` قائم.
+
+### R2 — معيار واحد لصلاحية المنطقة
+
+**المعيار:** `NULLIF(btrim(timezone), '')` اسم في `pg_catalog.pg_timezone_names` — وهو ما يقوله التصميم §4.1 وما تفعله 204 و206 عند كتابة منطقة.
+موضعه الواحد في 212 `wardah_internal.org_timezone_name_212`، ويكرره حرفيًا trigger التجميد (لا يقرأ `wardah_internal` قبل رفض العميل) وتقرير الجاهزية
+(يعمل قبل 212).
+
+**الخلل:** المساعد كان يتحقق بالاستعمال (`AT TIME ZONE`)، فيقبل صيغ POSIX (`UTC+3` تعني ثلاث ساعات **غرب** UTC، و`<+03>-3`) وتهجئة أخرى
+(`asia/riyadh`)، وهي خارج القائمة المعتمدة؛ وكان التجميد يقارن الاسم دون حذف المسافات فلا يجمّد `' Asia/Riyadh '` الصالحة؛ والجاهزية تعدّها غير صالحة
+بينما المساعد يقبلها.
+
+**الاختبار:** على `46be15eb` قبل المساعد والكاتب الصيغ الثلاث، وسُمح بتغيير المنطقة المبطّنة، وأبلغت الجاهزية عن المبطّنة. بعد الإصلاح: رفض
+`ORG_TIMEZONE_INVALID` في المساعد وكاتب المخزون، وتجميد المبطّنة، وتقويم 206 يرفض الصيغ نفسها، ومسار الاستثناء من صيغة غير صالحة إلى منطقة معتمدة
+قائم؛ والجاهزية تبلغ عن `UTC+3` و`asia/riyadh` ولا تبلغ عن المبطّنة.
+
+**الكلفة:** فحص `pg_timezone_names` يمسح القائمة (487 اسمًا) في كل نداء، نحو 7 ملّي ثانية على PostgreSQL 17. حركة المخزون تستدعي المساعد مرتين (التاريخ
+وtrigger الإدراج)، فاختبار التزامن (102 صف) صار نحو 1.9 ثانية بعد 1.0. مقبول لحجم الحركات الحالي؛ إن احتيج تسريع فبقرار منفصل.
+
+### R3 — OPEN-212-3: تراكم فروق التقريب (متابعة مستقلة، لا إصلاح في 212)
+
+`scripts/ci/fresh-db/acceptance_212_rounding_stress.sql` يمرّر حركات عبر الكتّاب الحقيقيين ويقيس، ويفشل إن تجاوز الحد (فرق الصف ≤ 0.0001، والتراكم ≤
+0.0001 × عدد الصرف):
+
+| السيناريو | الحركات | صفوف فيها فرق | التراكم: آخر `stock_value` − مجموع الفروق | أول حركة يبلغ فيها 0.005 / 0.01 | مجموع الفروق − مجموعها مقرّبة لخانتين |
+|---|---|---|---|---|---|
+| A: معدلات بالأسباع وكميات بالأثلاث | 2,001 (1,000 صرف) | 0 | 0.0000 | لا / لا | 0.2150 (أقصى 0.2571؛ يبلغ 0.01 عند الحركة 27) |
+| B: معدل ثابت 10.1235 وصرف n + 0.5 (كل صرف نصف وحدة في الخانة الرابعة) | 1,001 (500 صرف) | 250 | 0.0250 | 199 / 399 | −0.5250 (أقصى 0.5267؛ يبلغ 0.01 عند الحركة 17) |
+
+**القراءة:**
+1. فرق `stock_value` عن مجموع `stock_value_difference` لا ينشأ إلا حين تقع كلفة الصرف على نصف وحدة تمامًا في الخانة الخامسة (تقريب كل منهما بعيدًا عن
+   الصفر في اتجاه مختلف). نادر مع معدلات غير منتهية، ويبلغ 0.0001 لنصف حالات التعادل. في B بلغ نصف هللة بعد 199 حركة، فيظهر في الجاهزية
+   `SLE_BIN_VALUE_MISMATCH`، ويختلف الرصيد في تاريخ (مجموع) عن `bins.stock_value` بالمقدار نفسه.
+2. الأكبر أثرًا: القيود بخانتين (`gl_entry_lines` بدقة `numeric(18,2)`) والسجل الفرعي بأربع. لو قُيِّدت كل حركة بخانتين لابتعد الأستاذ العام عن مجموع
+   القيم المسجلة هللة بعد عشرات الحركات، فتظهر المطابقة `unbalanced` (حدها 0.01) دون خطأ في أي منهما. سابق لـ212 (المطابقة قبلها قرأت آخر
+   `stock_value` بأربع خانات أيضًا)، لكن 212 تجعل الرقم مجموعًا فيظهر بوضوح.
+3. **القرار المطلوب لاحقًا (OPEN-212-3):** (أ) تقريب الكتّاب: حساب `stock_value` من السابق زائد الفرق المقرّب بدل تقريبهما منفصلين؛ (ب) دقة الأستاذ
+   العام مقابل السجل الفرعي: تقريب `stock_value_difference` لخانتين عند الكتابة، أو قيد فرق تقريب دوري، أو حد مطابقة يراعي عدد الحركات. لا شيء منها
+   في 212.
+

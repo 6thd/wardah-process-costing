@@ -15,7 +15,8 @@
 --   1. wardah_internal.org_local_now_212(org, at) / org_local_date_212(org, at): the 206 calendar in force at `at`,
 --      else organizations.timezone; refused when the calendar zone differs from the organization's
 --      (ORG_TIMEZONE_CALENDAR_MISMATCH), when the zone is missing or not recognised (ORG_TIMEZONE_INVALID), or when
---      the organization does not exist (ORG_TIMEZONE_ORG_MISSING). No UTC or session-zone fallback.
+--      the organization does not exist (ORG_TIMEZONE_ORG_MISSING). No UTC or session-zone fallback. Recognised means
+--      one thing everywhere (org_timezone_name_212): the trimmed name is in pg_timezone_names.
 --      wardah_internal.mfg_issue_local_date_208 keeps its contract (the 206 calendar is required) and gains the
 --      mismatch check by delegating to the 212 helper.
 --   2. organizations.timezone is frozen (ORG_TIMEZONE_CHANGE_FROZEN). One exception: from a missing or unrecognised
@@ -26,9 +27,10 @@
 --      NULL. Every insert happens inside a writer's product lock (191), so per product and warehouse the sequence
 --      follows the order in which qty_after_transaction was computed. The same trigger sets posting_time to the
 --      organization-local time.
---   4. Every "today" fallback in the stock and GL writers uses org_local_date_212(org, now()); explicit dates sent by
---      the caller are unchanged. rpc_cancel_stock_adjustment orders by the insertion key
---      (entry_seq IS NOT NULL, entry_seq, posting_datetime, id); a movement inserted after the adjustment, even with an
+--   4. Every "today" fallback in the stock and GL writers uses the organization-local date; explicit dates sent by
+--      the caller are kept, and the zone is checked for them too (org_posting_date_212; a BEFORE INSERT OR UPDATE OF
+--      entry_date, org_id trigger on gl_entries for every journal writer). rpc_cancel_stock_adjustment orders by the
+--      insertion key (entry_seq IS NOT NULL, entry_seq, posting_datetime, id); a movement inserted after the adjustment, even with an
 --      earlier posting date, now refuses the cancel (LATER_STOCK_MOVEMENT_EXISTS).
 --   5. get_stock_balance_at_date and the stock_ledger_entries block of rpc_subledger_gl_reconciliation return the
 --      balance at a date as SUM(actual_qty) and SUM(stock_value_difference) of every row with posting_date <= date
@@ -142,9 +144,17 @@ WHERE p.oid IN (
 
 -- ---------------------------------------------------------------------------
 -- 1. The organization-local clock. Callers are SECURITY DEFINER writers (and the 208 helper); no client EXECUTE.
---    The zone is validated by using it (cheap, per call); the strict pg_timezone_names check runs where a zone is
---    written (206 calendar, 204 policy, the 212 freeze exception) and in the readiness report.
+--    One criterion for a usable zone (design §4.1; review of 2026-12-05, R2): the name with blanks trimmed is a name in
+--    pg_catalog.pg_timezone_names. The same rule is in the 204/206 writers, the 212 freeze trigger (written inline
+--    there, see §2) and the readiness report. AT TIME ZONE alone is not the rule: it also accepts POSIX specifications
+--    ('UTC+3' is three hours WEST of UTC) and other spellings of a listed name ('asia/riyadh').
+--    Cost: one scan of pg_timezone_names per call (about 7 ms on PostgreSQL 17; runbook §10).
 -- ---------------------------------------------------------------------------
+CREATE FUNCTION wardah_internal.org_timezone_name_212(p_tz text)
+RETURNS text LANGUAGE sql STABLE SET search_path = ''
+AS $fn$ SELECT z.name FROM pg_catalog.pg_timezone_names z WHERE z.name = NULLIF(pg_catalog.btrim(p_tz), '') $fn$;
+REVOKE ALL ON FUNCTION wardah_internal.org_timezone_name_212(text) FROM PUBLIC, anon, authenticated, service_role;
+
 CREATE FUNCTION wardah_internal.org_local_now_212(p_org uuid, p_at timestamptz)
 RETURNS timestamp LANGUAGE plpgsql STABLE SET search_path = ''
 AS $fn$
@@ -175,12 +185,11 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ORG_TIMEZONE_INVALID',
       HINT = 'organizations.timezone is empty; there is no UTC fallback (decision E7).';
   END IF;
-  BEGIN
-    v_local := p_at AT TIME ZONE v_tz;
-  EXCEPTION WHEN invalid_parameter_value THEN
+  IF wardah_internal.org_timezone_name_212(v_tz) IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ORG_TIMEZONE_INVALID',
-      HINT = 'organizations.timezone is not a recognised zone; there is no UTC fallback (decision E7).';
-  END;
+      HINT = 'organizations.timezone is not a name in pg_timezone_names; there is no UTC fallback (decision E7).';
+  END IF;
+  v_local := p_at AT TIME ZONE v_tz;
   RETURN v_local;
 END
 $fn$;
@@ -191,6 +200,21 @@ AS $fn$ SELECT (wardah_internal.org_local_now_212(p_org, p_at))::date $fn$;
 
 REVOKE ALL ON FUNCTION wardah_internal.org_local_now_212(uuid, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.org_local_date_212(uuid, timestamptz) FROM PUBLIC, anon, authenticated, service_role;
+
+-- The posting date of a writer: the caller's explicit date, or the organization-local "today". The zone is checked in
+-- both cases (review R1): an explicit date never bypasses ORG_TIMEZONE_INVALID or ORG_TIMEZONE_CALENDAR_MISMATCH.
+-- Every writer edited in §4 resolves its date through this function instead of COALESCE(explicit, helper).
+CREATE FUNCTION wardah_internal.org_posting_date_212(p_org uuid, p_date date)
+RETURNS date LANGUAGE plpgsql STABLE SET search_path = ''
+AS $fn$
+DECLARE
+  v_today date;
+BEGIN
+  v_today := wardah_internal.org_local_date_212(p_org, now());
+  RETURN COALESCE(p_date, v_today);
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.org_posting_date_212(uuid, date) FROM PUBLIC, anon, authenticated, service_role;
 
 -- The 208 helper keeps its contract (the 206 calendar is required: the WIP log is a calendar period) and returns the
 -- same day as the 212 helper, which adds the calendar/organization zone check.
@@ -224,12 +248,12 @@ BEGIN
   -- and that has no 206 calendar version may be given a recognised zone. Checked step by step so that a change of a
   -- valid zone is refused before anything outside pg_catalog is read: a client session (which has no access to
   -- wardah_internal) gets ORG_TIMEZONE_CHANGE_FROZEN, never a privilege error.
-  IF NULLIF(btrim(OLD.timezone), '') IS NOT NULL
-     AND EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names z WHERE z.name = OLD.timezone) THEN
+  -- The §1 criterion, written inline (wardah_internal.org_timezone_name_212 is not readable by a client session).
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names z WHERE z.name = NULLIF(pg_catalog.btrim(OLD.timezone), '')) THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ORG_TIMEZONE_CHANGE_FROZEN',
       HINT = 'The organization''s zone dates its stock movements, entries and 206 calendar; a change needs the separate concurrent change path (M212 design §9.3).';
   END IF;
-  IF EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names z WHERE z.name = NEW.timezone) THEN
+  IF EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names z WHERE z.name = NULLIF(pg_catalog.btrim(NEW.timezone), '')) THEN
     BEGIN
       IF NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_period_calendars_206 c WHERE c.org_id = OLD.id) THEN
         RETURN NEW;
@@ -306,7 +330,7 @@ DECLARE
   v_edit record;
   v_edits jsonb;
   v_today_in constant text := 'COALESCE(p_posting_date, CURRENT_DATE)';
-  v_today_in_new constant text := 'COALESCE(p_posting_date, wardah_internal.org_local_date_212(p_org, now()))';
+  v_today_in_new constant text := 'wardah_internal.org_posting_date_212(p_org, p_posting_date)';
 BEGIN
   FOR v_sig, v_edits IN
     SELECT * FROM (VALUES
@@ -347,29 +371,29 @@ BEGIN
         jsonb_build_array(',CURRENT_DATE);', ',wardah_internal.org_local_date_212(v_org,now()));', 2))),
       ('public.rpc_post_goods_receipt(jsonb)', jsonb_build_array(
         jsonb_build_array('COALESCE(NULLIF(p_payload->>''receipt_date'','''')::date,CURRENT_DATE)',
-                          'COALESCE(NULLIF(p_payload->>''receipt_date'','''')::date,wardah_internal.org_local_date_212(v_org,now()))', 1))),
+                          'wardah_internal.org_posting_date_212(v_org,NULLIF(p_payload->>''receipt_date'','''')::date)', 1))),
       ('public.rpc_post_delivery_note(jsonb)', jsonb_build_array(
         jsonb_build_array('COALESCE(NULLIF(p_payload->>''delivery_date'','''')::date,CURRENT_DATE)',
-                          'COALESCE(NULLIF(p_payload->>''delivery_date'','''')::date,wardah_internal.org_local_date_212(v_org,now()))', 1))),
+                          'wardah_internal.org_posting_date_212(v_org,NULLIF(p_payload->>''delivery_date'','''')::date)', 1))),
       ('public.rpc_create_stock_adjustment(jsonb)', jsonb_build_array(
         jsonb_build_array('COALESCE(NULLIF(p_payload ->> ''adjustment_date'', '''')::date, CURRENT_DATE)',
-                          'COALESCE(NULLIF(p_payload ->> ''adjustment_date'', '''')::date, wardah_internal.org_local_date_212(v_org, now()))', 1))),
+                          'wardah_internal.org_posting_date_212(v_org, NULLIF(p_payload ->> ''adjustment_date'', '''')::date)', 1))),
       ('public.rpc_create_journal_entry(jsonb)', jsonb_build_array(
         jsonb_build_array('COALESCE(NULLIF(p_payload ->> ''entry_date'', '''')::date, CURRENT_DATE)',
-                          'COALESCE(NULLIF(p_payload ->> ''entry_date'', '''')::date, wardah_internal.org_local_date_212(v_org, now()))', 1))),
+                          'wardah_internal.org_posting_date_212(v_org, NULLIF(p_payload ->> ''entry_date'', '''')::date)', 1))),
       ('public.wardah_create_posted_voucher_gl(uuid,text,uuid,text,date,text,uuid,uuid,numeric,uuid)', jsonb_build_array(
         jsonb_build_array('coalesce(p_entry_date, current_date)',
-                          'coalesce(p_entry_date, wardah_internal.org_local_date_212(p_org, now()))', 5))),
+                          'wardah_internal.org_posting_date_212(p_org, p_entry_date)', 5))),
       ('public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date)', jsonb_build_array(
-        jsonb_build_array('COALESCE(p_jv_date, CURRENT_DATE)', 'COALESCE(p_jv_date, wardah_internal.org_local_date_212(v_org, now()))', 1))),
+        jsonb_build_array('COALESCE(p_jv_date, CURRENT_DATE)', 'wardah_internal.org_posting_date_212(v_org, p_jv_date)', 1))),
       ('public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date)', jsonb_build_array(
-        jsonb_build_array('COALESCE(p_jv_date, CURRENT_DATE)', 'COALESCE(p_jv_date, wardah_internal.org_local_date_212(v_org, now()))', 1))),
+        jsonb_build_array('COALESCE(p_jv_date, CURRENT_DATE)', 'wardah_internal.org_posting_date_212(v_org, p_jv_date)', 1))),
       ('public.rpc_post_settlement(jsonb)', jsonb_build_array(
         jsonb_build_array('COALESCE(NULLIF(p_payload->>''entry_date'','''')::date, CURRENT_DATE)',
-                          'COALESCE(NULLIF(p_payload->>''entry_date'','''')::date, wardah_internal.org_local_date_212(v_org, now()))', 1))),
+                          'wardah_internal.org_posting_date_212(v_org, NULLIF(p_payload->>''entry_date'','''')::date)', 1))),
       ('public.rpc_create_matched_supplier_invoice_v149(jsonb)', jsonb_build_array(
         jsonb_build_array('COALESCE(NULLIF(p_payload ->> ''invoice_date'', '''')::date, CURRENT_DATE)',
-                          'COALESCE(NULLIF(p_payload ->> ''invoice_date'', '''')::date, wardah_internal.org_local_date_212(v_org, now()))', 1))),
+                          'wardah_internal.org_posting_date_212(v_org, NULLIF(p_payload ->> ''invoice_date'', '''')::date)', 1))),
       -- As-of inventory value for the reconciliation: the sum of recorded value changes dated on or before the date.
       ('public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])', jsonb_build_array(
         jsonb_build_array(
@@ -441,6 +465,27 @@ END;
 $function$;
 
 -- ---------------------------------------------------------------------------
+-- 5b. Every journal entry, whatever writer inserts it and whether its date is explicit (review R1): the organization's zone
+-- must be usable when an entry is written or its date or organization changes. The stock ledger has the same check
+-- through zz_sle_entry_seq_local_time_212. SECURITY DEFINER so that any inserting role gets the ORG_TIMEZONE_* error
+-- itself (gl_entries is writable by authenticated and service_role under 178's guards), not a privilege error. Defined
+-- after the dynamic writer edits of §4 so that its REVOKE is the last word on its ACL.
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION wardah_internal.gl_entry_org_zone_guard_212()
+RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = ''
+AS $fn$
+BEGIN
+  PERFORM wardah_internal.org_local_now_212(NEW.org_id, now());
+  RETURN NEW;
+END
+$fn$;
+CREATE TRIGGER zz_gl_entry_org_zone_guard_212
+  BEFORE INSERT OR UPDATE OF entry_date, org_id ON public.gl_entries
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.gl_entry_org_zone_guard_212();
+-- The REVOKE follows the CREATE TRIGGER (same transaction) so that it is the last statement on the function's ACL.
+REVOKE ALL ON FUNCTION wardah_internal.gl_entry_org_zone_guard_212() FROM PUBLIC, anon, authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
 -- 6. Postflight.
 -- ---------------------------------------------------------------------------
 DO $postflight$
@@ -480,7 +525,9 @@ BEGIN
     SELECT upper(prosrc) INTO v_src FROM pg_proc WHERE oid = to_regprocedure(v_sig);
     IF (length(v_src) - length(replace(v_src, 'CURRENT_DATE', ''))) / length('CURRENT_DATE') <> v_n
        OR position('NOW())::DATE' IN v_src) > 0
-       OR position('WARDAH_INTERNAL.ORG_LOCAL_DATE_212(' IN v_src) = 0 THEN
+       OR (position('WARDAH_INTERNAL.ORG_LOCAL_DATE_212(' IN v_src) = 0 AND position('WARDAH_INTERNAL.ORG_POSTING_DATE_212(' IN v_src) = 0)
+       -- Review R1: no explicit date may short-circuit the zone guard (COALESCE(explicit, helper)).
+       OR v_src ~ 'COALESCE\((?:[^()]|\([^()]*\))*,\s*WARDAH_INTERNAL\.ORG_LOCAL_DATE_212\(' THEN
       RAISE EXCEPTION 'M212_POSTFLIGHT_DATE_SOURCE: %', v_sig;
     END IF;
   END LOOP;
@@ -496,6 +543,9 @@ BEGIN
   END IF;
   -- Internal objects: no client access.
   FOREACH v_sig IN ARRAY ARRAY['wardah_internal.org_local_now_212(uuid,timestamp with time zone)',
+                               'wardah_internal.org_timezone_name_212(text)',
+                               'wardah_internal.org_posting_date_212(uuid,date)',
+                               'wardah_internal.gl_entry_org_zone_guard_212()',
                                'wardah_internal.org_local_date_212(uuid,timestamp with time zone)',
                                'wardah_internal.org_timezone_freeze_212()',
                                'wardah_internal.sle_entry_seq_local_time_212()',
@@ -513,7 +563,8 @@ BEGIN
   IF (SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal AND tgenabled = 'O' AND (tgrelid, tgname, tgfoid) IN (
         ('public.stock_ledger_entries'::regclass, 'zz_sle_entry_seq_local_time_212', 'wardah_internal.sle_entry_seq_local_time_212()'::regprocedure),
         ('public.stock_ledger_entries'::regclass, 'zz_sle_entry_seq_immutable_212', 'wardah_internal.sle_entry_seq_immutable_212()'::regprocedure),
-        ('public.organizations'::regclass, 'zz_org_timezone_freeze_212', 'wardah_internal.org_timezone_freeze_212()'::regprocedure))) <> 3 THEN
+        ('public.organizations'::regclass, 'zz_org_timezone_freeze_212', 'wardah_internal.org_timezone_freeze_212()'::regprocedure),
+        ('public.gl_entries'::regclass, 'zz_gl_entry_org_zone_guard_212', 'wardah_internal.gl_entry_org_zone_guard_212()'::regprocedure))) <> 4 THEN
     RAISE EXCEPTION 'M212_POSTFLIGHT_TRIGGERS';
   END IF;
   -- No existing stock-ledger row was numbered.

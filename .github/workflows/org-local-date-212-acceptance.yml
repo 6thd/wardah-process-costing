@@ -8,7 +8,8 @@ name: Org Local Date 212 Acceptance
 # RED on 211 (acceptance refused; the behaviour probe finds exactly the five known defects), GREEN after 212; re-apply
 # refused; every other function, trigger, ACL, policy and every existing row unchanged; post-212 fingerprints; the
 # readiness report runs read-only and finds exactly the seeded defects; entry_seq under four concurrent sessions; the
-# earlier suites stay green with the documented exceptions (runbook §7).
+# earlier suites stay green with the documented exceptions (runbook §7). Review of 2026-12-05 (runbook §10): explicit GL
+# dates reach the zone guard and one zone criterion (RED on the reviewed 46be15eb, GREEN now); rounding drift measured.
 # See sql/migrations/212_org_local_posting_date.sql and docs/db/ORG_LOCAL_DATE_212_RUNBOOK.md.
 # Nothing here touches a hosted environment.
 
@@ -194,28 +195,31 @@ jobs:
           public.get_stock_balance_at_date(uuid,uuid,date) 91e9d9bf7ff487bd78dc79c3840d2539
           public.rpc_cancel_stock_adjustment(uuid,text) 91159ad4275c7bd66652ad4f7b3f553e
           public.rpc_consume_material_event(uuid,uuid,uuid,jsonb) b60f2ec24e05aae8134f0d1bdca9b1a7
-          public.rpc_create_journal_entry(jsonb) 982926ab8a35a5c45ccda71ea7ebe5e7
-          public.rpc_create_matched_supplier_invoice_v149(jsonb) ea2c7b0dd3fde6930b51a691613791a2
-          public.rpc_create_stock_adjustment(jsonb) 7432961613942ba6b151ff3bd38df808
+          public.rpc_create_journal_entry(jsonb) e7b43a41768475b457580a216cd18ea7
+          public.rpc_create_matched_supplier_invoice_v149(jsonb) 32e7b02fbc94fb8669eda26b05d26726
+          public.rpc_create_stock_adjustment(jsonb) e1622ffa9285796bf6c25622863a0590
           public.rpc_manual_stock_movement_v2(jsonb) 5a6dc3f12559771694369b346f9f9e2e
-          public.rpc_post_delivery_note(jsonb) 4aeed6f3cffe25effd85dd503e7edad9
-          public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date) 02176d122274b9914fc99b554d152e16
-          public.rpc_post_goods_receipt(jsonb) e1afe925ededbf97e5c1c17c8b79135c
-          public.rpc_post_settlement(jsonb) d1a87018c9e99aa88b2e4d4d8c6f31bd
-          public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date) cea94e2cdd17e83b9db4ade54e57143c
+          public.rpc_post_delivery_note(jsonb) 99b40348f1a8d2997a28b9890a65402f
+          public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date) 405a986874cba6a54b8ad1bcb6826f9c
+          public.rpc_post_goods_receipt(jsonb) 12afd017a5f78de371c4396865b3fad6
+          public.rpc_post_settlement(jsonb) d4afacbfeaab01b5bcae7a66d2e1eed8
+          public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date) 9b864ce1716ff1bfe07e90c727a3370a
           public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid) cc2e82558badf7eea44f8515c5adc84f
           public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[]) ebe53575df0bda1c4cb78e3aa320e9f1
-          public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date) b4bb1121afcabb865a42843ae01328c4
-          public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid) e493657c9ede6c33c0d0fd3bf6eea226
-          public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date) 6f86c4109c149737bb5a4f68df9c96c2
-          public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date,uuid) 09b4f33e1323653eda398d3e44f1b38d
-          public.wardah_create_posted_voucher_gl(uuid,text,uuid,text,date,text,uuid,uuid,numeric,uuid) 51fd990d792421156b4464ac78d04ada
+          public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date) 31fb0f0e73f8a750ce2bc83aaac9aaff
+          public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid) d546f42c9018c6d4e17f42188226bf27
+          public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date) 952a6211a8dd7c77f499c2d8128666b7
+          public.wardah_apply_stock_outgoing(uuid,uuid,uuid,numeric,text,uuid,text,date,uuid) 01a5b618ac2dcbfc9293c851611a13d2
+          public.wardah_create_posted_voucher_gl(uuid,text,uuid,text,date,text,uuid,uuid,numeric,uuid) efe979a86f2a09d2fc735189e5d63539
+          wardah_internal.gl_entry_org_zone_guard_212() 0e554c904eb442a902525d90b861d1c1
           wardah_internal.mfg_backflush_on_approve_207(uuid,uuid) bb2f10405b95b174c90177883bd53f24
           wardah_internal.mfg_issue_capture_manual_207() 55c427b135627cdb7961d09d7dc02923
           wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone) de79b8ae0da8ee25b29de2f753e04f36
           wardah_internal.org_local_date_212(uuid,timestamp with time zone) 55f58283e26e0ebc8d4ef5cc6234a365
-          wardah_internal.org_local_now_212(uuid,timestamp with time zone) bc0a77bcbed189634e1b93796cc57a2c
-          wardah_internal.org_timezone_freeze_212() 665c0e35d576677c7c50c7ec120111b6
+          wardah_internal.org_local_now_212(uuid,timestamp with time zone) 4c8184a4d25f7334890f71698a7fac0f
+          wardah_internal.org_posting_date_212(uuid,date) 03735e339f870edb48e24054e64454b9
+          wardah_internal.org_timezone_freeze_212() 4eaca2d5dcb8eb3bd810d69185e48ae0
+          wardah_internal.org_timezone_name_212(text) 98d31643223aa202612581c4924be5c5
           wardah_internal.sle_entry_seq_immutable_212() 01f45e9afb564fa51ed58c094b6d861d
           wardah_internal.sle_entry_seq_local_time_212() 7cf623a372dcd0b3b4a95d517caf4bc6
           EOF
@@ -245,6 +249,48 @@ jobs:
           set -Eeuo pipefail
           PGDATABASE=wardah_212 bash scripts/ci/fresh-db/acceptance_212_readiness.sh | tee /tmp/ready212.out
           grep -q 'ORG_LOCAL_DATE_212_READINESS_OK' /tmp/ready212.out
+
+      - name: Review of 2026-12-05 — explicit GL dates and one zone criterion (runbook §10, R1 and R2)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_212 rev_212
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d rev_212 -f acceptance_212_review_guards.sql ) 2>&1 | tee /tmp/rev212.out
+          grep -q 'ORG_LOCAL_DATE_212_REVIEW_OK' /tmp/rev212.out
+
+      - name: RED for the review findings on 212 as reviewed (46be15eb)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 46be15eba8e2a97c5050e978f8bb08446d730e03
+          git show 46be15eba8e2a97c5050e978f8bb08446d730e03:sql/migrations/212_org_local_posting_date.sql > /tmp/212_reviewed.sql
+          git show 46be15eba8e2a97c5050e978f8bb08446d730e03:docs/db/org-local-date-212/readiness_212.sql > /tmp/readiness_reviewed.sql
+          createdb -T wardah_211 red_212
+          psql -v ON_ERROR_STOP=1 -q --single-transaction -d red_212 -f /tmp/212_reviewed.sql
+          if ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d red_212 -f acceptance_212_review_guards.sql ) > /tmp/revred.out 2>&1; then
+            echo "review checks unexpectedly passed on the reviewed 212"; exit 1
+          fi
+          cat /tmp/revred.out
+          # R1: every GL writer with an explicit date wrote an entry for an unusable zone; R2: the variants were accepted.
+          test "$(grep -c '^REVIEW R1 G[1-7D] explicit date, zone [XBPW]:' /tmp/revred.out)" = 28
+          grep -q '^REVIEW R1 no entry for an unusable zone: got 24 want 0$' /tmp/revred.out
+          test "$(grep -c '^REVIEW R2 \(helper\|stock writer\) refuses zone [PQL]: got NO ERROR' /tmp/revred.out)" = 6
+          grep -q '^REVIEW R2 freeze zone T: got NO ERROR' /tmp/revred.out
+          test "$(grep -c '^REVIEW ' /tmp/revred.out)" = 36
+          # R2 in the readiness report: the reviewed report calls the padded listed name invalid.
+          if READINESS_212=/tmp/readiness_reviewed.sql PGDATABASE=red_212 bash scripts/ci/fresh-db/acceptance_212_readiness.sh > /tmp/readyred.out 2>&1; then
+            echo "readiness acceptance unexpectedly passed with the reviewed report"; exit 1
+          fi
+          cat /tmp/readyred.out
+          grep -q '^+ORG_TIMEZONE_INVALID|O9|organization|{"timezone": " Asia/Riyadh "}$' /tmp/readyred.out
+
+      - name: OPEN-212-3 rounding stress (measurement; bounds asserted)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_212 rs_212
+          psql -X -At -v ON_ERROR_STOP=1 -d rs_212 -f scripts/ci/fresh-db/acceptance_212_rounding_stress.sql 2>&1 | tee /tmp/rs212.out
+          grep -q 'ORG_LOCAL_DATE_212_ROUNDING_MEASURED' /tmp/rs212.out
 
       - name: Existing suites unchanged by 212 (accounting, RBAC, stock, manufacturing)
         shell: bash

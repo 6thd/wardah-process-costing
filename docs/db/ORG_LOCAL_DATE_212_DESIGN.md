@@ -121,6 +121,8 @@ wardah_internal.org_local_date_212(p_org uuid, p_at timestamptz) RETURNS date   
 1. إن كان لـ`p_org` نسخة تقويم 206 نافذة عند `p_at` (`mfg_period_calendar_at_206`): المنطقة = منطقة النسخة.
 2. وإلا: `organizations.timezone`.
 3. المنطقة يجب أن تكون في `pg_timezone_names`، وإلا `ORG_TIMEZONE_INVALID` (SQLSTATE `22023`). **لا رجوع إلى UTC** (هـ7).
+   المعيار بالضبط (مراجعة 2026-12-05): `NULLIF(btrim(timezone), '')` اسم في `pg_timezone_names`، كما تفعل 204 و206؛ صيغ POSIX (`UTC+3`) وتهجئة أخرى
+   (`asia/riyadh`) يقبلها `AT TIME ZONE` لكنها غير صالحة. المعيار نفسه في المساعد والتجميد وتقرير الجاهزية (الـrunbook §10).
 4. إن وُجدت نسخة تقويم نافذة ومنطقتها ≠ `organizations.timezone`: `ORG_TIMEZONE_CALENDAR_MISMATCH` (`55000`). هذا الحارس الدفاعي؛ الحارس
    الأساسي عند المصدر (§4.2).
 5. المؤسسة غير موجودة: `ORG_TIMEZONE_ORG_MISSING`.

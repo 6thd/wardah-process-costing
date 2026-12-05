@@ -9,8 +9,9 @@
 -- reported. A missing side (no bin, or no stock ledger row) counts as zero and is named in the detail.
 --
 -- Must be zero before applying (or an explicit owner decision recorded with the application):
---   ORG_TIMEZONE_INVALID            organizations.timezone is NULL, blank or not a recognised zone: after 212 every stock
---                                   and GL write of the organization is refused (no UTC fallback, decision E7)
+--   ORG_TIMEZONE_INVALID            organizations.timezone is NULL, blank or, trimmed, not a name in pg_timezone_names
+--                                   (a POSIX specification or another spelling included): after 212 every stock and GL
+--                                   write of the organization is refused (no UTC fallback, decision E7)
 --   ORG_CALENDAR_TIMEZONE_MISMATCH  a 206 calendar version names a zone other than the organization's: refused after 212
 --   SLE_BIN_QTY_MISMATCH            SUM(actual_qty) of every stock ledger row of a product and warehouse <> bins.actual_qty
 --   SLE_BIN_VALUE_MISMATCH          SUM(stock_value_difference) of every row <> bins.stock_value
@@ -32,8 +33,11 @@
 --                                   (the "today" default before 212), per organization and month
 --   GL_DEFAULT_DATED_ROWS           entries whose entry_date is the UTC day of created_at while the local day differs
 WITH org AS (
+  -- One criterion for a usable zone, the same as 212's helper (wardah_internal.org_timezone_name_212), its freeze
+  -- trigger and the 204/206 writers: the name with blanks trimmed is a name in pg_timezone_names. AT TIME ZONE alone
+  -- would also accept POSIX specifications ('UTC+3') and other spellings ('asia/riyadh'): both are reported here.
   SELECT o.id, o.timezone, NULLIF(btrim(o.timezone), '') AS tz,
-         EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names z WHERE z.name = o.timezone) AS tz_ok
+         EXISTS (SELECT 1 FROM pg_catalog.pg_timezone_names z WHERE z.name = NULLIF(btrim(o.timezone), '')) AS tz_ok
   FROM public.organizations o
 ), sle AS (
   SELECT s.org_id, s.product_id, s.warehouse_id, sum(s.actual_qty) AS qty, sum(s.stock_value_difference) AS value,
@@ -110,7 +114,7 @@ WITH org AS (
   WHERE to_regclass('public.inventory_ledger') IS NOT NULL
   UNION ALL
   SELECT 'ORG_NEGATIVE_OFFSET', o.id, 'organization', jsonb_build_object('timezone', o.timezone, 'utc_offset', z.utc_offset::text)
-  FROM org o JOIN pg_catalog.pg_timezone_names z ON z.name = o.timezone WHERE z.utc_offset < interval '0'
+  FROM org o JOIN pg_catalog.pg_timezone_names z ON z.name = o.tz WHERE z.utc_offset < interval '0'
   UNION ALL
   SELECT 'ORG_TIMEZONE_HAS_DST', o.id, 'organization', jsonb_build_object('timezone', o.timezone)
   FROM org o WHERE o.tz_ok AND o.tz IS NOT NULL

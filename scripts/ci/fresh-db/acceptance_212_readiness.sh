@@ -31,7 +31,12 @@ INSERT INTO public.organizations (id, name, code, timezone) VALUES
   ('52120212-0000-0000-0000-0000000000e3', 'AP212R blank', 'AP212R-B', ' '),
   ('52120212-0000-0000-0000-0000000000e4', 'AP212R calendar', 'AP212R-C', 'Asia/Riyadh'),
   ('52120212-0000-0000-0000-0000000000e5', 'AP212R Los Angeles', 'AP212R-L', 'America/Los_Angeles'),
-  ('52120212-0000-0000-0000-0000000000e6', 'AP212R GMT+5', 'AP212R-G', 'Etc/GMT+5');
+  ('52120212-0000-0000-0000-0000000000e6', 'AP212R GMT+5', 'AP212R-G', 'Etc/GMT+5'),
+  -- Review R2: one criterion (trimmed name in pg_timezone_names). A POSIX specification and another spelling are
+  -- accepted by AT TIME ZONE but invalid; a padded listed name is valid (the 204/206 writers trim too).
+  ('52120212-0000-0000-0000-0000000000e7', 'AP212R POSIX', 'AP212R-X', 'UTC+3'),
+  ('52120212-0000-0000-0000-0000000000e8', 'AP212R spelling', 'AP212R-S2', 'asia/riyadh'),
+  ('52120212-0000-0000-0000-0000000000e9', 'AP212R padded', 'AP212R-PD', ' Asia/Riyadh ');
 INSERT INTO public.user_organizations (user_id, org_id, role, is_active, is_org_admin) VALUES
   ('$U', '$RS', 'admin', true, true), ('$U', '52120212-0000-0000-0000-0000000000e4', 'admin', true, true);
 INSERT INTO public.warehouses (id, org_id, code, name) VALUES ('$WH', '$RS', 'AP212R-W', 'W');
@@ -97,6 +102,8 @@ ORG_NEGATIVE_OFFSET|O6|organization|{"timezone": "Etc/GMT+5", "utc_offset": "-05
 ORG_TIMEZONE_HAS_DST|O5|organization|{"timezone": "America/Los_Angeles"}
 ORG_TIMEZONE_INVALID|O2|organization|{"timezone": "Mars/Olympus"}
 ORG_TIMEZONE_INVALID|O3|organization|{"timezone": " "}
+ORG_TIMEZONE_INVALID|O7|organization|{"timezone": "UTC+3"}
+ORG_TIMEZONE_INVALID|O8|organization|{"timezone": "asia/riyadh"}
 SLE_BACKDATED_AFTER_LATER|O1|stock ledger|{"rows": 1}
 SLE_BIN_QTY_MISMATCH|O1|product P03 warehouse W|{"side": "both", "bin_qty": 10.000010, "sle_qty": 10.000000, "difference": -0.000010}
 SLE_BIN_QTY_MISMATCH|O1|product P05 warehouse W|{"side": "sle_only", "bin_qty": 0, "sle_qty": 5.000000, "difference": 5.000000}
