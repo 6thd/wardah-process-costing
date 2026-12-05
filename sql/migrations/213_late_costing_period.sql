@@ -43,6 +43,9 @@
 --   public.create_role_from_template(uuid,uuid,character varying,uuid)      explicit key out of wildcard expansion
 -- Pinned and unchanged: rpc_record_stage_move_209 (EXECUTE revoked from clients), mfg_issue_lock_wip_207,
 -- mfg_sc_gates_209.
+-- Review 3 (owner, 2026-12-05; runbook §9): every quantity 213 places, reconciles, moves or approves is finite
+-- (MFG_QUANTITY_NOT_FINITE), text made only of white space is no reference, confirmation or reason, and one key function
+-- (mfg_move_ref_key_213) serves the unique index, the entry point's duplicate check and the approval re-check.
 -- No data change: no existing row is rewritten; no grant to any role.
 -- Transaction: runner-owned; apply with psql --single-transaction.
 SET LOCAL lock_timeout = '10s';
@@ -102,6 +105,78 @@ WHERE p.oid IN (
   to_regprocedure('public.create_role_from_template(uuid,uuid,character varying,uuid)'));
 
 -- ---------------------------------------------------------------------------
+-- 0. Value guards (review 3, 2026-12-05): finite quantities (P1) and one text normalization (P2).
+-- ---------------------------------------------------------------------------
+-- P1: numeric NaN compares greater than every number and Infinity is greater than any bound, so `x > 0` and `x >= 0`
+-- accept NaN and Infinity. Every quantity 213 places, reconciles, moves or approves must be finite.
+CREATE FUNCTION wardah_internal.mfg_qty_finite_213(p numeric)
+RETURNS boolean
+LANGUAGE sql
+IMMUTABLE PARALLEL SAFE
+SET search_path TO ''
+AS $fn$
+  SELECT p IS NULL OR p NOT IN ('NaN'::numeric, 'Infinity'::numeric, '-Infinity'::numeric)
+$fn$;
+
+-- P2: btrim() strips the ASCII space only, so a tab, a line break, a no-break space or an ideographic space survives it.
+-- One function trims leading and trailing white space and invisible edge characters (the Unicode White_Space set plus
+-- U+180E, U+200B-U+200D, U+2060, U+FEFF) and returns NULL when nothing is left. Interior characters are kept as typed.
+-- Explicit code points, not [[:space:]], so the result does not depend on the database locale (IMMUTABLE holds).
+CREATE FUNCTION wardah_internal.mfg_text_norm_213(p text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE PARALLEL SAFE
+SET search_path TO ''
+AS $fn$
+  SELECT NULLIF(pg_catalog.regexp_replace(p,
+    '^[\u0009-\u000D \u0085  ᠎ -‍    ⁠　﻿]+|[\u0009-\u000D \u0085  ᠎ -‍    ⁠　﻿]+$',
+    '', 'g'), '')
+$fn$;
+
+-- P2: the reference key. The unique index, the entry point's duplicate check and the approval re-check all call this
+-- one function, so they cannot disagree on what "the same reference" is.
+CREATE FUNCTION wardah_internal.mfg_move_ref_key_213(p text)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE PARALLEL SAFE
+SET search_path TO ''
+AS $fn$
+  SELECT pg_catalog.upper(wardah_internal.mfg_text_norm_213(p))
+$fn$;
+
+-- P1: a non-finite quantity is refused on insert and on any change of the listed columns (TG_ARGV), on every path.
+CREATE FUNCTION wardah_internal.mfg_qty_finite_guard_213()
+RETURNS trigger
+LANGUAGE plpgsql
+SET search_path TO ''
+AS $fn$
+DECLARE
+  v_row jsonb := pg_catalog.to_jsonb(NEW);
+  v_col text;
+BEGIN
+  FOREACH v_col IN ARRAY TG_ARGV LOOP
+    IF v_row->>v_col IN ('NaN', 'Infinity', '-Infinity') THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_QUANTITY_NOT_FINITE: ' || TG_TABLE_NAME || '.' || v_col,
+        DETAIL = format('%s = %s', v_col, v_row->>v_col);
+    END IF;
+  END LOOP;
+  RETURN NEW;
+END
+$fn$;
+CREATE TRIGGER mfg_production_records_206_finite_213
+  BEFORE INSERT OR UPDATE OF good_quantity, spoiled_quantity ON wardah_internal.mfg_production_records_206
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_qty_finite_guard_213('good_quantity', 'spoiled_quantity');
+CREATE TRIGGER mfg_production_inputs_206_finite_213
+  BEFORE INSERT OR UPDATE OF quantity ON wardah_internal.mfg_production_inputs_206
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_qty_finite_guard_213('quantity');
+CREATE TRIGGER mfg_stage_moves_209_finite_213
+  BEFORE INSERT OR UPDATE OF units ON wardah_internal.mfg_stage_moves_209
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_qty_finite_guard_213('units');
+CREATE TRIGGER mfg_stage_period_counts_209_finite_213
+  BEFORE INSERT OR UPDATE OF units, material_pct, conversion_pct ON wardah_internal.mfg_stage_period_counts_209
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_qty_finite_guard_213('units', 'material_pct', 'conversion_pct');
+
+-- ---------------------------------------------------------------------------
 -- 1. Permission catalog (design §4.10): record = has_permission; approve = explicit grant only, outside the wildcard.
 -- ---------------------------------------------------------------------------
 INSERT INTO public.permissions(module_id, resource, resource_ar, action, action_ar, permission_key, description, description_ar)
@@ -155,10 +230,10 @@ CREATE TABLE wardah_internal.mfg_late_qty_reconciliations_213 (
   source_chain jsonb NOT NULL CHECK (jsonb_typeof(source_chain) = 'array' AND jsonb_array_length(source_chain) > 0),
   units_source text NOT NULL DEFAULT 'in_ending_wip_of_approved_periods'
     CHECK (units_source = 'in_ending_wip_of_approved_periods'),
-  good_units numeric NOT NULL CHECK (good_units >= 0),
-  spoiled_units numeric NOT NULL CHECK (spoiled_units >= 0),
+  good_units numeric NOT NULL CHECK (good_units >= 0 AND wardah_internal.mfg_qty_finite_213(good_units)),
+  spoiled_units numeric NOT NULL CHECK (spoiled_units >= 0 AND wardah_internal.mfg_qty_finite_213(spoiled_units)),
   units numeric GENERATED ALWAYS AS (good_units + spoiled_units) STORED,
-  reason text NOT NULL CHECK (length(btrim(reason)) > 0),
+  reason text NOT NULL CHECK (reason = wardah_internal.mfg_text_norm_213(reason)),
   status text NOT NULL DEFAULT 'recorded' CHECK (status IN ('recorded','approved','rejected','released')),
   recorded_by uuid NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT now(),
@@ -329,7 +404,7 @@ CREATE TABLE wardah_internal.mfg_closed_order_late_effects_213 (
   created_at timestamptz NOT NULL DEFAULT now(),
   created_by uuid,
   UNIQUE (entry_kind, entry_id),
-  CHECK ((status = 'settled') = (settled_at IS NOT NULL AND settlement_ref IS NOT NULL AND length(btrim(settlement_ref)) > 0))
+  CHECK ((status = 'settled') = (settled_at IS NOT NULL AND wardah_internal.mfg_text_norm_213(settlement_ref) IS NOT NULL))
 );
 CREATE INDEX mfg_closed_order_late_effects_213_open ON wardah_internal.mfg_closed_order_late_effects_213 (org_id, status);
 
@@ -369,10 +444,11 @@ ALTER TABLE wardah_internal.mfg_stage_moves_209
   ADD COLUMN similar_to_move_ids uuid[],
   ADD CONSTRAINT mfg_stage_moves_209_similar_213 CHECK (
     (similar_to_move_ids IS NULL) = (similar_confirmation IS NULL)
-    AND (similar_confirmation IS NULL OR length(btrim(similar_confirmation)) > 0));
+    AND (similar_confirmation IS NULL OR similar_confirmation = wardah_internal.mfg_text_norm_213(similar_confirmation)));
 -- One reference per organization among moves that are not rejected, on both paths; a rejected move frees its reference.
+-- The key is wardah_internal.mfg_move_ref_key_213, the same function the entry point and the approval re-check call (P2).
 CREATE UNIQUE INDEX mfg_stage_moves_209_source_ref_213
-  ON wardah_internal.mfg_stage_moves_209 (org_id, upper(btrim(source_ref)))
+  ON wardah_internal.mfg_stage_moves_209 (org_id, wardah_internal.mfg_move_ref_key_213(source_ref))
   WHERE source_ref IS NOT NULL AND status <> 'rejected';
 
 CREATE FUNCTION wardah_internal.mfg_move_source_ref_213()
@@ -381,8 +457,17 @@ LANGUAGE plpgsql
 SET search_path TO ''
 AS $fn$
 BEGIN
-  IF NEW.source_ref IS NULL OR length(btrim(NEW.source_ref)) = 0 THEN
+  -- P2: the stored reference and confirmation are the normalized text on every path; white space alone is no reference.
+  NEW.source_ref := wardah_internal.mfg_text_norm_213(NEW.source_ref);
+  IF NEW.source_ref IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_MOVE_SOURCE_REF_REQUIRED';
+  END IF;
+  IF NEW.similar_confirmation IS NOT NULL THEN
+    NEW.similar_confirmation := wardah_internal.mfg_text_norm_213(NEW.similar_confirmation);
+    IF NEW.similar_confirmation IS NULL THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED',
+        HINT = 'A confirmation made of white space only is no confirmation.';
+    END IF;
   END IF;
   RETURN NEW;
 END
@@ -656,6 +741,11 @@ BEGIN
   IF p_kind = 'record' THEN
     SELECT * INTO v_r FROM wardah_internal.mfg_production_records_206 WHERE id = p_entry AND org_id = p_org;
     v_mo := v_r.mo_id; v_stage := v_r.stage_id; v_exec := v_r.execution_period_start; v_after_close := v_r.after_close;
+    -- P1 (review 3): a row written before 213 may hold NaN or Infinity; it is never placed.
+    IF NOT wardah_internal.mfg_qty_finite_213(v_r.good_quantity) OR NOT wardah_internal.mfg_qty_finite_213(v_r.spoiled_quantity) THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_QUANTITY_NOT_FINITE: record',
+        DETAIL = format('good %s, spoiled %s', v_r.good_quantity, v_r.spoiled_quantity);
+    END IF;
     v_units := v_r.good_quantity + v_r.spoiled_quantity;
     SELECT c.original_record_id INTO v_orig FROM wardah_internal.mfg_record_corrections_207 c WHERE c.correction_record_id = p_entry;
     IF v_orig IS NOT NULL THEN
@@ -707,6 +797,9 @@ BEGIN
   ELSIF p_kind = 'input' THEN
     SELECT * INTO v_i FROM wardah_internal.mfg_production_inputs_206 WHERE id = p_entry AND org_id = p_org;
     v_mo := v_i.mo_id; v_stage := v_i.stage_id; v_exec := v_i.execution_period_start; v_after_close := v_i.after_close;
+    IF NOT wardah_internal.mfg_qty_finite_213(v_i.quantity) THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_QUANTITY_NOT_FINITE: input', DETAIL = format('quantity = %s', v_i.quantity);
+    END IF;
     -- E1-a: hours go to the first month not frozen by calculation. A count input (not read by 209) follows the same
     -- routing, so it is never stuck behind a frozen month (runbook §3).
     v_cp := wardah_internal.mfg_costing_period_for_cost_213(p_org, v_mo, v_stage, v_exec);
@@ -799,12 +892,12 @@ BEGIN
   PERFORM wardah_internal.mfg_production_lock_mo_206(v_r.mo_id);
   SELECT * INTO v_prev FROM wardah_internal.mfg_late_qty_reconciliations_213 WHERE org_id = p_org_id AND idempotency_key = p_idempotency_key;
   IF FOUND THEN
-    IF v_prev.record_id IS DISTINCT FROM p_record_id OR v_prev.reason IS DISTINCT FROM btrim(COALESCE(p_reason, '')) THEN
+    IF v_prev.record_id IS DISTINCT FROM p_record_id OR v_prev.reason IS DISTINCT FROM wardah_internal.mfg_text_norm_213(p_reason) THEN
       RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_LATE_IDEMPOTENCY_CONFLICT';
     END IF;
     RETURN to_jsonb(v_prev) - 'idempotency_key' || jsonb_build_object('replayed', true);
   END IF;
-  IF length(btrim(COALESCE(p_reason, ''))) = 0 THEN
+  IF wardah_internal.mfg_text_norm_213(p_reason) IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_LATE_RECONCILIATION_REASON_REQUIRED';
   END IF;
   SELECT * INTO v_r FROM wardah_internal.mfg_production_records_206 WHERE id = p_record_id;
@@ -814,6 +907,11 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_LATE_RECONCILIATION_INVALID: record',
       HINT = 'Only a submitted record (not a correction) whose execution period is frozen by an approved calculation.';
   END IF;
+  -- P1 (review 3): a record whose quantities are not finite (possible only for a row written before 213) is refused.
+  IF NOT wardah_internal.mfg_qty_finite_213(v_r.good_quantity) OR NOT wardah_internal.mfg_qty_finite_213(v_r.spoiled_quantity) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_QUANTITY_NOT_FINITE: record',
+      DETAIL = format('good %s, spoiled %s', v_r.good_quantity, v_r.spoiled_quantity);
+  END IF;
   v_target := wardah_internal.mfg_costing_period_for_cost_213(p_org_id, v_r.mo_id, v_r.stage_id, v_r.execution_period_start);
   v_chain := wardah_internal.mfg_late_recon_chain_213(v_r.mo_id, v_r.stage_id, v_r.execution_period_start, v_target);
   -- Early refusal; decisive again at approval and at the record's approval (M3).
@@ -821,7 +919,7 @@ BEGIN
   INSERT INTO wardah_internal.mfg_late_qty_reconciliations_213 (org_id, mo_id, stage_id, record_id, source_period_start,
     target_period_start, source_chain, good_units, spoiled_units, reason, recorded_by, idempotency_key)
   VALUES (p_org_id, v_r.mo_id, v_r.stage_id, p_record_id, v_r.execution_period_start, v_target, v_chain,
-          v_r.good_quantity, v_r.spoiled_quantity, btrim(p_reason), auth.uid(), p_idempotency_key)
+          v_r.good_quantity, v_r.spoiled_quantity, wardah_internal.mfg_text_norm_213(p_reason), auth.uid(), p_idempotency_key)
   RETURNING * INTO v_row;
   INSERT INTO public.audit_logs(org_id, user_id, action, entity_type, entity_id, new_data, metadata)
   VALUES (p_org_id, auth.uid(), 'manufacturing.late_quantity.record', 'mfg_late_qty_reconciliation', v_row.id::text,
@@ -861,7 +959,7 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'MFG_LATE_RECONCILIATION_INVALID: self-approval';
   END IF;
   IF p_action = 'reject' THEN
-    IF length(btrim(COALESCE(p_reason, ''))) = 0 THEN
+    IF wardah_internal.mfg_text_norm_213(p_reason) IS NULL THEN
       RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_LATE_RECONCILIATION_REASON_REQUIRED';
     END IF;
   ELSE
@@ -883,7 +981,7 @@ BEGIN
   END IF;
   UPDATE wardah_internal.mfg_late_qty_reconciliations_213
      SET status = CASE p_action WHEN 'approve' THEN 'approved' ELSE 'rejected' END,
-         decided_by = auth.uid(), decided_at = now(), decision_reason = NULLIF(btrim(COALESCE(p_reason, '')), '')
+         decided_by = auth.uid(), decided_at = now(), decision_reason = wardah_internal.mfg_text_norm_213(p_reason)
    WHERE id = p_reconciliation_id RETURNING * INTO v_x;
   INSERT INTO public.audit_logs(org_id, user_id, action, entity_type, entity_id, old_data, new_data, metadata)
   VALUES (p_org_id, auth.uid(), 'manufacturing.late_quantity.' || p_action, 'mfg_late_qty_reconciliation', v_x.id::text,
@@ -913,8 +1011,9 @@ DECLARE
   v_end date;
   v_occurred date;
   v_k date;
-  v_ref text := NULLIF(btrim(COALESCE(p_source_ref, '')), '');
-  v_conf text := NULLIF(btrim(COALESCE(p_similar_confirmation, '')), '');
+  -- P2 (review 3): one normalization (white space and invisible edge characters); white space alone is NULL.
+  v_ref text := wardah_internal.mfg_text_norm_213(p_source_ref);
+  v_conf text := wardah_internal.mfg_text_norm_213(p_similar_confirmation);
   v_similar uuid[];
   v_detail text;
 BEGIN
@@ -936,6 +1035,10 @@ BEGIN
   IF p_kind IS NULL OR p_kind NOT IN ('start','transfer') OR (p_kind = 'start') <> (p_from_stage_id IS NULL)
      OR p_to_stage_id IS NULL OR p_units IS NULL OR p_units <= 0 THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'STAGE_COST_MOVE_INVALID';
+  END IF;
+  -- P1 (review 3): NaN and Infinity pass `> 0`.
+  IF NOT wardah_internal.mfg_qty_finite_213(p_units) THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_QUANTITY_NOT_FINITE: units', DETAIL = format('units = %s', p_units);
   END IF;
   -- The stages of the order are those of its approved snapshots' operations (as 209).
   SELECT min(s.order_sequence) INTO v_first
@@ -997,7 +1100,7 @@ BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM wardah_internal.mfg_stage_moves_209 m
              WHERE m.org_id = p_org_id AND m.source_ref IS NOT NULL AND m.status <> 'rejected'
-               AND upper(btrim(m.source_ref)) = upper(v_ref)) THEN
+               AND wardah_internal.mfg_move_ref_key_213(m.source_ref) = wardah_internal.mfg_move_ref_key_213(v_ref)) THEN
     RAISE EXCEPTION USING ERRCODE = '23505', MESSAGE = 'MFG_MOVE_SOURCE_REF_DUPLICATE: ' || v_ref;
   END IF;
   -- A look-alike (same order, kind, stages, real date and units; not rejected) is a warning: a documented confirmation.
@@ -1015,7 +1118,7 @@ BEGIN
     INSERT INTO wardah_internal.mfg_stage_moves_209 (org_id, mo_id, kind, from_stage_id, to_stage_id, period_start, units, moved_on,
       note, recorded_by, idempotency_key, source_ref, similar_confirmation, similar_to_move_ids)
     VALUES (p_org_id, p_mo_id, p_kind, p_from_stage_id, p_to_stage_id, p_period_start, p_units, p_moved_on,
-            NULLIF(btrim(COALESCE(p_note, '')), ''), auth.uid(), p_idempotency_key, v_ref,
+            wardah_internal.mfg_text_norm_213(p_note), auth.uid(), p_idempotency_key, v_ref,
             CASE WHEN cardinality(v_similar) > 0 THEN v_conf END, CASE WHEN cardinality(v_similar) > 0 THEN v_similar END)
     RETURNING * INTO v_row;
   EXCEPTION WHEN unique_violation THEN
@@ -1163,12 +1266,15 @@ BEGIN
         jsonb_build_array(E'  UPDATE wardah_internal.mfg_stage_moves_209\n',
                           E'  -- 213 (Q4, P2): never approved into a frozen period; a reference never held twice (defensive).\n'
                           || E'  IF p_action = ''approve'' THEN\n'
+                          || E'    IF NOT wardah_internal.mfg_qty_finite_213(v_row.units) THEN\n'
+                          || E'      RAISE EXCEPTION USING ERRCODE = ''22023'', MESSAGE = ''MFG_QUANTITY_NOT_FINITE: units'';\n'
+                          || E'    END IF;\n'
                           || E'    IF wardah_internal.mfg_costing_frozen_213(v_row.mo_id, v_row.to_stage_id, v_row.period_start) THEN\n'
                           || E'      RAISE EXCEPTION USING ERRCODE = ''55000'', MESSAGE = ''MFG_LATE_QTY_PERIOD_FROZEN: '' || v_row.period_start::text;\n'
                           || E'    END IF;\n'
                           || E'    IF v_row.source_ref IS NOT NULL AND EXISTS (SELECT 1 FROM wardah_internal.mfg_stage_moves_209 m\n'
                           || E'        WHERE m.org_id = v_row.org_id AND m.id <> v_row.id AND m.source_ref IS NOT NULL AND m.status <> ''rejected''\n'
-                          || E'          AND upper(btrim(m.source_ref)) = upper(btrim(v_row.source_ref))) THEN\n'
+                          || E'          AND wardah_internal.mfg_move_ref_key_213(m.source_ref) = wardah_internal.mfg_move_ref_key_213(v_row.source_ref)) THEN\n'
                           || E'      RAISE EXCEPTION USING ERRCODE = ''23505'', MESSAGE = ''MFG_MOVE_SOURCE_REF_DUPLICATE: '' || v_row.source_ref;\n'
                           || E'    END IF;\n'
                           || E'  END IF;\n'
@@ -1184,7 +1290,11 @@ BEGIN
                           || E'  END IF;\n', 1))),
       ('public.rpc_decide_stage_period_count_209(uuid,uuid,text,text)', jsonb_build_array(
         jsonb_build_array(E'  IF p_action = ''approve'' THEN\n    v_cur := ',
-                          E'  -- 213 (Q4): never approved into a frozen period.\n'
+                          E'  -- 213 (Q4): never approved into a frozen period. Review 3 (P1): never with a non-finite value.\n'
+                          || E'  IF p_action = ''approve'' AND NOT (wardah_internal.mfg_qty_finite_213(v_row.units)\n'
+                          || E'      AND wardah_internal.mfg_qty_finite_213(v_row.material_pct) AND wardah_internal.mfg_qty_finite_213(v_row.conversion_pct)) THEN\n'
+                          || E'    RAISE EXCEPTION USING ERRCODE = ''22023'', MESSAGE = ''MFG_QUANTITY_NOT_FINITE: count'';\n'
+                          || E'  END IF;\n'
                           || E'  IF p_action = ''approve'' AND wardah_internal.mfg_costing_frozen_213(v_row.mo_id, v_row.stage_id, v_row.period_start) THEN\n'
                           || E'    RAISE EXCEPTION USING ERRCODE = ''55000'', MESSAGE = ''MFG_LATE_QTY_PERIOD_FROZEN: '' || v_row.period_start::text;\n'
                           || E'  END IF;\n'
@@ -1220,6 +1330,10 @@ REVOKE EXECUTE ON FUNCTION
   wardah_internal.mfg_costing_period_once_213(),
   wardah_internal.mfg_closed_effect_guard_213(),
   wardah_internal.mfg_move_source_ref_213(),
+  wardah_internal.mfg_qty_finite_guard_213(),
+  wardah_internal.mfg_qty_finite_213(numeric),
+  wardah_internal.mfg_text_norm_213(text),
+  wardah_internal.mfg_move_ref_key_213(text),
   wardah_internal.mfg_costing_frozen_213(uuid,uuid,date),
   wardah_internal.mfg_costing_freeze_213(uuid,uuid,date),
   wardah_internal.mfg_costing_period_for_cost_213(uuid,uuid,uuid,date),
@@ -1308,8 +1422,18 @@ BEGIN
         'mfg_production_records_206_costing_once_213', 'mfg_production_inputs_206_costing_once_213',
         'mfg_late_qty_reconciliations_213_guard', 'mfg_late_qty_reconciliations_213_no_truncate',
         'mfg_closed_order_late_effects_213_guard', 'mfg_closed_order_late_effects_213_no_truncate',
-        'zz_mfg_stage_moves_209_source_ref_213')) <> 7 THEN
+        'zz_mfg_stage_moves_209_source_ref_213', 'mfg_production_records_206_finite_213',
+        'mfg_production_inputs_206_finite_213', 'mfg_stage_moves_209_finite_213', 'mfg_stage_period_counts_209_finite_213')) <> 11 THEN
     RAISE EXCEPTION 'M213_POSTFLIGHT_TRIGGERS';
+  END IF;
+  -- Review 3: the value guards behave as specified, and the reference index is built on the one key function.
+  IF wardah_internal.mfg_qty_finite_213('NaN') OR wardah_internal.mfg_qty_finite_213('Infinity')
+     OR wardah_internal.mfg_qty_finite_213('-Infinity') OR NOT wardah_internal.mfg_qty_finite_213(0)
+     OR wardah_internal.mfg_text_norm_213(E'\t\n\u00A0\u3000\u200B') IS NOT NULL
+     OR wardah_internal.mfg_text_norm_213(E'\u00A0 a b\t') IS DISTINCT FROM 'a b'
+     OR wardah_internal.mfg_move_ref_key_213(E' ref-1\u3000') IS DISTINCT FROM 'REF-1'
+     OR position('mfg_move_ref_key_213(source_ref)' IN pg_get_indexdef('wardah_internal.mfg_stage_moves_209_source_ref_213'::regclass)) = 0 THEN
+    RAISE EXCEPTION 'M213_POSTFLIGHT_VALUE_GUARDS';
   END IF;
   -- No existing row was placed or numbered.
   IF EXISTS (SELECT 1 FROM wardah_internal.mfg_production_records_206 WHERE costing_period_start IS NOT NULL)

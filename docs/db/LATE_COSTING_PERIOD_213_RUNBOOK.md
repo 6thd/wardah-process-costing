@@ -71,18 +71,18 @@ RED: على 212 يرفض القبول (`LC213_NOT_APPLIED`)، ويجد المس�
 
 **قبل 213** (يتحقق منها preflight، وأي اختلاف يوقف التطبيق): الأجسام الاثنا عشر في رأس الـmigration (`M213_FROZEN_<tag>_DRIFT`).
 
-**بعد 213** (الدوال الجديدة والمستبدلة والمثبّتة بلا تغيير؛ يتحقق منها الـworkflow):
+**بعد 213** (الدوال الجديدة والمستبدلة والمثبّتة بلا تغيير؛ يتحقق منها الـworkflow؛ محدَّثة بعد إصلاحات المراجعة الثالثة §9):
 
 | الدالة | md5 |
 |---|---|
 | `public.create_role_from_template(uuid,uuid,character varying,uuid)` | `2a879b3e5aba8a3b232dd2324e414f7c` |
-| `public.rpc_decide_late_qty_reconciliation_213(uuid,uuid,text,text)` | `0eb04eae8ad8695f3c4140ab2cd50b7a` |
-| `public.rpc_decide_stage_move_209(uuid,uuid,text,text)` | `912ceafc9bbc38d45151fb5254b58b1b` |
-| `public.rpc_decide_stage_period_count_209(uuid,uuid,text,text)` | `27aa6105beccebfece8b3862e5a16985` |
+| `public.rpc_decide_late_qty_reconciliation_213(uuid,uuid,text,text)` | `4ec9a67bbd94cae24e09f97a3a40938c` |
+| `public.rpc_decide_stage_move_209(uuid,uuid,text,text)` | `2cff05691529c586c401b177e1a48bef` |
+| `public.rpc_decide_stage_period_count_209(uuid,uuid,text,text)` | `94ded4951d5b2bedf46263b3940b9bff` |
 | `public.rpc_list_closed_order_late_effects_213(uuid,text)` | `b5932b5890c5acbaf559bc839a699a9d` |
-| `public.rpc_record_late_qty_reconciliation_213(uuid,uuid,text,uuid)` | `81cfe8e5f14311a0d5ad211742818a8f` |
+| `public.rpc_record_late_qty_reconciliation_213(uuid,uuid,text,uuid)` | `947bdd56896626d3324075b39e38b0c7` |
 | `public.rpc_record_stage_move_209(uuid,uuid,text,uuid,uuid,date,numeric,date,text,uuid)` | `1f28d3908cb32f577f2ab65fd6286f74` |
-| `public.rpc_record_stage_move_213(uuid,uuid,text,uuid,uuid,date,numeric,date,text,text,text,uuid)` | `e572b22edd159995d1b942d1a7be3a07` |
+| `public.rpc_record_stage_move_213(uuid,uuid,text,uuid,uuid,date,numeric,date,text,text,text,uuid)` | `28080617f20c1324702069cc4b02e80c` |
 | `public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)` | `4ae3448264254a873450f39a9f23984d` |
 | `wardah_internal.mfg_backflush_on_approve_207(uuid,uuid)` | `a5c0635e16c919aa1486d499d9ab0b59` |
 | `wardah_internal.mfg_closed_effect_guard_213()` | `f53d8ef7bd4e5ed015bcd614ac22180b` |
@@ -90,7 +90,7 @@ RED: على 212 يرفض القبول (`LC213_NOT_APPLIED`)، ويجد المس�
 | `wardah_internal.mfg_costing_frozen_213(uuid,uuid,date)` | `0b149b3e392436c3919282292ccde250` |
 | `wardah_internal.mfg_costing_period_for_cost_213(uuid,uuid,uuid,date)` | `76637ff1f36e7f33ce5b183921177418` |
 | `wardah_internal.mfg_costing_period_once_213()` | `4058c410a948d59cc3483666c0de049b` |
-| `wardah_internal.mfg_costing_place_213(uuid,text,uuid)` | `c36c42601e71566bf9bdf79a1ee9434c` |
+| `wardah_internal.mfg_costing_place_213(uuid,text,uuid)` | `883686dd04465aeb2fa13c83550d8a7c` |
 | `wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean)` | `b42cc3e8363125d86a20e4175b33e83f` |
 | `wardah_internal.mfg_issue_lock_wip_period_213(uuid,uuid,uuid,date,uuid[])` | `c9414564ad655f289592b74a99c7fd25` |
 | `wardah_internal.mfg_late_recon_chain_213(uuid,uuid,date,date)` | `811179326ead4b4d484af1d1a552cfce` |
@@ -100,11 +100,15 @@ RED: على 212 يرفض القبول (`LC213_NOT_APPLIED`)، ويجد المس�
 | `wardah_internal.mfg_late_release_213(uuid,uuid,text)` | `7a2e6b05a5ccd79eeb87a7d6b13d4ec0` |
 | `wardah_internal.mfg_late_require_213(uuid,text)` | `6e870dcb185a02100c70a3f17cb4c324` |
 | `wardah_internal.mfg_late_require_explicit_213(uuid,text)` | `3ed5eecae4976d219f20f67ed21ae927` |
-| `wardah_internal.mfg_move_source_ref_213()` | `5a95a5dd26eaed88e6551582f77a1484` |
+| `wardah_internal.mfg_move_ref_key_213(text)` | `9a2cc359a286831cd8108cd7b3dc431d` |
+| `wardah_internal.mfg_move_source_ref_213()` | `d3d4af2dbadc87b9ac54b41e2017b70f` |
 | `wardah_internal.mfg_production_immutable_206()` | `ac78c5491f6d6c9c9c8e24f1b82399c7` |
+| `wardah_internal.mfg_qty_finite_213(numeric)` | `1cee76fc0a4f7e12978e1d775cb46ddf` |
+| `wardah_internal.mfg_qty_finite_guard_213()` | `c9de0d29ed8593d9f932667c1dcddd35` |
 | `wardah_internal.mfg_sc_gates_209(uuid,boolean)` | `a7d8228f925cadf8c43de4ac4ef49ba0` |
 | `wardah_internal.mfg_sc_gather_209(uuid,uuid,uuid,date,boolean,jsonb)` | `a20a8758e88049655b31412491098f87` |
 | `wardah_internal.mfg_sc_issue_period_209(uuid,uuid,uuid,date)` | `e57711f522e3391a24c0905bae9b6671` |
+| `wardah_internal.mfg_text_norm_213(text)` | `e2fcb9a4aa968faa0f61db72ceaf5ed9` |
 
 `rpc_record_stage_move_209` و`mfg_issue_lock_wip_207` و`mfg_sc_gates_209` بأجسامها قبل 213 حرفيًا؛ الأولى تغيّر منحها فقط.
 
@@ -125,6 +129,7 @@ RED: على 212 يرفض القبول (`LC213_NOT_APPLIED`)، ويجد المس�
 | `MOVE_WITHOUT_REFERENCE` | حركة 209 بلا مرجع: تبقى كما هي، خارج فحص التكرار وداخل فحص التشابه |
 | `ACCOUNTING_PERIOD_MISSING` | شهر بلا فترة محاسبية (م4): 213 تقبله، والرفض في 214/215 عند أول ترحيل |
 | `NO_LATE_QTY_APPROVER` (بعد 213) | لا أحد يحمل `late_quantity.approve` بمنح صريح نشط (شرط التطبيق 3) |
+| `QUANTITY_NOT_FINITE` | سجل أو مدخل 206، أو حركة أو عدّ 209، يحمل NaN أو Infinity أو -Infinity (§9، P1): بعد 213 لا يُكتب مثله، والقائم يُرفض اعتماده `MFG_QUANTITY_NOT_FINITE`؛ يُصحَّح صراحة (رفض وإعادة تسجيل) لا في مكانه |
 | `RECONCILIATION_PENDING`، `RECONCILIATION_TARGET_FROZEN`، `CLOSED_ORDER_EFFECT_OPEN` (بعد 213) | تسويات معلقة؛ تسوية معتمدة صار هدفها مجمّدًا (سجلها سيُرفض `TARGET_STALE`)؛ آثار تنتظر 215 |
 
 `acceptance_213_readiness.sh` يبني صفوف التاريخ (`acceptance_213_history.sql`) على قاعدة حتى 212 ويتحقق من كل نتيجة بعددها، قبل 213 وبعدها، بقراءة فقط.
@@ -169,3 +174,38 @@ RED: على 212 يرفض القبول (`LC213_NOT_APPLIED`)، ويجد المس�
 - لا قيود ولا ترحيل: قيد المواد (214)، وترحيل الحسابات والإكمال وتسوية الآثار ورفض غياب الفترة المحاسبية (214/215، م4).
 - لا واجهة (شاشة التسويات وعرض فترة التحميل بعد التطبيق، DB-first).
 - **قبل 214:** قرار OPEN-212-3 (فروق التقريب بين أربع خانات في SLE وخانتين في القيود) — شرط المالك.
+
+---
+
+## 9) المراجعة الثالثة (المالك، 2026-12-05): P1 وP2
+
+وافق المالك على استثناء حزمة 209 الموثّق في §7 داخل قاعدة الاختبار المعزولة، وطلب قبل التحويل إلى Ready إصلاح ملاحظتين. الإصلاح داخل ملف 213 نفسه
+(غير مدموج وغير مطبّق)، إضافي، بلا تعديل لأي صف قائم.
+
+**P1 — الكميات غير المنتهية.** في PostgreSQL تقارن `NaN` أكبر من كل رقم، و`Infinity` أكبر من أي حد، فكانت `x > 0` و`x >= 0` تقبلهما (و`-Infinity`
+مرفوضة أصلًا بهذه الشروط، وتُختبر حتى تبقى مرفوضة).
+- `wardah_internal.mfg_qty_finite_213(numeric)` (IMMUTABLE) معيار واحد.
+- trigger `*_finite_213` (`BEFORE INSERT OR UPDATE OF` أعمدة الكمية) على سجلات 206 (`good_quantity`، `spoiled_quantity`) ومدخلاتها (`quantity`) وحركات 209
+  (`units`) وعدّها (`units`، `material_pct`، `conversion_pct`): يرفض `MFG_QUANTITY_NOT_FINITE` على كل مسار، RPC أو كتابة المالك.
+- قيد CHECK على `good_units` و`spoiled_units` في جدول التسويات.
+- رفض صريح في نقاط القرار لصف كُتب قبل 213: تسجيل التسوية، وتحديد فترة التحميل عند اعتماد السجل أو المدخل (`mfg_costing_place_213`)، واعتماد الحركة
+  والعدّ (الجسمان المستبدلان في 213). والقائم منها يظهر في تقرير الجاهزية `QUANTITY_NOT_FINITE` (§5).
+- لم تُضف قيود CHECK على جداول 206/209 القائمة؛ الـtrigger يغطي كل كتابة جديدة دون فحص الصفوف القائمة أو إعادة كتابتها.
+
+**P2 — المحارف البيضاء وتوحيد التطبيع.** `btrim()` يزيل المسافة ASCII وحدها، فكان المرجع أو التأكيد أو السبب المكوّن من tab أو سطر جديد أو مسافة
+غير منكسرة أو مسافة ideographic يمرّ، وكان مرجعان يختلفان بهذه المحارف مرجعين مختلفين.
+- `wardah_internal.mfg_text_norm_213(text)` (IMMUTABLE): يزيل من الطرفين مجموعة Unicode White_Space كاملة مع U+180E وU+200B–U+200D وU+2060 وU+FEFF، بنقاط
+  ترميز صريحة لا `[[:space:]]` (فلا يتغير الناتج بإعدادات locale)، ويعيد NULL إن لم يبقَ شيء. المحارف الداخلية تبقى كما كُتبت (`RV 117` ≠ `RV-117`).
+- `wardah_internal.mfg_move_ref_key_213(text)` = `upper(mfg_text_norm_213(x))`: **مفتاح واحد** يستدعيه الفهرس الفريد
+  `mfg_stage_moves_209_source_ref_213 (org_id, mfg_move_ref_key_213(source_ref))` وفحص التكرار في `rpc_record_stage_move_213` وإعادة الفحص عند اعتماد الحركة.
+- trigger المرجع يخزّن المرجع والتأكيد مطبّعين على كل مسار، ويرفض الأبيض وحده (`MFG_MOVE_SOURCE_REF_REQUIRED`، `MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED`).
+- السبب في تسجيل التسوية ورفضها، و`settlement_ref` لآثار الأوامر المنتهية، وملاحظة الحركة: بالدالة نفسها، وقيود الجداول تشترط القيمة المطبّعة.
+- postflight يتحقق من سلوك الدوال الثلاث ومن أن الفهرس مبني على دالة المفتاح.
+
+**الإثبات (RED/GREEN).** `scripts/ci/fresh-db/acceptance_213_review3.sql` يستخدم ما يوجد في نسختي 213 فقط، ويشغّله الـworkflow:
+- GREEN على 213 الحالية: `LATE_COSTING_PERIOD_213_REVIEW3_OK`.
+- RED على 213 كما رُوجعت (`14b23b9e`؛ الملف مطابق في `252518dd`): 49 فرقًا بالضبط، 14 في P1 و35 في P2، وكل الضوابط (القيم المنتهية والنص الصالح) تنجح على النسختين.
+
+إعادة تشغيل كل حزم 213 والانحدار بعد الإصلاح على PostgreSQL 17 محليًا: القبول (19 بندًا)، التزامن (11 زوجًا)، probe 212/213، لقطة «لا شيء آخر تغيّر» (فرق
+فارغ)، الجاهزية (مع صف NaN قبل 213 يُرفض اعتماده بعدها)، 32 حزمة سابقة وتزامن 206/210/211/212 وجاهزية 211/212، parity 209 (5,005 حسابًا، صفر فروق)،
+والاستثناءات الموثقة (§7).

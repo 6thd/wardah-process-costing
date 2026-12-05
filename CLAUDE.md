@@ -335,7 +335,9 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   المؤسسة و`rpc_record_stage_move_209` مسحوبة من العملاء؛ اعتماد عدّ أو حركة في شهر مجمّد مرفوض؛ آثار الأوامر المنتهية مسجلة حتى 215. تستبدل رفض
   `STAGE_COST_LATE_PERIOD_UNDECIDED` في 209 (الصف القديم المتأخر `STAGE_COST_LATE_LEGACY_ENTRY`، بلا backfill). **البصمات قبلها وبعدها في §4 من
   الـrunbook، والجاهزية (لا بند مانع) في §5، واستثناءات حزم 204/206/207/208/209/211 في §7.** الحاسبة المرجعية
-  `docs/db/late-costing-period-213/reference_213.py`. **قبل 214:** قرار OPEN-212-3 (شرط المالك).
+  `docs/db/late-costing-period-213/reference_213.py`. **المراجعة الثالثة (§9 من الـrunbook):** كل كمية تمر بـ213 منتهية
+(`MFG_QUANTITY_NOT_FINITE` على 206/209 والتسويات)، والنص الأبيض وحده مرفوض بتطبيع Unicode واحد (`mfg_text_norm_213`)، ومفتاح مرجع واحد
+`mfg_move_ref_key_213` للفهرس الفريد وفحص التكرار وإعادة الفحص عند الاعتماد (RED على `14b23b9e`). **قبل 214:** قرار OPEN-212-3 (شرط المالك).
 
 ## Baseline
 

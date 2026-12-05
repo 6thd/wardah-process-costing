@@ -22,6 +22,9 @@
 --   ACCOUNTING_PERIOD_MISSING      a month of an organization (an execution or costing month of a submitted or approved
 --                                  entry, or the current local month) with no accounting period: 213 accepts it; the first
 --                                  accounting posting refuses it in 214 (material entry) and 215 (calculation, completion)
+--   QUANTITY_NOT_FINITE            a 206 record or input, 209 move or 209 count holding NaN, Infinity or -Infinity (review 3,
+--                                  P1): after 213 no such value can be written, and an existing one is refused at approval
+--                                  (MFG_QUANTITY_NOT_FINITE); correct it explicitly (reject and re-record), never in place
 -- After 213 only:
 --   NO_LATE_QTY_APPROVER           an organization where nobody holds manufacturing.late_quantity.approve by an explicit,
 --                                  active grant (condition 3: grant it to a role before the first late record)
@@ -81,6 +84,24 @@ UNION ALL
 SELECT 'MOVE_WITHOUT_REFERENCE', m.org_id, m.id::text,
        jsonb_build_object('mo_id', m.mo_id, 'kind', m.kind, 'period_start', m.period_start, 'units', m.units, 'status', m.status)
 FROM wardah_internal.mfg_stage_moves_209 m WHERE to_jsonb(m) ->> 'source_ref' IS NULL
+UNION ALL
+SELECT 'QUANTITY_NOT_FINITE', q.org_id, q.id::text, jsonb_build_object('table', q.tbl, 'status', q.status, 'values', q.vals)
+FROM (
+  SELECT 'mfg_production_records_206' AS tbl, r.org_id, r.id, r.status,
+         jsonb_build_object('good_quantity', r.good_quantity::text, 'spoiled_quantity', r.spoiled_quantity::text) AS vals
+  FROM wardah_internal.mfg_production_records_206 r
+  UNION ALL
+  SELECT 'mfg_production_inputs_206', i.org_id, i.id, i.status, jsonb_build_object('quantity', i.quantity::text)
+  FROM wardah_internal.mfg_production_inputs_206 i
+  UNION ALL
+  SELECT 'mfg_stage_moves_209', m.org_id, m.id, m.status, jsonb_build_object('units', m.units::text)
+  FROM wardah_internal.mfg_stage_moves_209 m
+  UNION ALL
+  SELECT 'mfg_stage_period_counts_209', c.org_id, c.id, c.status,
+         jsonb_build_object('units', c.units::text, 'material_pct', c.material_pct::text, 'conversion_pct', c.conversion_pct::text)
+  FROM wardah_internal.mfg_stage_period_counts_209 c
+) q
+WHERE EXISTS (SELECT 1 FROM jsonb_each_text(q.vals) v WHERE v.value IN ('NaN', 'Infinity', '-Infinity'))
 UNION ALL
 SELECT 'ACCOUNTING_PERIOD_MISSING', x.org_id, x.month::text, jsonb_build_object('source', string_agg(DISTINCT x.source, ',' ORDER BY x.source))
 FROM (

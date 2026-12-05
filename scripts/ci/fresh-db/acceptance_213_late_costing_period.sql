@@ -69,7 +69,7 @@ BEGIN
     END IF;
   END LOOP;
   IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-      WHERE n.nspname = 'wardah_internal' AND p.proname LIKE '%\_213' ESCAPE '\') <> 15 THEN
+      WHERE n.nspname = 'wardah_internal' AND p.proname LIKE '%\_213' ESCAPE '\') <> 19 THEN
     RAISE EXCEPTION 'LC213_INTERNAL_COUNT: %', (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
       WHERE n.nspname = 'wardah_internal' AND p.proname LIKE '%\_213' ESCAPE '\');
   END IF;
