@@ -40,6 +40,9 @@ DECLARE
   v_t text;
   v_src text := (SELECT prosrc FROM pg_proc WHERE oid = 'public.create_role_from_template(uuid,uuid,character varying,uuid)'::regprocedure);
 BEGIN
+  IF to_regclass('wardah_internal.mfg_late_qty_reconciliations_213') IS NULL THEN
+    RAISE EXCEPTION 'LC213_NOT_APPLIED';
+  END IF;
   FOREACH v_fn IN ARRAY ARRAY[
     'public.rpc_record_late_qty_reconciliation_213(uuid,uuid,text,uuid)',
     'public.rpc_decide_late_qty_reconciliation_213(uuid,uuid,text,text)',
