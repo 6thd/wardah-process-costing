@@ -496,7 +496,7 @@ for mode in ("rate", "value"):
 # 5. Randomised stress: 300 seeds, 3 products x 2 warehouses, 4 MOs x 2 stages x 3 periods, ~400 movements each.
 # ======================================================================================================================
 def random_stream(seed):
-    rng = random.Random(seed)
+    rng = random.Random(seed)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
     keys = [(p, w) for p in "XYZ" for w in ("W1", "W2")]
     qty = {k: F(0) for k in keys}
     s, live = [], []
