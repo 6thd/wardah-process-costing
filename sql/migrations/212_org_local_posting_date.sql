@@ -27,15 +27,18 @@
 --      NULL. Every insert happens inside a writer's product lock (191), so per product and warehouse the sequence
 --      follows the order in which qty_after_transaction was computed. The same trigger sets posting_time to the
 --      organization-local time.
---   4. Every "today" fallback in the stock and GL writers uses the organization-local date; explicit dates sent by
---      the caller are kept, and the zone is checked for them too (org_posting_date_212; a BEFORE INSERT OR UPDATE OF
---      entry_date, org_id trigger on gl_entries for every journal writer). rpc_cancel_stock_adjustment orders by the
---      insertion key (entry_seq IS NOT NULL, entry_seq, posting_datetime, id); a movement inserted after the adjustment, even with an
---      earlier posting date, now refuses the cancel (LATER_STOCK_MOVEMENT_EXISTS).
---   5. get_stock_balance_at_date and the stock_ledger_entries block of rpc_subledger_gl_reconciliation return the
---      balance at a date as SUM(actual_qty) and SUM(stock_value_difference) of every row with posting_date <= date
---      (cancelled originals included: the cancel writes an active reversal row that offsets them). Values are the
---      recorded ones; no retroactive revaluation (a separate accounting decision, out of 212).
+--   4. Stock and GL writers use the organization's local date when the caller omits the date. The helper
+--      org_posting_date_212 validates the zone even when it preserves an explicit date. Direct journal writes
+--      also pass through zz_gl_entry_org_zone_guard_212 on INSERT and on UPDATE OF entry_date, org_id.
+--   5. rpc_cancel_stock_adjustment checks insertion order per product and warehouse. Historical rows (NULL
+--      entry_seq) come first, ordered by posting_datetime and id. New rows follow in entry_seq order. A later
+--      movement blocks cancellation (LATER_STOCK_MOVEMENT_EXISTS) even if its posting date is earlier.
+--   6. For an as-of balance, posting_date determines which rows count. get_stock_balance_at_date sums actual_qty
+--      and stock_value_difference through the requested date. At zero quantity it returns a zero rate and keeps
+--      any residual value. The stock_ledger_entries block of rpc_subledger_gl_reconciliation sums the same values.
+--      Both include cancelled originals and their reversals on their respective posting dates.
+--      OPEN-212-3 tracks rounding drift (runbook §10). This migration preserves recorded values and does not
+--      revalue earlier issues or change rounding.
 --
 -- Replaced function bodies (each pinned by md5(prosrc); textual edits keep owner, ACL, SECURITY DEFINER, search_path):
 --   S1/S2 public.wardah_apply_stock_incoming (9 and 10 args), public.wardah_apply_stock_outgoing (8 and 9 args)
