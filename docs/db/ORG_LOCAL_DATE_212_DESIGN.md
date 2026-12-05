@@ -91,7 +91,7 @@
 | G6 | `rpc_cancel_stock_adjustment` (قيد الإلغاء) | `CURRENT_DATE` | تاريخ الحركة العاكسة نفسه (ك2: قيد المخزون بتاريخ SLE) |
 | G7 | `rpc_create_matched_supplier_invoice_v149` | `invoice_date` من الطلب، وإلا `CURRENT_DATE` | الافتراض المحلي |
 
-بلا تغيير لأنها لا تخترع تاريخًا: `rpc_submit_stock_adjustment` (تاريخ المستند)، `rpc_reverse_manual_journal_entry` (تاريخ العكس إلزامي)،
+بلا تغيير لأنها لا تخترع تاريخًا: `rpc_submit_stock_adjustment` (تاريخ المستند)، `rpc_reverse_manual_journal_entry` (كان افتراضه `CURRENT_DATE`؛ صُحّح في التنفيذ، الـrunbook §11)،
 `rpc_post_manual_journal_entry`، `rpc_create_manual_journal_entry`، `rpc_post_payroll_run` (آخر يوم في شهر الرواتب)، ومساري ترحيل السندات 169
 (يمرران تاريخ المستند إلى G2).
 

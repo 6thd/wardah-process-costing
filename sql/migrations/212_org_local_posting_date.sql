@@ -29,7 +29,9 @@
 --      organization-local time.
 --   4. Stock and GL writers use the organization's local date when the caller omits the date. The helper
 --      org_posting_date_212 validates the zone even when it preserves an explicit date. Direct journal writes
---      also pass through zz_gl_entry_org_zone_guard_212 on INSERT and on UPDATE OF entry_date, org_id.
+--      also pass through zz_gl_entry_org_zone_guard_212 on INSERT and on UPDATE OF entry_date, org_id. The public
+--      routes into G1/G3/G4 that defaulted their date to CURRENT_DATE (178: rpc_post_manual_event_journal,
+--      rpc_post_manual_work_center_oh, rpc_reverse_manual_journal_entry) default to NULL instead (runbook §11).
 --   5. rpc_cancel_stock_adjustment checks insertion order per product and warehouse. Historical rows (NULL
 --      entry_seq) come first, ordered by posting_datetime and id. New rows follow in entry_seq order. A later
 --      movement blocks cancellation (LATER_STOCK_MOVEMENT_EXISTS) even if its posting date is earlier.
@@ -59,6 +61,8 @@
 --         wardah_internal.mfg_issue_local_date_208(uuid,timestamptz)                    full body
 --         public.get_stock_balance_at_date(uuid,uuid,date)                             full body
 --         public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])              (81/183 chain; one block)
+--         public.rpc_post_manual_event_journal(...), public.rpc_post_manual_work_center_oh(...)  (178; date default only)
+--         public.rpc_reverse_manual_journal_entry(uuid,text,date)                      (178; date default + one line)
 -- Deliberately unchanged: column defaults (OPEN-212-1), non-accounting dates (payroll run_date, settlement
 -- termination_date), the UI (separate PR after apply). No data change: no row is read-and-rewritten; existing
 -- stock-ledger rows keep entry_seq NULL.
@@ -105,7 +109,10 @@ BEGIN
       ('public.rpc_create_matched_supplier_invoice_v149(jsonb)', 'fbd11d2df6b381b2eba2df1f9ae3c136', 'G7_SUPPLIER_INVOICE'),
       ('wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone)', '358274a98bde744d17619c6c1648a692', 'LOCAL_DATE_208'),
       ('public.get_stock_balance_at_date(uuid,uuid,date)', '2c56d6d68cb44462fca49a8ad853e16d', 'BALANCE_AT_DATE'),
-      ('public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])', '4b08d6549a477ea44756307f7e687fec', 'RECONCILIATION')
+      ('public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])', '4b08d6549a477ea44756307f7e687fec', 'RECONCILIATION'),
+      ('public.rpc_post_manual_event_journal(text,numeric,text,text,uuid,uuid,text,date)', '69bc46fa731ee6e5fd8b8286b3797f11', 'G3_PUBLIC_EVENT'),
+      ('public.rpc_post_manual_work_center_oh(text,numeric,text,text,uuid,uuid,text,date)', '37d8350b8f49b5810ddca27745d15f9c', 'G4_PUBLIC_OH'),
+      ('public.rpc_reverse_manual_journal_entry(uuid,text,date)', '709bfc3a408aa8664d4cc87d98b3eaee', 'G1_PUBLIC_REVERSAL')
     ) AS t(sig, md5, tag)
   LOOP
     IF (SELECT md5(prosrc) FROM pg_proc WHERE oid = to_regprocedure(v_pin.sig)) IS DISTINCT FROM v_pin.md5 THEN
@@ -143,7 +150,10 @@ WHERE p.oid IN (
   to_regprocedure('public.rpc_create_matched_supplier_invoice_v149(jsonb)'),
   to_regprocedure('wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone)'),
   to_regprocedure('public.get_stock_balance_at_date(uuid,uuid,date)'),
-  to_regprocedure('public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])'));
+  to_regprocedure('public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])'),
+  to_regprocedure('public.rpc_post_manual_event_journal(text,numeric,text,text,uuid,uuid,text,date)'),
+  to_regprocedure('public.rpc_post_manual_work_center_oh(text,numeric,text,text,uuid,uuid,text,date)'),
+  to_regprocedure('public.rpc_reverse_manual_journal_entry(uuid,text,date)'));
 
 -- ---------------------------------------------------------------------------
 -- 1. The organization-local clock. Callers are SECURITY DEFINER writers (and the 208 helper); no client EXECUTE.
@@ -439,6 +449,67 @@ END
 $edits$;
 
 -- ---------------------------------------------------------------------------
+-- 4b. Public routes into the GL writers (official review of 08f4187d, C1): an omitted date must reach the writer as
+--     NULL, not as the UTC day. The 178 adapters rpc_post_manual_event_journal / rpc_post_manual_work_center_oh declared
+--     p_jv_date DEFAULT CURRENT_DATE and passed it to G3/G4 as an explicit date; rpc_reverse_manual_journal_entry
+--     declared p_reversal_date DEFAULT CURRENT_DATE, checked the period with it and passed it to G1. The defaults become
+--     NULL (same signatures, so callers and grants are unchanged), and the reversal resolves its date once through
+--     org_posting_date_212 (explicit kept, zone validated) before the period check. Each edit is [old, new, expected
+--     occurrences] on the header (outside the body) or the body; any other count stops 212.
+-- ---------------------------------------------------------------------------
+DO $public_dates$
+DECLARE
+  v_sig text;
+  v_src text;
+  v_def text;
+  v_new text;
+  v_head text;
+  v_edit record;
+  v_head_edits jsonb;
+  v_body_edits jsonb;
+  c_jv constant jsonb := jsonb_build_array(jsonb_build_array('p_jv_date date DEFAULT CURRENT_DATE', 'p_jv_date date DEFAULT NULL::date', 1));
+BEGIN
+  FOR v_sig, v_head_edits, v_body_edits IN
+    SELECT * FROM (VALUES
+      ('public.rpc_post_manual_event_journal(text,numeric,text,text,uuid,uuid,text,date)', c_jv, '[]'::jsonb),
+      ('public.rpc_post_manual_work_center_oh(text,numeric,text,text,uuid,uuid,text,date)', c_jv, '[]'::jsonb),
+      ('public.rpc_reverse_manual_journal_entry(uuid,text,date)',
+        jsonb_build_array(jsonb_build_array('p_reversal_date date DEFAULT CURRENT_DATE', 'p_reversal_date date DEFAULT NULL::date', 1)),
+        jsonb_build_array(jsonb_build_array(
+          E'  PERFORM public.assert_period_open(v_original.org_id,p_reversal_date);',
+          E'  -- 212: an omitted date is the organization-local day; an explicit one is kept (the zone is validated either way).\n'
+          || E'  p_reversal_date := wardah_internal.org_posting_date_212(v_original.org_id, p_reversal_date);\n'
+          || E'  PERFORM public.assert_period_open(v_original.org_id,p_reversal_date);', 1)))
+    ) AS t(sig, head_edits, body_edits)
+  LOOP
+    SELECT prosrc, pg_get_functiondef(oid) INTO v_src, v_def FROM pg_proc WHERE oid = to_regprocedure(v_sig);
+    IF (length(v_def) - length(replace(v_def, v_src, ''))) / length(v_src) <> 1 THEN
+      RAISE EXCEPTION 'M212_BODY_UNEXPECTED: %', v_sig;
+    END IF;
+    v_head := replace(v_def, v_src, chr(1));
+    FOR v_edit IN SELECT e->>0 AS old, e->>1 AS new, (e->>2)::int AS n FROM jsonb_array_elements(v_head_edits) e LOOP
+      IF (length(v_head) - length(replace(v_head, v_edit.old, ''))) / length(v_edit.old) <> v_edit.n THEN
+        RAISE EXCEPTION 'M212_EDIT_ANCHOR_UNEXPECTED: % / %', v_sig, left(v_edit.old, 60);
+      END IF;
+      v_head := replace(v_head, v_edit.old, v_edit.new);
+    END LOOP;
+    v_new := v_src;
+    FOR v_edit IN SELECT e->>0 AS old, e->>1 AS new, (e->>2)::int AS n FROM jsonb_array_elements(v_body_edits) e LOOP
+      IF (length(v_new) - length(replace(v_new, v_edit.old, ''))) / length(v_edit.old) <> v_edit.n THEN
+        RAISE EXCEPTION 'M212_EDIT_ANCHOR_UNEXPECTED: % / %', v_sig, left(v_edit.old, 60);
+      END IF;
+      v_new := replace(v_new, v_edit.old, v_edit.new);
+    END LOOP;
+    EXECUTE replace(v_head, chr(1), v_new);
+    IF (SELECT prosrc FROM pg_proc WHERE oid = to_regprocedure(v_sig)) IS DISTINCT FROM v_new
+       OR pg_get_function_arguments(to_regprocedure(v_sig)) ~* 'CURRENT_DATE' THEN
+      RAISE EXCEPTION 'M212_BODY_NOT_WRITTEN: %', v_sig;
+    END IF;
+  END LOOP;
+END
+$public_dates$;
+
+-- ---------------------------------------------------------------------------
 -- 5. Balance at a date: the sum of the movements dated on or before it, at their recorded values (design §4.3 item 4).
 --    Same signature, language, SECURITY INVOKER, search_path and ACL as before. No row when the product has no
 --    movement in the warehouse up to the date (as before). The rate is value / quantity; with a zero quantity the rate
@@ -500,7 +571,7 @@ BEGIN
   IF EXISTS (SELECT 1 FROM m212_preimage a JOIN pg_proc p ON p.oid = a.oid
              WHERE (p.proowner, p.proacl, p.prosecdef, p.proconfig) IS DISTINCT FROM
                    (a.proowner, a.proacl, a.prosecdef, a.proconfig))
-     OR (SELECT count(*) FROM m212_preimage) <> 22 THEN
+     OR (SELECT count(*) FROM m212_preimage) <> 25 THEN
     RAISE EXCEPTION 'M212_POSTFLIGHT_ACL_OR_SECURITY_DRIFT';
   END IF;
   -- No UTC "today" left in the writers; the settlement keeps one (termination_date, non-accounting).
@@ -534,6 +605,20 @@ BEGIN
       RAISE EXCEPTION 'M212_POSTFLIGHT_DATE_SOURCE: %', v_sig;
     END IF;
   END LOOP;
+  -- Official review C1: no public route into the GL writers defaults its date to the UTC day.
+  FOREACH v_sig IN ARRAY ARRAY['public.rpc_post_manual_event_journal(text,numeric,text,text,uuid,uuid,text,date)',
+                               'public.rpc_post_manual_work_center_oh(text,numeric,text,text,uuid,uuid,text,date)',
+                               'public.rpc_reverse_manual_journal_entry(uuid,text,date)'] LOOP
+    IF pg_get_function_arguments(to_regprocedure(v_sig)) ~* 'CURRENT_DATE' THEN
+      RAISE EXCEPTION 'M212_POSTFLIGHT_PUBLIC_DATE_DEFAULT: %', v_sig;
+    END IF;
+  END LOOP;
+  IF position('p_reversal_date := wardah_internal.org_posting_date_212(v_original.org_id, p_reversal_date);' IN
+              (SELECT prosrc FROM pg_proc WHERE oid = 'public.rpc_reverse_manual_journal_entry(uuid,text,date)'::regprocedure))
+     NOT BETWEEN 1 AND position('PERFORM public.assert_period_open(v_original.org_id,p_reversal_date);' IN
+              (SELECT prosrc FROM pg_proc WHERE oid = 'public.rpc_reverse_manual_journal_entry(uuid,text,date)'::regprocedure)) THEN
+    RAISE EXCEPTION 'M212_POSTFLIGHT_PUBLIC_DATE_DEFAULT: reversal date';
+  END IF;
   SELECT prosrc INTO v_src FROM pg_proc WHERE oid = 'public.rpc_cancel_stock_adjustment(uuid,text)'::regprocedure;
   IF position('posting_datetime, later.id) > (v_sle.posting' IN v_src) > 0
      OR position('COALESCE(later.entry_seq, 0)' IN v_src) = 0 OR position('COALESCE(prev.entry_seq, 0)' IN v_src) = 0 THEN

@@ -36,6 +36,7 @@ RED: على 211 يرفض القبول (`AP212_NOT_APPLIED`)، ويجد مسبا�
 | 4 | `stock_ledger_entries.entry_seq` + تسلسل + فهرسان + trigger إدراج وtrigger تعديل | رقم ترتيب الإدخال: يولّده الخادم عند كل إدراج (القيمة المرسلة تُتجاهل)، فريد، لا يُعدَّل (`SLE_ENTRY_SEQ_IMMUTABLE`)، والفجوات مقبولة؛ الصفوف القائمة NULL. trigger الإدراج نفسه يضع `posting_time` بالوقت المحلي |
 | 5 | 19 كاتبًا (S1–S11، G1–G7) + `wardah_internal.org_posting_date_212` (جديدة) | كل رجوع إلى «اليوم» (`CURRENT_DATE`، `now()::date`) صار التاريخ المحلي للمؤسسة. التاريخ الصريح يبقى كما أرسله المستدعي، لكنه لا يتجاوز فحص المنطقة: كل كاتب يحلّ تاريخه عبر `org_posting_date_212(org, explicit)` بدل `COALESCE(explicit, helper)` (§10، R1) |
 | 5ب | trigger `zz_gl_entry_org_zone_guard_212` على `gl_entries` (`BEFORE INSERT OR UPDATE OF entry_date, org_id`) | كل قيد، أيًا كان كاتبه وسواء كان تاريخه صريحًا، يُرفض لمؤسسة منطقتها غير صالحة أو مختلفة عن تقويمها؛ مقابل trigger الإدراج في `stock_ledger_entries`. `SECURITY DEFINER` ليصل كل دور كاتب إلى خطأ `ORG_TIMEZONE_*` نفسه لا خطأ صلاحية |
+| 5ج | المسارات العامة `rpc_post_manual_event_journal` و`rpc_post_manual_work_center_oh` و`rpc_reverse_manual_journal_entry` (178) | الافتراض `DEFAULT CURRENT_DATE` صار `DEFAULT NULL::date` (التوقيع والمنح كما هما)، فالتاريخ المحذوف يصل الكاتب NULL فيأخذ اليوم المحلي؛ والعكس يحلّ تاريخه مرة واحدة عبر `org_posting_date_212` قبل فحص الفترة (§11، C1) |
 | 6 | `rpc_cancel_stock_adjustment` | ترتيب بمفتاح الإدخال `(entry_seq IS NOT NULL, entry_seq, posting_datetime, id)`؛ حركة أُدخلت بعد التسوية، ولو بتاريخ أقدم، ترفض الإلغاء |
 | 7 | `get_stock_balance_at_date` و`rpc_subledger_gl_reconciliation` (كتلة SLE فقط) | الرصيد في تاريخ = مجموع `actual_qty` و`stock_value_difference` لكل الصفوف المؤرخة في التاريخ أو قبله (الأصل الملغى وصفه العاكس معًا)، بالقيم المسجلة |
 
@@ -69,9 +70,12 @@ public.rpc_manual_stock_movement_v2(jsonb) 5a6dc3f12559771694369b346f9f9e2e
 public.rpc_post_delivery_note(jsonb) 99b40348f1a8d2997a28b9890a65402f
 public.rpc_post_event_journal(text,numeric,text,text,uuid,uuid,text,date) 405a986874cba6a54b8ad1bcb6826f9c
 public.rpc_post_goods_receipt(jsonb) 12afd017a5f78de371c4396865b3fad6
+public.rpc_post_manual_event_journal(text,numeric,text,text,uuid,uuid,text,date) 69bc46fa731ee6e5fd8b8286b3797f11
+public.rpc_post_manual_work_center_oh(text,numeric,text,text,uuid,uuid,text,date) 37d8350b8f49b5810ddca27745d15f9c
 public.rpc_post_settlement(jsonb) d4afacbfeaab01b5bcae7a66d2e1eed8
 public.rpc_post_work_center_oh(text,numeric,text,text,uuid,uuid,text,date) 9b864ce1716ff1bfe07e90c727a3370a
 public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid) cc2e82558badf7eea44f8515c5adc84f
+public.rpc_reverse_manual_journal_entry(uuid,text,date) 3b681dbdae15821ea9438ecd07753b5b
 public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[]) ebe53575df0bda1c4cb78e3aa320e9f1
 public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date) 31fb0f0e73f8a750ce2bc83aaac9aaff
 public.wardah_apply_stock_incoming(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid) d546f42c9018c6d4e17f42188226bf27
@@ -218,4 +222,27 @@ wardah_internal.sle_entry_seq_local_time_212() 7cf623a372dcd0b3b4a95d517caf4bc6
 3. **القرار المطلوب لاحقًا (OPEN-212-3):** (أ) تقريب الكتّاب: حساب `stock_value` من السابق زائد الفرق المقرّب بدل تقريبهما منفصلين؛ (ب) دقة الأستاذ
    العام مقابل السجل الفرعي: تقريب `stock_value_difference` لخانتين عند الكتابة، أو قيد فرق تقريب دوري، أو حد مطابقة يراعي عدد الحركات. لا شيء منها
    في 212.
+
+---
+
+## 11) المراجعة الرسمية (Codex) على `08f4187d` (2026-12-05)
+
+### C1 — المسارات العامة إلى كتّاب القيود تفترض يوم UTC
+
+**الخلل:** المحوّلان العامّان `rpc_post_manual_event_journal` و`rpc_post_manual_work_center_oh` (178) يعرّفان `p_jv_date DEFAULT CURRENT_DATE`
+ويمرّرانه إلى G3/G4، فيصل الكاتب تاريخًا «صريحًا» هو يوم UTC، ويحفظه `org_posting_date_212` كما هو. والفحص نفسه كشف ثالثًا لم تذكره الملاحظة:
+`rpc_reverse_manual_journal_entry` يعرّف `p_reversal_date DEFAULT CURRENT_DATE` ويفحص به الفترة ثم يمرّره إلى G1 (التصميم §3.2 وصفه خطأً بأن «تاريخ
+العكس إلزامي»). عند 00:15 بتوقيت الرياض يُؤرَّخ القيد في اليوم (والشهر) السابق، وقد يُرفض `PERIOD_CLOSED`. بحثٌ في كل دوال `public` و`wardah_internal` عن
+افتراض تاريخ بـ`CURRENT_DATE`/`now()` لم يجد كاتب قيود أو مخزون آخر (الباقي قراءات وتقارير، والدوال التاريخية المسحوبة من العملاء).
+
+**الإصلاح (§4b في الـmigration):** الافتراض في الثلاثة صار `DEFAULT NULL::date` بتعديل نصي لتعريف الدالة نفسه (التوقيع، المالك، المنح، `SECURITY DEFINER`
+وsearch_path كما هي؛ بصمات ما قبل 212 مثبتة في الـpreflight)، والعكس يحلّ تاريخه مرة واحدة `p_reversal_date := org_posting_date_212(org, p_reversal_date)`
+قبل `assert_period_open`. الـpostflight يرفض أي افتراض `CURRENT_DATE` في الثلاثة.
+
+**الاختبار:** `scripts/ci/fresh-db/acceptance_212_public_date_defaults.sql` بمؤسستين يختلف يومهما المحلي عن يوم UTC في ساعات متكاملة
+(`Pacific/Kiritimati` من 10:00 UTC، و`Etc/GMT+12` قبل 12:00 UTC)، فكل تشغيل يمرّ بيوم غير UTC: كل مسار بلا تاريخ يكتب اليوم المحلي، وبتاريخ صريح يحفظه،
+ولا توقيع يفترض `CURRENT_DATE`. على `08f4187d` يفشل في ستة فحوص (ثلاثة مسارات بلا تاريخ وثلاثة توقيعات)، وينجح بعد الإصلاح؛ الخطوتان في الـworkflow.
+
+**خارج النطاق (ملاحظة):** القراءات `rpc_subledger_gl_reconciliation` و`rpc_get_trial_balance` ما زال افتراض «حتى تاريخ» فيها يوم UTC؛ لا تكتب شيئًا،
+والواجهة ترسل التاريخ، ويُعالج مع مسار الواجهة (OPEN-212-1) إن لزم.
 

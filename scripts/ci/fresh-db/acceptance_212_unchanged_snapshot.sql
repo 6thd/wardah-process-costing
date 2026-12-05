@@ -30,7 +30,10 @@ INSERT INTO snap212_replaced SELECT unnest(ARRAY[
   'public.rpc_create_matched_supplier_invoice_v149(jsonb)'::regprocedure,
   'wardah_internal.mfg_issue_local_date_208(uuid,timestamp with time zone)'::regprocedure,
   'public.get_stock_balance_at_date(uuid,uuid,date)'::regprocedure,
-  'public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])'::regprocedure]);
+  'public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])'::regprocedure,
+  'public.rpc_post_manual_event_journal(text,numeric,text,text,uuid,uuid,text,date)'::regprocedure,
+  'public.rpc_post_manual_work_center_oh(text,numeric,text,text,uuid,uuid,text,date)'::regprocedure,
+  'public.rpc_reverse_manual_journal_entry(uuid,text,date)'::regprocedure]);
 SELECT 'fn ' || p.oid::regprocedure::text || ' ' || md5(pg_get_functiondef(p.oid)) || ' ' || pg_get_userbyid(p.proowner)
        || ' ' || COALESCE(p.proacl::text, '-')
 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
