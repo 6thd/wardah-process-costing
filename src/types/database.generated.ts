@@ -7834,6 +7834,7 @@ export type Database = {
           created_at: string | null
           created_by: string | null
           docstatus: number | null
+          entry_seq: number | null
           id: string
           incoming_rate: number | null
           is_cancelled: boolean | null
@@ -7866,6 +7867,7 @@ export type Database = {
           created_at?: string | null
           created_by?: string | null
           docstatus?: number | null
+          entry_seq?: number | null
           id?: string
           incoming_rate?: number | null
           is_cancelled?: boolean | null
@@ -7898,6 +7900,7 @@ export type Database = {
           created_at?: string | null
           created_by?: string | null
           docstatus?: number | null
+          entry_seq?: number | null
           id?: string
           incoming_rate?: number | null
           is_cancelled?: boolean | null

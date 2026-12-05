@@ -306,12 +306,22 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   مفتوحة. **بصمات الدالتين بعد 210 في §3 من الـrunbook — 217 تضيف حارس الإغلاق فوقها.** الشرط التشغيلي (دور صريح لإعادة الفتح) في §5.
 - `sql/migrations/211_material_issue_local_wip_period.sql` +
   `docs/db/MATERIAL_ISSUE_LOCAL_WIP_211_RUNBOOK.md` +
-  `.github/workflows/material-issue-local-wip-211-acceptance.yml` — **Migration 211 (في المستودع فقط على فرع Draft PR #345، غير مدموجة وغير
-  مطبّقة؛ بعد 210 بالترتيب فقط)**: OPEN-208-1 وOPEN-208-3 بقرارات المالك ق1–ق3 (2026-12-04). الصرف اليدوي M192/194 وtrigger الالتقاط 207 وشاشة
+  `.github/workflows/material-issue-local-wip-211-acceptance.yml` — **Migration 211 (مدموجة عبر PR #345 عند `b6565551`، غير
+  مطبّقة على أي بيئة؛ بعد 210 بالترتيب فقط)**: OPEN-208-1 وOPEN-208-3 بقرارات المالك ق1–ق3 (2026-12-04). الصرف اليدوي M192/194 وtrigger الالتقاط 207 وشاشة
   الصرف 195 و`open_stage_wip` 198 تختار صف WIP بتاريخ المؤسسة المحلي (`mfg_issue_local_date_208`) لا `CURRENT_DATE`؛ أول صرف في الشهر (يدوي أو
   آلي) يفتح صف الشهر لمرحلة مستمرة فقط، بصلاحية `manufacturing.stage_costs.create` عند الإنشاء وحده، وبتدقيق، في معاملة الصرف نفسها؛ كل صف جديد
   شهر تقويمي كامل؛ بلا تقويم يُرفض. `posting_date` باقٍ على UTC حتى 212. **بصمات الأجسام الخمسة بعد 211 في §4 من الـrunbook**، وتقرير الجاهزية
   (بلا إصلاح ولا منح تلقائي) في §5، واستثناءات حزمتي 207/208 في §7.
+- `sql/migrations/212_org_local_posting_date.sql` +
+  `docs/db/ORG_LOCAL_DATE_212_RUNBOOK.md` +
+  `.github/workflows/org-local-date-212-acceptance.yml` — **Migration 212 (في المستودع فقط على فرع Draft PR #346، غير مدموجة وغير
+  مطبّقة؛ بعد 211 بالترتيب فقط)**: هـ7 الخيار 1 وOPEN-208-2 في القاعدة، بتصميم معتمد عند `e18556c5`. «اليوم» في كل كتّاب المخزون والقيود
+  (S1–S11، G1–G7) = `wardah_internal.org_local_date_212` (تقويم 206 وإلا `organizations.timezone`، بلا UTC، ورفض عدم تطابقهما)؛
+  `organizations.timezone` مجمّدة (`ORG_TIMEZONE_CHANGE_FROZEN`)؛ `stock_ledger_entries.entry_seq` رقم إدخال من الخادم، فريد وثابت، والتاريخي NULL؛
+  إلغاء التسوية يرتب به؛ والرصيد في تاريخ والمطابقة مجموع القيم المسجلة (لا «آخر صف»، ولا إعادة تقييم رجعي: OPEN-212-2 في §8). **بصمات ما بعد
+  212 في §4، والجاهزية بدقتين منفصلتين للكمية والقيمة في §5، واستثناءات حزم 204/206/207/208/211 في §7.** الواجهة (37 ملفًا) وافتراضات الأعمدة
+  (OPEN-212-1) خارجها. **مراجعة 2026-12-05 (§10):** التاريخ الصريح لا يتجاوز فحص المنطقة (`org_posting_date_212` وtrigger على `gl_entries`)،
+  ومعيار واحد لصلاحية المنطقة (الاسم المشذّب في `pg_timezone_names`)، وتراكم فروق التقريب مقيس متابعةً مستقلة OPEN-212-3. **المراجعة الرسمية على `08f4187d` (§11):** المسارات العامة للقيود (178) لا تفترض يوم UTC.
 
 ## Baseline
 
