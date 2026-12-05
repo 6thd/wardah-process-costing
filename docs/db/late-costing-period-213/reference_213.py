@@ -1,6 +1,10 @@
 """Reference model of the M213 late-quantity and late-move rules (docs/db/LATE_COSTING_PERIOD_213_DESIGN.md, revision 1).
 
 Run: python3 -I docs/db/late-costing-period-213/reference_213.py
+Revision 2 (owner review 2026-12-05, P1 and P2): an approved, unconsumed reconciliation is released (kept for audit, never usable
+again) when its record is rejected or withdrawn; two real moves with the same date and units under different operational
+references are allowed, the same reference is refused everywhere, and a look-alike move is a warning that needs a documented
+confirmation. The P1/P2 section first runs the revision-1 rules (rev=1) and asserts the defect, then the revision-2 rules.
 Revision 1 (owner review 2026-12-05, amendments 1-6): unit-source continuity through every approved intermediate period, the target
 period pinned on the reconciliation and re-verified at record approval, the cumulative cap re-checked at reconciliation approval
 (serialized by the order lock), late 209 moves keep their real date and cannot be entered twice, and late entries on finished
@@ -32,13 +36,14 @@ def months(a, b):
 class Key:
     """One (order, stage). Months are 'YYYY-MM'; `today` is the organization-local current month (212)."""
 
-    def __init__(self, today, mo_done=False):
+    def __init__(self, today, mo_done=False, rev=2):
+        self.rev = rev
         self.today = today
         self.mo_done = mo_done
         self.calcs = {}        # month -> {"id", "ewip"} for approved/posted calculations only
         self.records = {}      # id -> {"exec", "units", "status", "costing", "recon"}
         self.recons = {}       # id -> {"record", "source", "target", "chain", "units", "status", "recorded_by", "consumed"}
-        self.moves = []        # approved/recorded 209 moves: {"period", "moved_on", "units", "ref", "status"}
+        self.moves = []        # 209 moves: {"period", "moved_on", "units", "ref", "status", "confirmation", "similar_to"}
         self.effects = {}      # (kind, entry_id) -> {"costing", "status"}  (amendment 6, q2)
         self._n = 0
 
@@ -64,7 +69,9 @@ class Key:
     # -- the cap (amendments 1 and 3) --
     def live(self, r):
         """An approved reconciliation reserves units while its record can still use it, and forever once used."""
-        return r["status"] == "approved" and (r["consumed"] or not self.frozen(r["target"]))
+        if r["status"] != "approved":
+            return False                              # recorded, rejected, released (P1) hold nothing
+        return r["consumed"] or not self.frozen(r["target"])
 
     def claimed(self, k, exclude=None):
         return sum((r["units"] for rid, r in self.recons.items()
@@ -126,10 +133,14 @@ class Key:
 
     def approve_record(self, record_id):
         rec = self.records[record_id]
+        if rec["status"] != "submitted":
+            raise Refused("MFG_PRODUCTION_STATUS_INVALID")
         p = rec["exec"]
         if not self.frozen(p):
             rec.update(status="approved", costing=p)
         else:
+            if rec["status"] != "submitted":
+                raise Refused("MFG_PRODUCTION_STATUS_INVALID")
             mine = [(rid, r) for rid, r in self.recons.items()
                     if r["record"] == record_id and r["status"] == "approved" and not r["consumed"]]
             if not mine:
@@ -142,6 +153,28 @@ class Key:
             rec.update(status="approved", costing=r["target"], recon=rid)
         if self.mo_done:
             self.effects.setdefault(("record", record_id), {"costing": rec["costing"], "status": "open"})
+
+    def reject_record(self, record_id):
+        """206 reject (approver) or withdraw (recorder): submitted -> rejected/withdrawn, terminal. P1: in the same
+        transaction and under the same order lock, every approved unconsumed reconciliation of the record is released."""
+        self.end_record(record_id, "rejected")
+
+    def withdraw_record(self, record_id):
+        self.end_record(record_id, "withdrawn")
+
+    def end_record(self, record_id, to):
+        rec = self.records[record_id]
+        if rec["status"] not in ("submitted", "draft"):
+            raise Refused("MFG_PRODUCTION_STATUS_INVALID")
+        rec["status"] = to
+        if self.rev >= 2:
+            for r in self.recons.values():
+                if r["record"] == record_id and r["status"] == "approved" and not r["consumed"]:
+                    r["status"] = "released"
+                    r["released_reason"] = f"record_{to}"
+                elif r["record"] == record_id and r["status"] == "recorded":
+                    r["status"] = "rejected"
+                    r["released_reason"] = f"record_{to}"
 
     # -- late cost input on a finished order (q2, amendment 6) --
     def approve_cost_input(self, input_id, exec_month):
@@ -161,27 +194,43 @@ class Key:
         raise Refused("MFG_CLOSED_ORDER_EFFECT_IMMUTABLE")
 
     # -- 209 moves into a frozen period (q4, amendment 5) --
-    def record_move(self, period, moved_on, units, ref=None):
+    def record_move(self, period, moved_on, units, ref=None, confirmation=None, path="late"):
+        """One entry point for 209 moves after 213 (rpc_record_stage_move_213): path 'ordinary' (moved_on inside period)
+        or 'late' (moved_on in an earlier, frozen month). rev 1 = the rules of 56a0c29a, kept to show the P2 defect."""
         occurred = moved_on[:7]
         if self.frozen(period):
             raise Refused("MFG_LATE_QTY_PERIOD_FROZEN")
         if occurred > period:
             raise Refused("STAGE_COST_MOVE_DATE_OUTSIDE_PERIOD")
-        if occurred < period:
-            # Late route: every month from the real one up to the period before must be frozen, and the period is the first open one.
+        late = occurred < period
+        if late:
             if any(not self.frozen(k) for k in months(occurred, period)) or self.first_unfrozen(occurred) != period:
                 raise Refused("STAGE_COST_MOVE_DATE_OUTSIDE_PERIOD")
-            if not ref:
+        live = [m for m in self.moves if m["status"] != "rejected"]
+        if self.rev == 1:
+            if not late:
+                ref = None          # rpc_record_stage_move_209 has no reference parameter: the slip number is lost
+            if late and not ref:
                 raise Refused("MFG_LATE_MOVE_SOURCE_REF_REQUIRED")
-            if any(m["status"] != "rejected" and (m["ref"] == ref or (m["moved_on"], m["units"]) == (moved_on, D(units)))
-                   for m in self.moves):
+            if late and any(m["ref"] == ref or (m["moved_on"], m["units"]) == (moved_on, D(units)) for m in live):
                 raise Refused("MFG_LATE_MOVE_DUPLICATE")
-        elif ref and any(m["status"] != "rejected" and m["ref"] == ref for m in self.moves):
-            raise Refused("MFG_LATE_MOVE_DUPLICATE")
-        mv = {"period": period, "moved_on": moved_on, "units": D(units), "ref": ref, "status": "approved"}
+            similar = []
+        else:
+            # P2: a reference is mandatory on BOTH paths (the 209 RPC has no reference parameter: it is closed, and a trigger
+            # refuses any new row without one), so a single unique index covers ordinary and late moves alike.
+            if not ref or not ref.strip():
+                raise Refused("MFG_MOVE_SOURCE_REF_REQUIRED")
+            norm = ref.strip().upper()
+            if any(m["ref"] is not None and m["ref"].strip().upper() == norm for m in live):
+                raise Refused("MFG_MOVE_SOURCE_REF_DUPLICATE")       # the same reference: refused, never confirmable
+            similar = [i for i, m in enumerate(self.moves)
+                       if m["status"] != "rejected" and (m["moved_on"], m["units"]) == (moved_on, D(units))]
+            if similar and not (confirmation and confirmation.strip()):
+                raise Refused("MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED")   # warning: shows the look-alikes, needs a reason
+        mv = {"period": period, "moved_on": moved_on, "units": D(units), "ref": ref, "status": "approved",
+              "confirmation": confirmation if similar else None, "similar_to": similar}
         self.moves.append(mv)
         return mv
-
 
 def expect(label, fn, code):
     try:
@@ -306,23 +355,29 @@ k.record_recon("QE", "RE", "u1")
 expect("R3 the recorder cannot approve", lambda: k.approve_recon("QE", "u1"), "MFG_LATE_RECONCILIATION_INVALID")
 
 # ------------------------------------------------------------------------------------------------------------------------------
-# R4 (amendment 5, q4): a 209 move that really happened in a frozen month keeps its date and cannot be entered twice.
+# R4 (amendment 5, q4; revision 2 codes): a 209 move that really happened in a frozen month keeps its date; a reference is
+# mandatory on both paths and never repeats.
 # ------------------------------------------------------------------------------------------------------------------------------
 k = Key(today="2026-12")
 k.approve_calc("2026-11", 0, 1000, 800, 200)
-expect("R4 move into the frozen November", lambda: k.record_move("2026-11", "2026-11-28", 40), "MFG_LATE_QTY_PERIOD_FROZEN")
+expect("R4 move into the frozen November", lambda: k.record_move("2026-11", "2026-11-28", 40, "TR-117"),
+       "MFG_LATE_QTY_PERIOD_FROZEN")
 expect("R4 late move without a source reference", lambda: k.record_move("2026-12", "2026-11-28", 40),
-       "MFG_LATE_MOVE_SOURCE_REF_REQUIRED")
+       "MFG_MOVE_SOURCE_REF_REQUIRED")
+expect("R4 ordinary move without a source reference", lambda: k.record_move("2026-12", "2026-12-02", 40),
+       "MFG_MOVE_SOURCE_REF_REQUIRED")
 mv = k.record_move("2026-12", "2026-11-28", 40, "TR-118")
 check("R4 costed in December, real date kept", (mv["period"], mv["moved_on"]), ("2026-12", "2026-11-28"))
-expect("R4 same reference again", lambda: k.record_move("2026-12", "2026-11-28", 40, "TR-118"), "MFG_LATE_MOVE_DUPLICATE")
-expect("R4 same date and units under another reference", lambda: k.record_move("2026-12", "2026-11-28", 40, "TR-119"),
-       "MFG_LATE_MOVE_DUPLICATE")
-expect("R4 ordinary move reusing a late reference", lambda: k.record_move("2026-12", "2026-12-02", 40, "TR-118"),
-       "MFG_LATE_MOVE_DUPLICATE")
+expect("R4 same reference again (late)", lambda: k.record_move("2026-12", "2026-11-28", 40, "TR-118", "shift B"),
+       "MFG_MOVE_SOURCE_REF_DUPLICATE")
+expect("R4 same reference on the ordinary path, case and spaces ignored",
+       lambda: k.record_move("2026-12", "2026-12-02", 40, " tr-118 ", "shift B"), "MFG_MOVE_SOURCE_REF_DUPLICATE")
 expect("R4 late route skipping an open month", lambda: Key("2027-01").record_move("2027-01", "2026-11-28", 1, "X"),
        "STAGE_COST_MOVE_DATE_OUTSIDE_PERIOD")
-check("R4 a December move is unchanged", k.record_move("2026-12", "2026-12-03", 40)["period"], "2026-12")
+check("R4 a December move is unchanged", k.record_move("2026-12", "2026-12-03", 40, "TR-120")["period"], "2026-12")
+k.moves[-1]["status"] = "rejected"
+check("R4 the reference of a rejected move can be entered again", k.record_move("2026-12", "2026-12-03", 40, "TR-120")["ref"],
+      "TR-120")
 
 # ------------------------------------------------------------------------------------------------------------------------------
 # R5 (amendment 6, q2): late entries on a finished order are tracked, open, until 215 settles them.
@@ -336,5 +391,144 @@ expect("R5 cannot be settled outside 215", lambda: k.settle_effect(("input", "LA
 expect("R5 cannot be deleted", lambda: k.delete_effect(("input", "LAB")), "MFG_CLOSED_ORDER_EFFECT_IMMUTABLE")
 k.settle_effect(("input", "LAB"), "215")
 expect("R5 settled once", lambda: k.settle_effect(("input", "LAB"), "215"), "MFG_CLOSED_ORDER_EFFECT_IMMUTABLE")
+
+# ------------------------------------------------------------------------------------------------------------------------------
+# P1 (owner review 2): an approved, unconsumed reconciliation of 150 against a WIP of 200; the record is rejected or withdrawn;
+# a new reconciliation of 100 for another record must succeed. rev 1 (56a0c29a) keeps the 150 reserved forever: RED.
+# ------------------------------------------------------------------------------------------------------------------------------
+def p1(rev, end):
+    k = Key(today="2026-12", rev=rev)
+    k.approve_calc("2026-11", 0, 1000, 800, 200)
+    k.submit("RA", "2026-11", 150)
+    k.record_recon("QA", "RA", "u1")
+    k.approve_recon("QA", "u2")
+    getattr(k, end)("RA")
+    k.submit("RB", "2026-11", 100)
+    return k
+
+
+for end in ("reject_record", "withdraw_record"):
+    k = p1(1, end)
+    check(f"P1 RED rev 1, {end}: the 150 stays reserved", k.claimed("2026-11"), D(150))
+    expect(f"P1 RED rev 1, {end}: new reconciliation of 100", lambda: k.record_recon("QB", "RB", "u1"),
+           "MFG_LATE_RECONCILIATION_CAP_EXCEEDED")
+    k = p1(2, end)
+    check(f"P1 GREEN rev 2, {end}: released, kept for audit", (k.recons["QA"]["status"], k.recons["QA"]["released_reason"]),
+          ("released", "record_" + ("rejected" if end == "reject_record" else "withdrawn")))
+    check(f"P1 GREEN rev 2, {end}: nothing reserved", k.claimed("2026-11"), D(0))
+    check(f"P1 GREEN rev 2, {end}: new reconciliation of 100", k.record_recon("QB", "RB", "u1"), "2026-12")
+    k.approve_recon("QB", "u2")
+    k.approve_record("RB")
+    check(f"P1 GREEN rev 2, {end}: record RB costed in December", k.records["RB"]["costing"], "2026-12")
+    expect(f"P1 GREEN rev 2, {end}: the released one cannot approve again", lambda: k.approve_recon("QA", "u2"),
+           "MFG_LATE_RECONCILIATION_INVALID")
+    expect(f"P1 GREEN rev 2, {end}: the ended record cannot be approved", lambda: k.approve_record("RA"),
+           "MFG_PRODUCTION_STATUS_INVALID")
+
+# A recorded (not yet approved) reconciliation of a rejected record is closed too, so it can never be approved later.
+k = Key(today="2026-12")
+k.approve_calc("2026-11", 0, 1000, 800, 200)
+k.submit("RA", "2026-11", 150)
+k.record_recon("QA", "RA", "u1")
+k.reject_record("RA")
+check("P1 recorded reconciliation of a rejected record is closed", k.recons["QA"]["status"], "rejected")
+expect("P1 and cannot be approved", lambda: k.approve_recon("QA", "u2"), "MFG_LATE_RECONCILIATION_INVALID")
+
+# Concurrency (P1): the 206 transition and the reconciliation RPCs take the same order lock, so every pair runs in one of two
+# orders. Each order must end in a state where the reserve equals the units of live reconciliations and never exceeds 200.
+def race(first, second):
+    k = Key(today="2026-12")
+    k.approve_calc("2026-11", 0, 1000, 800, 200)
+    k.submit("RA", "2026-11", 150)
+    k.record_recon("QA", "RA", "u1")
+    k.approve_recon("QA", "u2")
+    ops = {"approve_RA": lambda: k.approve_record("RA"), "reject_RA": lambda: k.reject_record("RA"),
+           "withdraw_RA": lambda: k.withdraw_record("RA")}
+    out = []
+    for op in (first, second):
+        try:
+            ops[op]()
+            out.append("ok")
+        except Refused as e:
+            out.append(str(e))
+    return k, out
+
+
+for a, b, want, reserve in (("approve_RA", "reject_RA", ["ok", "MFG_PRODUCTION_STATUS_INVALID"], D(150)),
+                            ("reject_RA", "approve_RA", ["ok", "MFG_PRODUCTION_STATUS_INVALID"], D(0)),
+                            ("approve_RA", "withdraw_RA", ["ok", "MFG_PRODUCTION_STATUS_INVALID"], D(150)),
+                            ("withdraw_RA", "approve_RA", ["ok", "MFG_PRODUCTION_STATUS_INVALID"], D(0))):
+    k, out = race(a, b)
+    check(f"P1 race {a} | {b}", (out, k.claimed("2026-11")), (want, reserve))
+    check(f"P1 race {a} | {b}: consumed xor released", (k.recons["QA"]["consumed"], k.recons["QA"]["status"]),
+          (True, "approved") if reserve else (False, "released"))
+
+
+# Reject of RA racing the approval of a new reconciliation QB (100) for RB: before the reject commits QB must wait for capacity.
+def race_cap(reject_first):
+    k = Key(today="2026-12")
+    k.approve_calc("2026-11", 0, 1000, 800, 200)
+    k.submit("RA", "2026-11", 150)
+    k.record_recon("QA", "RA", "u1")
+    k.approve_recon("QA", "u2")
+    k.submit("RB", "2026-11", 100)
+    k.recons["QB"] = {"record": "RB", "source": "2026-11", "target": "2026-12", "chain": k.chain("2026-11", "2026-12"),
+                      "units": D(100), "status": "recorded", "recorded_by": "u1", "consumed": False}   # recorded earlier
+    out = []
+    steps = ([lambda: k.reject_record("RA"), lambda: k.approve_recon("QB", "u2")] if reject_first else
+             [lambda: k.approve_recon("QB", "u2"), lambda: k.reject_record("RA"), lambda: k.approve_recon("QB", "u2")])
+    for f in steps:
+        try:
+            f()
+            out.append("ok")
+        except Refused as e:
+            out.append(str(e))
+    return k, out
+
+
+k, out = race_cap(True)
+check("P1 race reject RA | approve QB", (out, k.claimed("2026-11")), (["ok", "ok"], D(100)))
+k, out = race_cap(False)
+check("P1 race approve QB | reject RA: QB refused, then retried after the release",
+      (out, k.claimed("2026-11")), (["MFG_LATE_RECONCILIATION_CAP_EXCEEDED", "ok", "ok"], D(100)))
+
+# ------------------------------------------------------------------------------------------------------------------------------
+# P2 (owner review 2): two real moves, same order, stage, date and units, two shifts with their own slips SH-A-0001/SH-B-0001.
+# rev 1 refuses the second as a duplicate: RED. rev 2 warns, accepts with a documented confirmation, and still refuses the
+# same reference on either path.
+# ------------------------------------------------------------------------------------------------------------------------------
+for path, period, day in (("late", "2026-12", "2026-11-28"), ("ordinary", "2026-12", "2026-12-04")):
+    k = Key(today="2026-12", rev=1)
+    k.approve_calc("2026-11", 0, 1000, 800, 200)
+    k.record_move(period, day, 40, "SH-A-0001")
+    if path == "late":
+        expect(f"P2 RED rev 1, {path}: second shift refused", lambda: k.record_move(period, day, 40, "SH-B-0001"),
+               "MFG_LATE_MOVE_DUPLICATE")
+    else:
+        # rev 1: the ordinary path (209 RPC) cannot carry the slip, so the same slip entered twice is not detected.
+        check(f"P2 RED rev 1, {path}: same slip SH-A-0001 entered twice, both stored without a reference",
+              (k.record_move(period, day, 40, "SH-A-0001")["ref"], len(k.moves)), (None, 2))
+    k = Key(today="2026-12")
+    k.approve_calc("2026-11", 0, 1000, 800, 200)
+    k.record_move(period, day, 40, "SH-A-0001")
+    expect(f"P2 GREEN rev 2, {path}: look-alike without confirmation is a warning",
+           lambda: k.record_move(period, day, 40, "SH-B-0001"), "MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED")
+    expect(f"P2 GREEN rev 2, {path}: blank confirmation is not a confirmation",
+           lambda: k.record_move(period, day, 40, "SH-B-0001", "  "), "MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED")
+    mv = k.record_move(period, day, 40, "SH-B-0001", "Second shift, slip SH-B-0001 signed by the shift supervisor")
+    check(f"P2 GREEN rev 2, {path}: second shift accepted, confirmation and look-alike kept",
+          (mv["ref"], bool(mv["confirmation"]), mv["similar_to"]), ("SH-B-0001", True, [0]))
+    expect(f"P2 GREEN rev 2, {path}: the same reference is refused even with a confirmation",
+           lambda: k.record_move(period, day, 40, "SH-A-0001", "confirmed"), "MFG_MOVE_SOURCE_REF_DUPLICATE")
+    check(f"P2 GREEN rev 2, {path}: two moves of 40", sum(m["units"] for m in k.moves), D(80))
+# Cross-path: a slip used on the ordinary path cannot be reused on the late path, and vice versa.
+k = Key(today="2026-12")
+k.approve_calc("2026-11", 0, 1000, 800, 200)
+k.record_move("2026-12", "2026-12-04", 40, "SH-A-0001")
+expect("P2 ordinary then late with the same slip", lambda: k.record_move("2026-12", "2026-11-28", 10, "SH-A-0001", "x"),
+       "MFG_MOVE_SOURCE_REF_DUPLICATE")
+k.record_move("2026-12", "2026-11-28", 10, "SH-C-0001")
+expect("P2 late then ordinary with the same slip", lambda: k.record_move("2026-12", "2026-12-05", 5, "sh-c-0001"),
+       "MFG_MOVE_SOURCE_REF_DUPLICATE")
 
 print("ALL PASS")
