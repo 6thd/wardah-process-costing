@@ -12,7 +12,7 @@ name: Late Costing Period 213 Acceptance
 # the readiness report finds exactly the seeded rows; the earlier suites stay green (with the documented exceptions of
 # runbook §7). Review 3 (owner, 2026-12-05; runbook §9): non-finite quantities and white-space-only references and
 # confirmations are refused, and one reference key serves the entry point, the approval re-check and the unique index
-# (RED on the reviewed 14b23b9e, GREEN now).
+# (RED on the reviewed 14b23b9e, GREEN now). Review 4: the reason constraint uses IS NOT DISTINCT FROM (RED on cf75543b).
 # See sql/migrations/213_late_costing_period.sql and docs/db/LATE_COSTING_PERIOD_213_RUNBOOK.md.
 # Nothing here touches a hosted environment.
 
@@ -243,10 +243,20 @@ jobs:
           grep '^LC213_REVIEW3_FAILED' /tmp/rev3red.out | tr ';' '\n'
           # Every refusal the fix adds is accepted on the reviewed head; every control passes on both.
           grep '^LC213_REVIEW3_FAILED' /tmp/rev3red.out | tr ';' '\n' | sed 's/^ *//; s/^LC213_REVIEW3_FAILED: //; s/ \[got.*//' > /tmp/rev3red.labels
-          test "$(wc -l < /tmp/rev3red.labels)" = 49
+          test "$(wc -l < /tmp/rev3red.labels)" = 53
           test "$(grep -c '^P1 ' /tmp/rev3red.labels)" = 14
-          test "$(grep -c '^P2 ' /tmp/rev3red.labels)" = 35
+          test "$(grep -c '^P2 ' /tmp/rev3red.labels)" = 39
           if grep -q 'control' /tmp/rev3red.labels; then echo "a control failed on the reviewed 213"; exit 1; fi
+          # Review 4: on cf75543b the only difference is the reconciliation reason constraint (= instead of IS NOT DISTINCT FROM).
+          git fetch --no-tags --depth=1 origin cf75543bd9235cec829f6e7867c35d02269da54f
+          git show cf75543bd9235cec829f6e7867c35d02269da54f:sql/migrations/213_late_costing_period.sql > /tmp/213_review3.sql
+          createdb -T wardah_212 rev4_red
+          psql -v ON_ERROR_STOP=1 -q --single-transaction -d rev4_red -f /tmp/213_review3.sql
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d rev4_red -f acceptance_213_review3.sql ) > /tmp/rev4red.out 2>&1
+          grep '^LC213_REVIEW3_FAILED' /tmp/rev4red.out | tr ';' '\n' | sed 's/^ *//; s/^LC213_REVIEW3_FAILED: //; s/ \[got.*//' > /tmp/rev4red.labels
+          cat /tmp/rev4red.labels
+          test "$(wc -l < /tmp/rev4red.labels)" = 4
+          test "$(grep -c '^P2 owner reconciliation reason white space #[1-4]$' /tmp/rev4red.labels)" = 4
 
       - name: Run Migration 213 concurrency (two real sessions; M3, P1, E1-7, org-wide reference)
         shell: bash

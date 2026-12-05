@@ -178,9 +178,24 @@ BEGIN
     PERFORM pg_temp.chk('P2 confirmation white space #' || v_n, pg_temp.mv('RV', '5', 'RV-LOOK-' || v_n, v_ws),
                         'MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED');
   END LOOP;
+  -- The table constraint itself (review 4): a reason made only of white space is refused on a direct owner insert; a
+  -- comparison with = would let it through, since the normalized value is NULL.
+  v_n := 0;
+  FOREACH v_ws IN ARRAY ARRAY[E'\t', E'\u00A0', E'\u3000', E' \n\u200B '] LOOP
+    v_n := v_n + 1;
+    PERFORM pg_temp.chk('P2 owner reconciliation reason white space #' || v_n, CASE pg_temp.own(format(
+      'INSERT INTO wardah_internal.mfg_late_qty_reconciliations_213 (org_id, mo_id, stage_id, record_id, source_period_start,
+         target_period_start, source_chain, good_units, spoiled_units, reason, recorded_by, idempotency_key)
+       VALUES (%L, %L, %L, %L, %L, %L, ''["x"]'', 5, 0, %L, %L, gen_random_uuid())',
+      '52090209-0000-0000-0000-0000000000a1', pg_temp.id('RV'), pg_temp.st(1), v_rec, pg_temp.p(1), pg_temp.p(0), v_ws,
+      pg_temp.uid('counter'))) WHEN 'OK' THEN 'accepted' ELSE 'refused' END, 'refused');
+  END LOOP;
   PERFORM pg_temp.chk('P2 control confirmation', pg_temp.mv('RV', '5', 'RV-LOOK-OK', E' second shift, sheet 14\t'), 'OK');
   PERFORM pg_temp.chk('P2 stored confirmation is normalized',
     (SELECT similar_confirmation FROM wardah_internal.mfg_stage_moves_209 WHERE source_ref = 'RV-LOOK-OK'), 'second shift, sheet 14');
+  PERFORM pg_temp.chk('P2 owner update of the confirmation to white space refused', CASE pg_temp.own(format(
+    'UPDATE wardah_internal.mfg_stage_moves_209 SET similar_confirmation = %L WHERE source_ref = ''RV-LOOK-OK''', E'\u00A0'))
+    WHEN 'OK' THEN 'accepted' ELSE 'refused' END, 'refused');
   -- One normalization: the entry point, the approval re-check and the index treat these as the reference RV-117.
   PERFORM pg_temp.chk('P2 control RV-117', pg_temp.mv('RV', '17', 'RV-117'), 'OK');
   PERFORM pg_temp.chk('P2 duplicate with NBSP and tab', pg_temp.mv('RV', '18', E' rv-117\t'), 'MFG_MOVE_SOURCE_REF_DUPLICATE');

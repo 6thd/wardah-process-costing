@@ -41,7 +41,7 @@ RED: على 212 يرفض القبول (`LC213_NOT_APPLIED`)، ويجد المس�
 | 4 | `mfg_late_qty_reconciliations_213` (جديد) + RPC التسجيل والقرار | التسوية بمصدر وهدف مثبّتين وسلسلة مصادر، سقف تراكمي تحت القفل، حالات `recorded/approved/rejected/withdrawn/released`، append-only بحارس |
 | 5 | `mfg_backflush_on_approve_207` | الصرف الآلي على صف WIP فترة التحميل (الشهر الحالي كما في 211؛ شهر سابق: صفه المفتوح، وإلا `MFG_LATE_QTY_WIP_ROW_CLOSED`/`MISSING`) |
 | 6 | `mfg_sc_gather_209` و`mfg_sc_issue_period_209` | القراءة بـ`COALESCE(costing_period_start, execution_period_start)`؛ الصف القديم المتأخر `STAGE_COST_LATE_LEGACY_ENTRY` بدل `UNDECIDED`؛ ثابت دفاعي `STAGE_COST_COSTING_PERIOD_INVARIANT` |
-| 7 | `mfg_stage_moves_209` + `rpc_record_stage_move_213` (جديدة) | مدخل واحد للحركات العادية والمتأخرة بمرجع إلزامي فريد في المؤسسة بين غير المرفوضة (فهرس فريد على `upper(btrim(source_ref))`)؛ التشابه تحذير بتأكيد موثق؛ `rpc_record_stage_move_209` مسحوبة من العملاء، وtrigger يرفض أي إدراج بلا مرجع |
+| 7 | `mfg_stage_moves_209` + `rpc_record_stage_move_213` (جديدة) | مدخل واحد للحركات العادية والمتأخرة بمرجع إلزامي فريد في المؤسسة بين غير المرفوضة (فهرس فريد على `(org_id, wardah_internal.mfg_move_ref_key_213(source_ref))` للحركات غير المرفوضة، والمفتاح نفسه في فحص التكرار وإعادة الفحص عند الاعتماد، §9)؛ التشابه تحذير بتأكيد موثق؛ `rpc_record_stage_move_209` مسحوبة من العملاء، وtrigger يرفض أي إدراج بلا مرجع |
 | 8 | `rpc_decide_stage_move_209` و`rpc_decide_stage_period_count_209` | اعتماد حركة أو عدّ في فترة مجمّدة `MFG_LATE_QTY_PERIOD_FROZEN`؛ الحركة على أمر منتهٍ تُدرج في سجل الآثار |
 | 9 | `mfg_closed_order_late_effects_213` (جديد) + `rpc_list_closed_order_late_effects_213` | كل اعتماد على أمر `done` يكتب صف أثر `open` في المعاملة نفسها؛ التسوية محجوزة لمسار 215 (دور مالك + GUC)، فلا يُسوّى شيء في 213 |
 | 10 | `permissions` + `create_role_from_template` | `manufacturing.late_quantity.record` (`has_permission`) و`manufacturing.late_quantity.approve` (منح صريح فقط، خارج توسيع القوالب) |
@@ -204,7 +204,10 @@ RED: على 212 يرفض القبول (`LC213_NOT_APPLIED`)، ويجد المس�
 
 **الإثبات (RED/GREEN).** `scripts/ci/fresh-db/acceptance_213_review3.sql` يستخدم ما يوجد في نسختي 213 فقط، ويشغّله الـworkflow:
 - GREEN على 213 الحالية: `LATE_COSTING_PERIOD_213_REVIEW3_OK`.
-- RED على 213 كما رُوجعت (`14b23b9e`؛ الملف مطابق في `252518dd`): 49 فرقًا بالضبط، 14 في P1 و35 في P2، وكل الضوابط (القيم المنتهية والنص الصالح) تنجح على النسختين.
+- RED على 213 كما رُوجعت (`14b23b9e`؛ الملف مطابق في `252518dd`): 53 فرقًا بالضبط، 14 في P1 و39 في P2، وكل الضوابط (القيم المنتهية والنص الصالح) تنجح على النسختين.
+- **المراجعة الرابعة (المالك، 2026-12-05):** قيد `reason` في جدول التسويات كان `reason = mfg_text_norm_213(reason)`، فالسبب الأبيض وحده يعطي `x = NULL`
+  (NULL، فيمرّ CHECK). صار `reason IS NOT DISTINCT FROM mfg_text_norm_213(reason)` مع بقاء `NOT NULL`، والنمط نفسه في قيد `similar_confirmation`
+  على الحركات. اختبار كتابة المالك المباشرة (أربعة أشكال بيضاء) يجد على `cf75543b` هذه الفروق الأربعة وحدها، وأخضر الآن.
 
 إعادة تشغيل كل حزم 213 والانحدار بعد الإصلاح على PostgreSQL 17 محليًا: القبول (19 بندًا)، التزامن (11 زوجًا)، probe 212/213، لقطة «لا شيء آخر تغيّر» (فرق
 فارغ)، الجاهزية (مع صف NaN قبل 213 يُرفض اعتماده بعدها)، 32 حزمة سابقة وتزامن 206/210/211/212 وجاهزية 211/212، parity 209 (5,005 حسابًا، صفر فروق)،

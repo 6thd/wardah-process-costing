@@ -233,7 +233,7 @@ CREATE TABLE wardah_internal.mfg_late_qty_reconciliations_213 (
   good_units numeric NOT NULL CHECK (good_units >= 0 AND wardah_internal.mfg_qty_finite_213(good_units)),
   spoiled_units numeric NOT NULL CHECK (spoiled_units >= 0 AND wardah_internal.mfg_qty_finite_213(spoiled_units)),
   units numeric GENERATED ALWAYS AS (good_units + spoiled_units) STORED,
-  reason text NOT NULL CHECK (reason = wardah_internal.mfg_text_norm_213(reason)),
+  reason text NOT NULL CHECK (reason IS NOT DISTINCT FROM wardah_internal.mfg_text_norm_213(reason)),
   status text NOT NULL DEFAULT 'recorded' CHECK (status IN ('recorded','approved','rejected','released')),
   recorded_by uuid NOT NULL,
   recorded_at timestamptz NOT NULL DEFAULT now(),
@@ -444,7 +444,7 @@ ALTER TABLE wardah_internal.mfg_stage_moves_209
   ADD COLUMN similar_to_move_ids uuid[],
   ADD CONSTRAINT mfg_stage_moves_209_similar_213 CHECK (
     (similar_to_move_ids IS NULL) = (similar_confirmation IS NULL)
-    AND (similar_confirmation IS NULL OR similar_confirmation = wardah_internal.mfg_text_norm_213(similar_confirmation)));
+    AND (similar_confirmation IS NULL OR similar_confirmation IS NOT DISTINCT FROM wardah_internal.mfg_text_norm_213(similar_confirmation)));
 -- One reference per organization among moves that are not rejected, on both paths; a rejected move frees its reference.
 -- The key is wardah_internal.mfg_move_ref_key_213, the same function the entry point and the approval re-check call (P2).
 CREATE UNIQUE INDEX mfg_stage_moves_209_source_ref_213
