@@ -194,43 +194,55 @@ class Key:
         raise Refused("MFG_CLOSED_ORDER_EFFECT_IMMUTABLE")
 
     # -- 209 moves into a frozen period (q4, amendment 5) --
-    def record_move(self, period, moved_on, units, ref=None, confirmation=None, path="late"):
-        """One entry point for 209 moves after 213 (rpc_record_stage_move_213): path 'ordinary' (moved_on inside period)
-        or 'late' (moved_on in an earlier, frozen month). rev 1 = the rules of 56a0c29a, kept to show the P2 defect."""
+    def record_move(self, period, moved_on, units, ref=None, confirmation=None):
+        """One entry point for 209 moves after 213 (rpc_record_stage_move_213): ordinary (moved_on inside period) or late
+        (moved_on in an earlier, frozen month). rev 1 = the rules of 56a0c29a, kept to show the P2 defect."""
+        late = self._move_period_check(period, moved_on)
+        live = [m for m in self.moves if m["status"] != "rejected"]
+        if self.rev == 1:
+            ref, similar = self._move_refs_rev1(late, ref, moved_on, units, live)
+        else:
+            similar = self._move_refs_rev2(ref, confirmation, moved_on, units, live)
+        mv = {"period": period, "moved_on": moved_on, "units": D(units), "ref": ref, "status": "approved",
+              "confirmation": confirmation if similar else None, "similar_to": similar}
+        self.moves.append(mv)
+        return mv
+
+    def _move_period_check(self, period, moved_on):
         occurred = moved_on[:7]
         if self.frozen(period):
             raise Refused("MFG_LATE_QTY_PERIOD_FROZEN")
         if occurred > period:
             raise Refused("STAGE_COST_MOVE_DATE_OUTSIDE_PERIOD")
         late = occurred < period
-        if late:
-            if any(not self.frozen(k) for k in months(occurred, period)) or self.first_unfrozen(occurred) != period:
-                raise Refused("STAGE_COST_MOVE_DATE_OUTSIDE_PERIOD")
-        live = [m for m in self.moves if m["status"] != "rejected"]
-        if self.rev == 1:
-            if not late:
-                ref = None          # rpc_record_stage_move_209 has no reference parameter: the slip number is lost
-            if late and not ref:
-                raise Refused("MFG_LATE_MOVE_SOURCE_REF_REQUIRED")
-            if late and any(m["ref"] == ref or (m["moved_on"], m["units"]) == (moved_on, D(units)) for m in live):
-                raise Refused("MFG_LATE_MOVE_DUPLICATE")
-            similar = []
-        else:
-            # P2: a reference is mandatory on BOTH paths (the 209 RPC has no reference parameter: it is closed, and a trigger
-            # refuses any new row without one), so a single unique index covers ordinary and late moves alike.
-            if not ref or not ref.strip():
-                raise Refused("MFG_MOVE_SOURCE_REF_REQUIRED")
-            norm = ref.strip().upper()
-            if any(m["ref"] is not None and m["ref"].strip().upper() == norm for m in live):
-                raise Refused("MFG_MOVE_SOURCE_REF_DUPLICATE")       # the same reference: refused, never confirmable
-            similar = [i for i, m in enumerate(self.moves)
-                       if m["status"] != "rejected" and (m["moved_on"], m["units"]) == (moved_on, D(units))]
-            if similar and not (confirmation and confirmation.strip()):
-                raise Refused("MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED")   # warning: shows the look-alikes, needs a reason
-        mv = {"period": period, "moved_on": moved_on, "units": D(units), "ref": ref, "status": "approved",
-              "confirmation": confirmation if similar else None, "similar_to": similar}
-        self.moves.append(mv)
-        return mv
+        if late and (any(not self.frozen(k) for k in months(occurred, period)) or self.first_unfrozen(occurred) != period):
+            raise Refused("STAGE_COST_MOVE_DATE_OUTSIDE_PERIOD")
+        return late
+
+    @staticmethod
+    def _move_refs_rev1(late, ref, moved_on, units, live):
+        if not late:
+            return None, []         # rpc_record_stage_move_209 has no reference parameter: the slip number is lost
+        if not ref:
+            raise Refused("MFG_LATE_MOVE_SOURCE_REF_REQUIRED")
+        if any(m["ref"] == ref or (m["moved_on"], m["units"]) == (moved_on, D(units)) for m in live):
+            raise Refused("MFG_LATE_MOVE_DUPLICATE")
+        return ref, []
+
+    def _move_refs_rev2(self, ref, confirmation, moved_on, units, live):
+        # P2: a reference is mandatory on BOTH paths (the 209 RPC has no reference parameter: it is closed, and a trigger
+        # refuses any new row without one), so a single unique index covers ordinary and late moves alike.
+        if not ref or not ref.strip():
+            raise Refused("MFG_MOVE_SOURCE_REF_REQUIRED")
+        norm = ref.strip().upper()
+        if any(m["ref"] is not None and m["ref"].strip().upper() == norm for m in live):
+            raise Refused("MFG_MOVE_SOURCE_REF_DUPLICATE")       # the same reference: refused, never confirmable
+        similar = [i for i, m in enumerate(self.moves)
+                   if m["status"] != "rejected" and (m["moved_on"], m["units"]) == (moved_on, D(units))]
+        if similar and not (confirmation and confirmation.strip()):
+            raise Refused("MFG_MOVE_SIMILAR_CONFIRMATION_REQUIRED")   # warning: shows the look-alikes, needs a reason
+        return similar
+
 
 def expect(label, fn, code):
     try:
