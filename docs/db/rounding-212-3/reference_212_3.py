@@ -904,21 +904,28 @@ class P2Ledger:
                 items.append((f"unposted issue row {r['seq']} (SLE 4 dp vs WIP 6 dp)", r["svd"] + r["wip"], F(1, 10000)))
         return items
 
+    def _rev4_validate(self, classified, drift_classified):
+        """rev4: classification amounts at the halala only; WIP per key equal to the net of its own sources."""
+        for amount, _ in list(classified.values()) + list(drift_classified.values()):
+            if amount != rnd(amount, 2):
+                return "CUTOVER_CLASSIFICATION_NOT_HALALA"            # a journal line cannot carry it
+        src = self.wip_sources()
+        if any(self.cm.get(w, F(0)) != src.get(w, F(0)) for w in set(self.cm) | set(src)):
+            return "CUTOVER_WIP_UNEXPLAINED"                          # per key, even when the totals agree
+        return None
+
     def _rev3_validate(self, hist_gl, classified, drift_classified):
         """ت8(ب)(ج): forbidden classification accounts, unexplained journal differences, bin drift proven or classified.
         Returns an error code, or (unexplained, proven drift, explicit drift)."""
         _, control = self.control_accounts()
         forbidden = control | {"ROUND"}
-        for _, (amount, counter) in list(classified.items()) + list(drift_classified.items()):
+        for _, (_, counter) in list(classified.items()) + list(drift_classified.items()):
             if counter in forbidden:
                 return "CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN"     # even when the amount matches exactly
-            if self.rev >= 4 and amount != rnd(amount, 2):
-                return "CUTOVER_CLASSIFICATION_NOT_HALALA"            # rev4: a journal line cannot carry it
         if self.rev >= 4:
-            src = self.wip_sources()
-            for w in set(self.cm) | set(src):
-                if self.cm.get(w, F(0)) != src.get(w, F(0)):
-                    return "CUTOVER_WIP_UNEXPLAINED"                  # per key, even when the totals agree
+            err = self._rev4_validate(classified, drift_classified)
+            if err:
+                return err
         unexplained = {a: v for a, v in self.cutover_report3(hist_gl).items() if v != 0}
         for acc, v in unexplained.items():
             if acc not in classified or classified[acc][0] != v:
@@ -1028,7 +1035,7 @@ class P2Ledger:
     def recon_now(self):
         """Inventory accounts = Σ round2(bin) per account; WIP = Σ round2(cost_material); rounding = exact identity."""
         bal = self.balances()
-        inv = {acc: F(0) for acc in self.control_accounts()[0]} if self.rev >= 4 else {}   # rev4: the same union
+        inv = {acc: F(0) for acc in sorted(self.control_accounts()[0])} if self.rev >= 4 else {}   # rev4: the same union
         for key, b in self.bins.items():
             inv[self.acct(key)] = inv.get(self.acct(key), F(0)) + rnd(b[1], 2)
         diffs = {acc: bal.get(acc, F(0)) - v for acc, v in inv.items()}
@@ -1057,7 +1064,7 @@ class P2Ledger:
     def recon_asof_rev1(self, asof):
         """rev1: account at a date = opening at cutover + Σ gl_amount of post-cutover rows dated <= asof (ت6ج)."""
         bal = self.balances(asof)
-        out = {acc: F(0) for acc in self.control_accounts()[0]} if self.rev >= 4 else {}   # rev4: the same union
+        out = {acc: F(0) for acc in sorted(self.control_accounts()[0])} if self.rev >= 4 else {}   # rev4: the same union
         cdate, cseq = self.cutover
         for key in self.bins:
             acc = self.acct(key)
