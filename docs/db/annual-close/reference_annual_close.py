@@ -21,12 +21,11 @@ import hashlib
 import json
 
 D = dt.date
-CHECKS = 0
+CHECKS = [0]
 
 
 def check(cond: bool, label: str) -> None:
-    global CHECKS
-    CHECKS += 1
+    CHECKS[0] += 1
     if not cond:
         raise SystemExit(f"FAIL: {label}")
     print(f"  ok  {label}")
@@ -173,7 +172,7 @@ class Org:
 
     # --- the general annual close (design §3, §4) ---------------------------------------------
     def readiness(self, fy: int, subledgers: "Subledgers") -> list[str]:
-        fs, fe = self.fy_bounds(fy)
+        _, fe = self.fy_bounds(fy)
         blockers = []
         if any(self.periods.get((fy, m)) is None for m in range(1, 13)):
             blockers.append("PERIODS_MISSING")
@@ -313,21 +312,34 @@ def main() -> None:
     except Refused as e:
         check(str(e) == "OPENING_ALREADY_POSTED", "O1 a second go-live opening entry is refused (OPENING_ALREADY_POSTED)")
 
-    org.post(D(2027, 2, 1), {"1310": 3_000_000, "2100": -3_000_000}); sub.bins["RM"] = 3_000_000; sub.ap["SI-1"] = 3_000_000
-    org.post(D(2027, 12, 20), {"1310": 200_000, "2150": -200_000}); sub.bins["RM"] += 200_000; sub.grni["GRN-9"] = 200_000
-    org.post(D(2027, 3, 1), {"1330": 2_400_000, "1310": -2_400_000}); sub.bins["RM"] -= 2_400_000
+    org.post(D(2027, 2, 1), {"1310": 3_000_000, "2100": -3_000_000})
+    sub.bins["RM"] = 3_000_000
+    sub.ap["SI-1"] = 3_000_000
+    org.post(D(2027, 12, 20), {"1310": 200_000, "2150": -200_000})
+    sub.bins["RM"] += 200_000
+    sub.grni["GRN-9"] = 200_000
+    org.post(D(2027, 3, 1), {"1330": 2_400_000, "1310": -2_400_000})
+    sub.bins["RM"] -= 2_400_000
     org.post(D(2027, 3, 31), {"1330": 900_000, "5250": -900_000})
-    org.post(D(2027, 4, 30), {"1320": 2_700_000, "1330": -2_700_000}); sub.bins["FG"] = 2_700_000
+    org.post(D(2027, 4, 30), {"1320": 2_700_000, "1330": -2_700_000})
+    sub.bins["FG"] = 2_700_000
     sub.wip[("MO-1", "S2", "material")] = {"units": 400, "eu": 400, "cost": 400_000}
     sub.wip[("MO-1", "S2", "conversion")] = {"units": 400, "eu": 200, "cost": 200_000}
-    org.post(D(2027, 6, 1), {"1200": 5_000_000, "4100": -5_000_000}); sub.ar["INV-1"] = 5_000_000
-    org.post(D(2027, 6, 1), {"5100": 2_250_000, "1320": -2_250_000}); sub.bins["FG"] -= 2_250_000
+    org.post(D(2027, 6, 1), {"1200": 5_000_000, "4100": -5_000_000})
+    sub.ar["INV-1"] = 5_000_000
+    org.post(D(2027, 6, 1), {"5100": 2_250_000, "1320": -2_250_000})
+    sub.bins["FG"] -= 2_250_000
     org.post(D(2027, 7, 1), {"5200": 1_200_000, "1100": -1_200_000})
-    org.post(D(2027, 8, 1), {"1100": 3_500_000, "1200": -3_500_000}); sub.ar["INV-1"] -= 3_500_000
-    org.post(D(2027, 9, 1), {"2100": 2_000_000, "1100": -2_000_000}); sub.ap["SI-1"] -= 2_000_000
-    org.post(D(2027, 10, 1), {"5300": 30_000, "2100": -30_000}); sub.ap["SI-2"] = 30_000
-    org.post(D(2027, 12, 31), {"5400": 15_000, "1310": -15_000}); sub.bins["RM"] -= 15_000
-    org.post(D(2027, 11, 5), {ROUND: 3, "1310": -3}); sub.bins["RM"] -= 3
+    org.post(D(2027, 8, 1), {"1100": 3_500_000, "1200": -3_500_000})
+    sub.ar["INV-1"] -= 3_500_000
+    org.post(D(2027, 9, 1), {"2100": 2_000_000, "1100": -2_000_000})
+    sub.ap["SI-1"] -= 2_000_000
+    org.post(D(2027, 10, 1), {"5300": 30_000, "2100": -30_000})
+    sub.ap["SI-2"] = 30_000
+    org.post(D(2027, 12, 31), {"5400": 15_000, "1310": -15_000})
+    sub.bins["RM"] -= 15_000
+    org.post(D(2027, 11, 5), {ROUND: 3, "1310": -3})
+    sub.bins["RM"] -= 3
 
     pnl27 = org.pnl_net(2027)
     check(pnl27 == -2_404_997, f"P&L 2027 before close = credit {sar(-pnl27)} (net income)")
@@ -448,7 +460,9 @@ def main() -> None:
     check(org.balance("1330", D(2028, 1, 31)) == mat_end + conv_end, "W4 WIP GL = Σ ending WIP after January 2028")
 
     # GRNI settled in 2028 at a different price
-    org.post(D(2028, 1, 12), {"2150": 200_000, "5450": 5_000, "2100": -205_000}); sub.grni["GRN-9"] = 0; sub.ap["SI-3"] = 205_000
+    org.post(D(2028, 1, 12), {"2150": 200_000, "5450": 5_000, "2100": -205_000})
+    sub.grni["GRN-9"] = 0
+    sub.ap["SI-3"] = 205_000
     check(org.balance("2150", D(2028, 1, 31)) == 0, "P1 GRNI of the 2027 receipt cleared in 2028, price difference 50.00 in 2028 P&L")
 
     # an entry dated 2027 is refused now (permanently closed)
@@ -458,11 +472,14 @@ def main() -> None:
     except Refused as e:
         check(str(e) == "PERIOD_CLOSED", "H1 any entry dated in 2027 is refused after the final close")
 
-    org.post(D(2028, 5, 1), {"1200": 6_000_000, "4100": -6_000_000}); sub.ar["INV-2"] = 6_000_000
-    org.post(D(2028, 5, 1), {"5100": 2_900_000, "1320": -2_900_000}); sub.bins["FG"] -= 2_900_000
+    org.post(D(2028, 5, 1), {"1200": 6_000_000, "4100": -6_000_000})
+    sub.ar["INV-2"] = 6_000_000
+    org.post(D(2028, 5, 1), {"5100": 2_900_000, "1320": -2_900_000})
+    sub.bins["FG"] -= 2_900_000
     org.post(D(2028, 6, 1), {"5200": 1_500_000, "1100": -1_500_000})
     org.post(D(2028, 7, 1), {"2200": 50_000, "1100": -50_000})
-    org.post(D(2028, 8, 3), {"1310": -2, ROUND: 2}); sub.bins["RM"] -= 2
+    org.post(D(2028, 8, 3), {"1310": -2, ROUND: 2})
+    sub.bins["RM"] -= 2
 
     # rounding: prior years are not recomputed
     check(org.balance(ROUND, D(2027, 12, 31)) == 0, "M2 rounding account balance at 2027-12-31 is zero (closed)")
@@ -506,7 +523,7 @@ def main() -> None:
     except Refused as e:
         check(str(e) == "YEAR_REOPEN_ONLY_PRELIM", "F4 2027 still cannot be reopened")
 
-    print(f"\nALL CHECKS PASSED ({CHECKS} checks)")
+    print(f"\nALL CHECKS PASSED ({CHECKS[0]} checks)")
 
 
 if __name__ == "__main__":
