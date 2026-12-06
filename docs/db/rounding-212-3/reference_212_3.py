@@ -661,6 +661,7 @@ class P2Ledger:
         self.cutover = None     # (date, seq)
         self.seq = 0
         self.opening = {}       # account -> opening balance at cutover
+        self.hist_accounts = set()    # accounts with history at cutover (rev2: these must have an opening)
         self.round_c = (F(0), F(0))   # rounding account and its identity at cutover
 
     # -- helpers ------------------------------------------------------------------------------------------------------
@@ -710,13 +711,20 @@ class P2Ledger:
             return self._guard_date(date)
         inv = {}
         exact = F(0)
+        full = F(0)
         for key, qty, amount in lines:
             svd = rnd(amount, 4)
             self._bin(key)[0] += qty
             _, g = self._move(key, date, svd, "receipt", doc)
             inv[self.acct(key)] = inv.get(self.acct(key), F(0)) + g
             exact += svd
-        ctr = -(exact if self.rev == 0 else rnd(exact, 2))     # rev0: the 4 dp amount; rev1: the document total at 2 dp
+            full += amount
+        if self.rev == 0:
+            ctr = -exact                  # rev0: the 4 dp amount
+        elif self.rev == 1:
+            ctr = -rnd(exact, 2)          # rev1: the 4 dp total rounded again to 2 dp (double rounding)
+        else:
+            ctr = -rnd(full, 2)           # rev2: the document's exact amount (qty x price) rounded once to 2 dp
         self.docs.append((ctr, exact))
         self._entry(date, [(a, v) for a, v in inv.items()] + [(counter, ctr)], doc)
         return "OK"
@@ -755,22 +763,45 @@ class P2Ledger:
         return "OK"
 
     # -- history and cutover ------------------------------------------------------------------------------------------
-    def hist_p0_receipt(self, key, qty, amount, date):
+    def hist_p0_receipt(self, key, qty, amount, date, journal=None):
+        """journal: the amount the old writer posted for this row (default: the document at 2 dp)."""
         b = self._bin(key)
         b[0] += qty
         b[1] = rnd(b[1] + amount, 4)
-        self._row(key, date, rnd(amount, 4), "receipt", hist=True)
+        r = self._row(key, date, rnd(amount, 4), "receipt", hist=True)
+        r["hj"] = rnd(amount, 2) if journal is None else journal
 
     def hist_p0_issue(self, key, qty, wkey, date):
         b = self._bin(key)
         exact = qty * b[1] / b[0]
         b[0] -= qty
         b[1] = rnd(b[1] - exact, 4)
-        self._row(key, date, rnd(-exact, 4), "issue", hist=True)
+        r = self._row(key, date, rnd(-exact, 4), "issue", hist=True)
+        r["hj"] = None                                                   # M192 today: no journal entry
         self.cm[wkey] = self.cm.get(wkey, F(0)) + rnd(exact, 6)        # 192/207 today: 6 dp into the WIP log
 
-    def do_cutover(self, date, hist_gl):
-        """hist_gl: {account: balance} of the journal before cutover (lines dated before the cutover date)."""
+    def cutover_report(self, hist_gl):
+        """rev2 ت8(ب): per account, the journal before cutover minus what the historical rows explain (journalised rows at
+        their posted amounts). Unjournalised issues, bin drift and rounding are named items; the rest is unexplained."""
+        explained = {}
+        for r in self.rows:
+            if r["hist"] and r.get("hj") is not None:
+                acc = self.acct(r["key"])
+                explained[acc] = explained.get(acc, F(0)) + r["hj"]
+        accounts = set(hist_gl) | set(explained)
+        return {acc: hist_gl.get(acc, F(0)) - explained.get(acc, F(0)) for acc in accounts}
+
+    def do_cutover(self, date, hist_gl, classified=None):
+        """hist_gl: {account: balance} of the journal before cutover (lines dated before the cutover date).
+        classified (rev2): {account: (amount, counter account)} approved by the owner for an unexplained difference."""
+        classified = classified or {}
+        unexplained = {}
+        if self.rev >= 2:
+            rep_ = self.cutover_report(hist_gl)
+            unexplained = {a: v for a, v in rep_.items() if v != 0}
+            for acc, v in unexplained.items():
+                if acc not in classified or classified[acc][0] != v:
+                    return "CUTOVER_UNEXPLAINED_DIFFERENCE"            # nothing written: no row, no line, no state
         for acc, bal in hist_gl.items():
             self.lines.append((0, date - 1, acc, bal, "history"))
         out = {"alignment": {}}
@@ -786,14 +817,27 @@ class P2Ledger:
         target["WIP"] = sum((rnd(v, 2) for v in self.cm.values()), F(0))
         cur = self.balances(date - 1)
         lines = [(acc, target[acc] - cur.get(acc, F(0))) for acc in target]
+        for acc, (amt, counter) in classified.items():
+            if acc in unexplained:
+                lines.append((counter, amt))     # the owner's classified difference, on its own line and account
         out["entry"] = self._entry(date, lines, "cutover")
         out["opening"] = target
-        self.opening = target
+        self.opening = dict(target)
+        self.hist_accounts = {self.acct(r["key"]) for r in self.rows if r["hist"]} | set(hist_gl)
         self.cutover = (date, self.seq)
         self.round_c = (self.balances().get("ROUND", F(0)),
                         -sum((rnd(b[1], 2) - b[1] for b in self.bins.values()), F(0))
                         - sum((rnd(v, 2) - v for v in self.cm.values()), F(0)))
         return out
+
+    def close_year(self, date, account="ROUND", equity="RETAINED_EARNINGS"):
+        """Year-end closing of a P&L account into retained earnings; the entry is flagged so the identity can set it apart."""
+        bal = self.balances(date).get(account, F(0))
+        if bal:
+            self.entries += 1
+            self.lines.append((self.entries, date, account, -bal, "year_close"))
+            self.lines.append((self.entries, date, equity, bal, "year_close"))
+        return bal
 
     # -- reading ------------------------------------------------------------------------------------------------------
     def balances(self, asof=None):
@@ -823,10 +867,13 @@ class P2Ledger:
         expected_round = (-sum((rnd(b[1], 2) - b[1] for b in self.bins.values()), F(0))
                           - sum((rnd(v, 2) - v for v in self.cm.values()), F(0))
                           - sum((c + x for c, x in self.docs), F(0)))
+        rnd_bal = bal.get("ROUND", F(0))
+        if self.rev >= 2:   # rev2: closing entries are set apart; the identity is about rounding activity, not closings
+            rnd_bal -= sum((a for _, _, acc, a, src in self.lines if acc == "ROUND" and src == "year_close"), F(0))
         if self.cutover is None:
-            diffs["ROUND"] = bal.get("ROUND", F(0)) - expected_round
+            diffs["ROUND"] = rnd_bal - expected_round
         else:   # after cutover the identity runs from the cutover state (documents before it are history)
-            diffs["ROUND"] = (bal.get("ROUND", F(0)) - self.round_c[0]) - (expected_round - self.round_c[1])
+            diffs["ROUND"] = (rnd_bal - self.round_c[0]) - (expected_round - self.round_c[1])
         return diffs, expected_round
 
     def recon_asof_rev0(self, asof):
@@ -849,8 +896,16 @@ class P2Ledger:
             out[acc] = out.get(acc, F(0)) + post
         res = {}
         for acc, post in out.items():
-            opening = self.opening[acc] if asof >= cdate else None
-            res[acc] = None if opening is None else bal.get(acc, F(0)) - (opening + post)
+            if asof < cdate:
+                res[acc] = None
+            elif acc in self.opening:
+                res[acc] = bal.get(acc, F(0)) - (self.opening[acc] + post)
+            elif self.rev < 2:
+                res[acc] = bal.get(acc, F(0)) - (self.opening[acc] + post)          # rev1: KeyError, no rule
+            elif acc in self.hist_accounts:
+                res[acc] = "CUTOVER_OPENING_MISSING"     # an account with history but no opening: an error, never zero
+            else:
+                res[acc] = bal.get(acc, F(0)) - post     # created after cutover: its opening is zero by definition
         return res
 
 
@@ -970,13 +1025,13 @@ check("P2: historical rows unchanged (values, dates, order); only new rows were 
       [dict(r) for r in led.rows[:len(hist_snapshot)]] == hist_snapshot)
 
 # ---- rev1 stress: non-halala documents, multi-line documents, repeated returns -------------------------------------------
-print("\n== 10. Rev1 stress: 200 seeds, 4 dp document amounts, multi-line documents, repeated partial returns")
+print("\n== 10. Rev1 stress: 200 seeds, 4 dp document amounts, multi-line documents, repeated partial returns (run under the revision-2 rules)")
 worst_round = F(0)
 bad = []
 nret = 0
 for seed in range(1, 201):
     rng = random.Random(seed)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
-    pled = P2Ledger(1, inv_account=lambda k: "INV-B" if k[0] == "Z" else "INV-A")
+    pled = P2Ledger(2, inv_account=lambda k: "INV-B" if k[0] == "Z" else "INV-A")
     keys = [(p, w) for p in "XYZ" for w in ("W1", "W2")]
     qty = {k: F(0) for k in keys}
     open_issues = []
@@ -1019,8 +1074,125 @@ print(f"  returns applied: {nret:,}; worst |rounding account| {f4(worst_round)} 
 check("rev1 stress: after every movement — inventory per account, WIP and the rounding identity all exactly zero; every line "
       "2 dp; every entry balanced; every fully returned issue restored exactly", not bad, str(bad[:3]))
 
+# ======================================================================================================================
+# REVISION 2 (owner review 2 of #348, 2026-12-06). Each case runs with the rev1 rules (expected to fail) and rev2 (to pass).
+#   R2-1  cutover with an unexplained difference (stock 100, journal 99): refused with no effect (acceptance test 15).
+#   R2-2  receipt 0.8 x 1.2562: no double rounding (counter 1.00, inventory 1.01, rounding credit 0.01).
+#   R2-3  year-end closing of the rounding account, next year, identity still zero; the closing entry set apart.
+#   R2-4  an inventory account created after cutover vs a historical account whose opening is missing.
+# ======================================================================================================================
+def snapshot(led):
+    return (len(led.rows), len(led.lines), led.entries, led.cutover, {k: list(v) for k, v in led.bins.items()}, dict(led.cm))
+
+
+print("\n== 11. Review 2, R2-1: stock 100.00, journal 99.00, no named reason")
+for rev in (1, 2):
+    led = P2Ledger(rev)
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)            # posted then at 100.00
+    before = snapshot(led)
+    res = led.do_cutover(20261201, {"INV": F(99)})               # someone took 1.00 off the account by hand
+    after = snapshot(led)
+    tag = "before (rev1)" if rev == 1 else "after (rev2) "
+    if rev == 1:
+        print(f"  {tag}: cutover accepted; entry " + ", ".join(f"{a} {f2(v)}" for a, v in res["entry"])
+              + " (the 1.00 lands in the rounding account)")
+        check("R2-1 before: the unexplained 1.00 is absorbed into the rounding account (the failure the owner named)",
+              isinstance(res, dict) and dict(res["entry"]).get("ROUND") == F(-1))
+    else:
+        print(f"  {tag}: {res}; report {({a: f2(v) for a, v in led.cutover_report({'INV': F(99)}).items()})}; state unchanged: {before == after}")
+        check("R2-1 after (acceptance 15): refused CUTOVER_UNEXPLAINED_DIFFERENCE with no row, no line, no state",
+              res == "CUTOVER_UNEXPLAINED_DIFFERENCE" and before == after and led.cutover is None and not led.lines)
+        res2 = led.do_cutover(20261201, {"INV": F(99)}, classified={"INV": (F(-1), "INVENTORY_DIFFERENCE_APPROVED")})
+        print("  after (rev2) with the owner's classification (-1.00 to an approved account): entry "
+              + ", ".join(f"{a} {f2(v)}" for a, v in res2["entry"]))
+        check("R2-1 after: with an explicit classification the cutover posts the 1.00 on its own line, rounding untouched",
+              {a: v for a, v in res2["entry"] if v} == {"INV": F(1), "INVENTORY_DIFFERENCE_APPROVED": F(-1)}
+              and led.entries_balanced())
+        led3 = P2Ledger(2)
+        led3.hist_p0_receipt("M", F(100), F(100), 20261105)
+        res3 = led3.do_cutover(20261201, {"INV": F(99)}, classified={"INV": (F("-0.99"), "INVENTORY_DIFFERENCE_APPROVED")})
+        check("R2-1 after: a classification of a different amount (0.99) is refused too", res3 == "CUTOVER_UNEXPLAINED_DIFFERENCE")
+
+print("\n== 12. Review 2, R2-2: receipt 0.8 x 1.2562 = 1.00496")
+for rev in (1, 2):
+    led = P2Ledger(rev)
+    led.receipt_doc(1, "R", [("M", F(8, 10), F(8, 10) * F("1.2562"))])
+    ls = dict(lines_of(led, "R"))
+    diffs, exp_r = led.recon_now()
+    tag = "before (rev1)" if rev == 1 else "after (rev2) "
+    print(f"  {tag}: SLE {f4(led.rows[0]['svd'])}; " + ", ".join(f"{a} {f2(v)}" for a, v in ls.items())
+          + f"; reconciliation {({k: f4(v) for k, v in diffs.items()})}")
+    if rev == 1:
+        check("R2-2 before: the counter is the 4 dp value rounded again (1.0050 -> 1.01): double rounding",
+              ls.get("GRNI") == F("-1.01") and "ROUND" not in ls)
+    else:
+        check("R2-2 after: counter 1.00 (1.00496 rounded once), inventory 1.01, rounding credit 0.01; identity zero",
+              ls == {"INV": F("1.01"), "GRNI": F("-1.00"), "ROUND": F("-0.01")} and all(v == 0 for v in diffs.values()))
+
+print("\n== 13. Review 2, R2-3: year-end closing of the rounding account, then the next year")
+for rev in (1, 2):
+    led = P2Ledger(rev)
+    for n in range(3):
+        led.receipt_doc(20261201 + n, f"R{n}", [("M", F(8, 10), F(8, 10) * F("1.2562"))])
+    led.issue("I1", "M", F(1, 3), "MO1", 20261215)
+    y1, _ = led.recon_now()
+    closed = led.close_year(20261231)
+    y1c, _ = led.recon_now()
+    for n in range(3):
+        led.receipt_doc(20270102 + n, f"S{n}", [("M", F(7, 10), F(7, 10) * F("1.4393"))])
+    led.issue("I2", "M", F(1, 2), "MO2", 20270110)
+    y2, _ = led.recon_now()
+    bal = led.balances()
+    tag = "before (rev1)" if rev == 1 else "after (rev2) "
+    print(f"  {tag}: 2026 rounding {f2(closed)} closed to retained earnings; identity before close "
+          f"{f4(y1['ROUND'])}, after close {f4(y1c['ROUND'])}, 2027 {f4(y2['ROUND'])}; "
+          f"rounding balance 2027 {f2(bal.get('ROUND', F(0)))}; inventory/WIP diffs {f4(y2['INV'])}/{f4(y2['WIP'])}")
+    if rev == 1:
+        check("R2-3 before: after closing, the identity is off by exactly the closed amount", y1c["ROUND"] == -closed and closed != 0)
+    else:
+        check("R2-3 after: identity zero before closing, after closing and through 2027; inventory and WIP unaffected",
+              y1["ROUND"] == 0 and y1c["ROUND"] == 0 and y2["ROUND"] == 0 and y2["INV"] == 0 and y2["WIP"] == 0)
+        check("R2-3 after: the 2027 rounding balance is only 2027 activity; the closing entry is set apart, flagged",
+              bal.get("ROUND", F(0)) == sum((a for _, d, acc, a, src in led.lines if acc == "ROUND" and d > 20261231), F(0))
+              and bal.get("RETAINED_EARNINGS") == closed and led.entries_balanced())
+
+print("\n== 14. Review 2, R2-4: an account created after cutover vs a historical account whose opening is missing")
+def acct(k):
+    return {"M": "INV-RM", "N": "INV-NEW"}.get(k, "INV-OLD")
+
+
+for rev in (1, 2):
+    led = P2Ledger(rev, inv_account=acct)
+    led.hist_p0_receipt("M", F(10), F(100), 20261105)
+    led.hist_p0_receipt("O", F(5), F(50), 20261106)
+    res = led.do_cutover(20261201, {"INV-RM": F(100), "INV-OLD": F(50)})
+    led.receipt_doc(20261205, "RN", [("N", F(2), F("20.00"))])  # INV-NEW: first used after cutover
+    tag = "before (rev1)" if rev == 1 else "after (rev2) "
+    if rev == 1:
+        try:
+            r = led.recon_asof_rev1(20261210)
+        except KeyError as e:
+            r = f"KeyError {e}"
+        print(f"  {tag} new account only: {r}")
+        check("R2-4 before: no rule for an account created after cutover; the reconciliation breaks on it",
+              r == "KeyError 'INV-NEW'")
+        led.opening["INV-NEW"] = F(0)
+        del led.opening["INV-OLD"]                               # simulate an opening that was never recorded
+        alt = {a: (bal - led.opening.get(a, F(0))) for a, bal in led.balances(20261210).items() if a.startswith("INV")}
+        print(f"  {tag} missing historical opening, read as zero: INV-OLD shows {f2(alt['INV-OLD'])} "
+              "as an ordinary difference, indistinguishable from a real one")
+        check("R2-4 before: a missing historical opening read as zero shows its whole history (50.00) as a plain difference",
+              alt["INV-OLD"] == F(50))
+        continue
+    del led.opening["INV-OLD"]                                   # simulate an opening that was never recorded
+    r = led.recon_asof_rev1(20261210)
+    print(f"  {tag}: " + ", ".join(f"{a} {v if isinstance(v, str) else f2(v)}" for a, v in r.items()))
+    check("R2-4 after: INV-NEW reconciles at zero with opening 0 (no history); INV-OLD is reported "
+          "CUTOVER_OPENING_MISSING, never treated as zero; INV-RM zero",
+          r == {"INV-RM": 0, "INV-OLD": "CUTOVER_OPENING_MISSING", "INV-NEW": 0})
+
 print()
 if FAILS:
     print("FAILED:", FAILS)
     sys.exit(1)
-print("ALL CHECKS PASSED (revision 1)")
+print("ALL CHECKS PASSED (revision 2)")
