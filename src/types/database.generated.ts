@@ -11289,6 +11289,15 @@ export type Database = {
         Args: { p_payload: Json }
         Returns: Json
       }
+      rpc_decide_late_qty_reconciliation_213: {
+        Args: {
+          p_action: string
+          p_org_id: string
+          p_reason: string
+          p_reconciliation_id: string
+        }
+        Returns: Json
+      }
       rpc_decide_stage_move_209: {
         Args: {
           p_action: string
@@ -11389,6 +11398,10 @@ export type Database = {
       }
       rpc_ignore_uom_backfill_issue: {
         Args: { p_issue_id: string; p_note?: string; p_org_id: string }
+        Returns: Json
+      }
+      rpc_list_closed_order_late_effects_213: {
+        Args: { p_org_id: string; p_status?: string }
         Returns: Json
       }
       rpc_list_material_issue_orders: {
@@ -11538,6 +11551,15 @@ export type Database = {
         }
         Returns: Json
       }
+      rpc_record_late_qty_reconciliation_213: {
+        Args: {
+          p_idempotency_key: string
+          p_org_id: string
+          p_reason: string
+          p_record_id: string
+        }
+        Returns: Json
+      }
       rpc_record_production_206: {
         Args: {
           p_executed_from: string
@@ -11583,6 +11605,23 @@ export type Database = {
           p_note: string
           p_org_id: string
           p_period_start: string
+          p_to_stage_id: string
+          p_units: number
+        }
+        Returns: Json
+      }
+      rpc_record_stage_move_213: {
+        Args: {
+          p_from_stage_id: string
+          p_idempotency_key: string
+          p_kind: string
+          p_mo_id: string
+          p_moved_on: string
+          p_note: string
+          p_org_id: string
+          p_period_start: string
+          p_similar_confirmation: string
+          p_source_ref: string
           p_to_stage_id: string
           p_units: number
         }
