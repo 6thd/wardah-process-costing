@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reference model for the general annual fiscal close design (docs/db/ANNUAL_FISCAL_CLOSE_DESIGN.md).
 
-Revision 3 (owner review 2 of #350, 2026-12-06: the two integration points with M214; revision 2 =
-owner review 1). Design only: no SQL, no database. The model
+Revision 4 (owner review 3 of #350, 2026-12-06: the rounding-year controls aligned with #349 Y8/Y9;
+revision 3 = review 2, the two integration points with M214; revision 2 = review 1). Design only: no SQL, no database. The model
 implements the contract of the design and prints every number the acceptance tests in §13 expect.
 Every refusal is proven RED -> GREEN: the refused call leaves the whole state unchanged (entries,
 periods, events, rounding events), then the cause is removed and the same call succeeds.
@@ -27,6 +27,12 @@ Scenarios:
      H4 q7: the preliminary-close approver needs the explicit rounding close key even when the
         rounding year was already closed before; no bypass by organization or super admin
      Every H refusal is RED with the revision-2 rule reproduced first, then RED/GREEN under rev 3.
+  I  the M214 rounding-year controls of #349 Y8/Y9, which revisions 1-3 of this model left out:
+     I1 close refused before an earlier year with rounding movements, even netting to zero
+     I2 year reopen refused (whole transaction rolled back) when the next rounding year is closed
+     I3 close refused when a period of the year is missing
+     I4 close refused when a period is permanently_closed, even at a zero balance
+     Each is RED with the revision-3 rule reproduced first, then RED/GREEN under revision 4.
 
 Amounts are integer halalas (1 SAR = 100). Run: python3 docs/db/annual-close/reference_annual_close.py
 """
@@ -112,7 +118,7 @@ class Org:
         self._tx = 0
         self.cur_tx: int | None = None
         self.annual_engine = True   # False = M214 alone, before the annual engine exists (H1)
-        self.rev = 3                # 2 reproduces the revision-2 integration rules for the RED proofs
+        self.rev = 4                # 2 / 3 reproduce the earlier rules for the RED proofs
         self.admins: set[str] = set()  # organization / super admins: never a substitute for an explicit key
 
     # --- transactions: a refusal leaves the whole state unchanged ---------------------------------
@@ -283,7 +289,9 @@ class Org:
                 return            # the engine reuses the earlier close; M214 itself refuses a second close
             raise Refused("ROUNDING_YEAR_ALREADY_CLOSED")
         self.need(actor, "accounting.rounding_year.close")
-        if any(self.period_status(d) == "open" for d in self._year_dates(fy)):
+        if self.rev >= 4:
+            self._rounding_close_checks_y8_y9(fy)
+        elif any(self.period_status(d) == "open" for d in self._year_dates(fy)):
             raise Refused("ROUNDING_YEAR_PERIODS_OPEN")
         if self.balance(ROUND, fs - dt.timedelta(days=1)) != 0:
             raise Refused("ROUNDING_PRIOR_YEAR_BALANCE_NONZERO")
@@ -299,17 +307,38 @@ class Org:
             if from_engine:
                 return
             raise Refused("ROUNDING_YEAR_NOT_CLOSED")
-        self.need(actor, "accounting.rounding_year.reopen")
         if self.annual_engine and self.rev >= 3 and self.year_state(fy) in ("prelim_close", "final_close"):
-            # review 2, point 1: allowed only inside the year-reopen transaction, proven by the year-close
-            # registry (a `reopen` event of this year in this transaction), never by a flag or a GUC
+            # the gate hook runs first (#349 §4.4 (8)). Review 2, point 1: allowed only inside the year-reopen
+            # transaction, proven by the year-close registry (a `reopen` event of this year in this
+            # transaction), never by a flag or a GUC
             if not any(e["fy"] == fy and e["kind"] == "reopen" and e["tx"] == self.cur_tx for e in self.events):
                 raise Refused("ROUNDING_YEAR_REOPEN_REQUIRES_YEAR_REOPEN")
+        self.need(actor, "accounting.rounding_year.reopen")
+        if self.rev >= 4:
+            # #349 §4.4 (6): newest first; never a year with a permanently closed month
+            if self.round_state(fy + 1) == "close":
+                raise Refused("ROUNDING_NEXT_YEAR_CLOSED")
+            if "permanently_closed" in [self.periods.get((fy, i)) for i in range(1, 13)]:
+                raise Refused("ROUNDING_YEAR_PERIOD_PERMANENT")
         last = [e for e in self.round_events if e["fy"] == fy][-1]
         ev = {"fy": fy, "kind": "reopen", "cycle": last["cycle"], "amount": -last["amount"], "tx": self.cur_tx,
               "entry_ids": [], "lines": {a: -v for a, v in last["lines"].items()}}
         self.round_events.append(ev)
         self.post_registered(self.round_events, ev, "ROUNDING_YEAR_REOPEN")
+
+    def _rounding_close_checks_y8_y9(self, fy: int) -> None:
+        """#349 §4.4 (3) and (4), tests Y8/Y9: sequence, zero opening, every period defined and closed."""
+        fs, _ = self.fy_bounds(fy)
+        moved = {self.fy_of(e["date"]) for e in self.entries if ROUND in e["lines"] and e["date"] < fs}
+        if any(self.round_state(y) != "close" for y in moved):
+            raise Refused("ROUNDING_PRIOR_YEAR_NOT_CLOSED")   # movements count, even when they net to zero
+        sts = [self.periods.get((fy, i)) for i in range(1, 13)]
+        if None in sts:
+            raise Refused("ROUNDING_YEAR_PERIODS_MISSING")
+        if "open" in sts:
+            raise Refused("ROUNDING_YEAR_PERIODS_OPEN")
+        if "permanently_closed" in sts:
+            raise Refused("ROUNDING_YEAR_PERIOD_PERMANENT")  # checked before the amount: a zero close writes no entry
 
     def _year_dates(self, fy: int) -> list[dt.date]:
         fs, _ = self.fy_bounds(fy)
@@ -983,6 +1012,109 @@ def scenario_h() -> None:
         h4_q7_key(name, amt)
 
 
+# --- I: the rounding-year controls of #349 Y8/Y9 (owner review 3) ----------------------------------------
+def two_year_rounding_org(rev: int) -> Org:
+    """2027: rounding +0.01 and -0.01 (nets to zero); 2028: rounding 0.02. All months of both years closed."""
+    org = simple_org()
+    org.rev = rev
+    org.grant("rnd1", "accounting.rounding_year.close", "accounting.rounding_year.reopen")
+    for fy in (2027, 2028):
+        org.generate_periods(fy)
+        org.post(D(fy, 6, 1), {"1100": 10_000, "4100": -10_000})
+    org.post(D(2027, 7, 1), {ROUND: 1, "1100": -1})
+    org.post(D(2027, 8, 1), {ROUND: -1, "1100": 1})
+    org.post(D(2028, 7, 1), {ROUND: 2, "1100": -2})
+    close_all(org, 2027)
+    close_all(org, 2028)
+    return org
+
+
+def i1_prior_year_sequence() -> None:
+    old = two_year_rounding_org(3)
+    old.rounding_close(2028, "rnd1")
+    check(old.round_state(2028) == "close" and old.round_state(2027) == "open",
+          "RED   I1 revision 3 closed 2028 while 2027 (movements netting to zero) was still open")
+    org = two_year_rounding_org(4)
+    expect_refused(org, lambda: org.rounding_close(2028, "rnd1"), "ROUNDING_PRIOR_YEAR_NOT_CLOSED",
+                   "I1 close 2028 before 2027, whose rounding movements net to zero")
+    org.rounding_close(2027, "rnd1")
+    check(org.round_events[-1]["amount"] == 0 and not org.round_events[-1]["entry_ids"],
+          "GREEN I1 2027 closes first: amount 0.00, event without entry")
+    org.rounding_close(2028, "rnd1")
+    check(org.round_state(2028) == "close" and org.round_events[-1]["amount"] == 2,
+          "GREEN I1 then 2028 closes with its own 0.02")
+
+
+def i2_year_reopen_next_rounding_closed() -> None:
+    old = two_year_rounding_org(3)
+    old.preliminary_close(2027, "acc1", "ctl1")
+    old.rounding_close(2028, "rnd1")
+    old.reopen(2027, "cfo1")
+    check(old.year_state(2027) == "reopen" and old.round_state(2027) == "reopen" and old.round_state(2028) == "close",
+          "RED   I2 revision 3 reopened 2027 and its rounding year under a closed 2028 rounding year")
+    org = two_year_rounding_org(4)
+    org.preliminary_close(2027, "acc1", "ctl1")
+    org.rounding_close(2028, "rnd1")
+    n_ev, n_entries = len(org.events), len(org.entries)
+    expect_refused(org, lambda: org.reopen(2027, "cfo1"), "ROUNDING_NEXT_YEAR_CLOSED",
+                   "I2 year reopen of 2027 while the 2028 rounding year is closed (whole transaction)")
+    check(org.year_state(2027) == "prelim_close" and len(org.events) == n_ev and len(org.entries) == n_entries,
+          "I2 rollback: no year reopen event, no reversing entry, 2027 still preliminarily closed")
+    alone = two_year_rounding_org(4)
+    alone.annual_engine = False
+    alone.rounding_close(2027, "rnd1")
+    alone.rounding_close(2028, "rnd1")
+    expect_refused(alone, lambda: alone.rounding_reopen(2027, "rnd1"), "ROUNDING_NEXT_YEAR_CLOSED",
+                   "I2 M214 alone: direct rounding reopen of 2027 while 2028 is closed")
+    org.rounding_reopen(2028, "rnd1")
+    org.reopen(2027, "cfo1")
+    check(org.year_state(2027) == "reopen" and org.round_state(2027) == "reopen",
+          "GREEN I2 after reopening the 2028 rounding year (newest first), the 2027 year reopens")
+
+
+def i3_period_missing() -> None:
+    old = two_year_rounding_org(3)
+    del old.periods[(2027, 5)]
+    old.rounding_close(2027, "rnd1")
+    check(old.round_state(2027) == "close", "RED   I3 revision 3 closed 2027 with May 2027 missing")
+    org = two_year_rounding_org(4)
+    del org.periods[(2027, 5)]
+    expect_refused(org, lambda: org.rounding_close(2027, "rnd1"), "ROUNDING_YEAR_PERIODS_MISSING",
+                   "I3 close with a missing period")
+    org.generate_periods(2027)
+    org.set_period_status(2027, 5, "closed", "acc1")
+    org.rounding_close(2027, "rnd1")
+    check(org.round_state(2027) == "close", "GREEN I3 closes once the period exists and is closed")
+
+
+def i4_period_permanent(name: str, amt: int) -> None:
+    def build(rev: int) -> Org:
+        org = rounding_org(amt)
+        org.rev = rev
+        org.periods[(2027, 3)] = "permanently_closed"   # legacy month, as found on an environment (#350 §3.8)
+        return org
+    old = build(3)
+    old.rounding_close(2027, "rnd1")
+    check(old.round_state(2027) == "close",
+          f"RED   I4 {name}: revision 3 closed with March permanently_closed (the poster checks only the year-end month)")
+    org = build(4)
+    expect_refused(org, lambda: org.rounding_close(2027, "rnd1"), "ROUNDING_YEAR_PERIOD_PERMANENT",
+                   f"I4 {name}: close with a permanently closed month")
+    control = rounding_org(amt)
+    control.rounding_close(2027, "rnd1")
+    check(control.round_state(2027) == "close",
+          f"GREEN I4 {name}: the identical year without the permanently closed month closes (the month itself is never reopened)")
+
+
+def scenario_i() -> None:
+    print("== I: rounding-year controls of #349 Y8/Y9 (owner review 3) ==")
+    i1_prior_year_sequence()
+    i2_year_reopen_next_rounding_closed()
+    i3_period_missing()
+    for name, amt in (("zero", 0), ("debit", 3)):
+        i4_period_permanent(name, amt)
+
+
 def main() -> None:
     scenario_a()
     scenario_b()
@@ -992,7 +1124,8 @@ def main() -> None:
     scenario_f()
     scenario_g()
     scenario_h()
-    print(f"\nALL CHECKS PASSED ({CHECKS[0]} checks, revision 3)")
+    scenario_i()
+    print(f"\nALL CHECKS PASSED ({CHECKS[0]} checks, revision 4)")
 
 
 if __name__ == "__main__":
