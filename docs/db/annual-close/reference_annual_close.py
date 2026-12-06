@@ -286,28 +286,43 @@ class Org:
 
     # --- readiness (design §9) ----------------------------------------------------------------------
     def readiness(self, fy: int, stage: str) -> list[str]:
-        fs, fe = self.fy_bounds(fy)
+        """Design §9: every blocker, recomputed from current state (never from a stored hash)."""
         b: list[str] = []
         if self.settings["re_account"] is None:
             b.append("YEAR_CLOSE_RE_ACCOUNT_NOT_SET")
+        b += self._readiness_periods(fy, stage)
+        b += self._readiness_prior(fy, stage)
+        b += self._readiness_subledgers(fy)
+        return b
+
+    def _readiness_periods(self, fy: int, stage: str) -> list[str]:
         sts = [self.periods.get((fy, i)) for i in range(1, 13)]
+        b = []
         if None in sts:
             b.append("YEAR_PERIODS_MISSING")
         if "open" in sts:
             b.append("YEAR_PERIODS_OPEN")
         if stage == "prelim" and "permanently_closed" in sts:
             b.append("YEAR_PERIODS_PERMANENT_BEFORE_CLOSE")
-        if any(e["date"] < fs for e in self.entries):
-            ps = self.year_state(fy - 1)
-            if stage == "prelim" and ps not in ("prelim_close", "final_close"):
-                b.append("YEAR_PRIOR_NOT_CLOSED")
-            if stage == "final" and ps != "final_close":
-                b.append("YEAR_PRIOR_NOT_FINAL")
-            if any(self.balance(a, fs - dt.timedelta(days=1)) for a in PNL):
-                b.append("YEAR_PNL_OPENING_NONZERO")
-        for name, s, g in self.sub.recon(self, fe):
-            if s != g:
-                b.append(f"RECON_{name}_DIFF_{sar(g - s)}")
+        return b
+
+    def _readiness_prior(self, fy: int, stage: str) -> list[str]:
+        fs, _ = self.fy_bounds(fy)
+        if not any(e["date"] < fs for e in self.entries):
+            return []
+        b = []
+        ps = self.year_state(fy - 1)
+        if stage == "prelim" and ps not in ("prelim_close", "final_close"):
+            b.append("YEAR_PRIOR_NOT_CLOSED")
+        if stage == "final" and ps != "final_close":
+            b.append("YEAR_PRIOR_NOT_FINAL")
+        if any(self.balance(a, fs - dt.timedelta(days=1)) for a in PNL):
+            b.append("YEAR_PNL_OPENING_NONZERO")
+        return b
+
+    def _readiness_subledgers(self, fy: int) -> list[str]:
+        _, fe = self.fy_bounds(fy)
+        b = [f"RECON_{name}_DIFF_{sar(g - s)}" for name, s, g in self.sub.recon(self, fe) if s != g]
         if self.sub.wip_unapproved:
             b.append("STAGE_COSTING_NOT_APPROVED")
         if self.sub.unclassified_variances:
