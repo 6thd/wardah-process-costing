@@ -649,13 +649,15 @@ check("R1 P3: 3.33 + 3.34 + 3.33, all ledgers tie, no rounding line",
 
 
 class P2Ledger:
-    def __init__(self, rev=1, inv_account=None, linked=None, ever_linked=None):
+    def __init__(self, rev=1, inv_account=None, linked=None, ever_linked=None, warehouse=None):
         self.rev = rev
+        self._wh_fn = warehouse or (lambda key: key)   # bin key -> warehouse (default: one bin per warehouse)
+        self.map_hist = {}      # rev5+: warehouse -> [(date, seq, account)] of effective mapping changes, in posting order
         self.ever_linked = set(ever_linked or ())   # rev4: accounts linked to a warehouse at any time (mapping history)
         self.linked = set(linked or ())   # rev3: inventory accounts linked to warehouses (mapping), with or without bins
         self.cm_src = {}                  # rev3: WIP key -> cost_material explained by source rows (historical issues)
         self._acct_fn = inv_account or (lambda key: "INV")  # bin key -> inventory account (the warehouse mapping)
-        self.map_override = {}                              # remap(): the mapping after a change, per bin key
+        self.map_override = {}                              # remap(): the mapping after a change, per warehouse
         self.bins = {}          # key -> [qty, value]  (value chained at 4 dp)
         self.rows = []          # SLE: dict(seq, key, date, svd, gl, kind, doc, hist)
         self.cm = {}            # WIP key -> cost_material (4 dp values, ت3)
@@ -671,7 +673,10 @@ class P2Ledger:
 
     # -- helpers ------------------------------------------------------------------------------------------------------
     def acct(self, key):
-        return self.map_override.get(key, self._acct_fn(key))
+        return self.map_override.get(self._wh_fn(key), self._acct_fn(key))
+
+    def wh(self, key):
+        return self._wh_fn(key)
 
     def _bin(self, key):
         return self.bins.setdefault(key, [F(0), F(0)])
@@ -694,9 +699,14 @@ class P2Ledger:
                 self.lines.append((self.entries, date, acc, amt, source))
         return lines
 
-    def _guard_date(self, date):
+    def _guard_date(self, date, keys=()):
         if self.cutover and date < self.cutover[0]:
             return "INVENTORY_DATE_BEFORE_CUTOVER"
+        if self.rev >= 6:   # rev6 (review 5): a movement dated before its warehouse's last mapping change is refused
+            for key in keys:
+                hist = self.map_hist.get(self.wh(key))
+                if hist and date < hist[-1][0]:
+                    return "INVENTORY_DATE_BEFORE_REMAP"
         return None
 
     def _move(self, key, date, svd, kind, doc=None):
@@ -716,8 +726,9 @@ class P2Ledger:
     # -- writers ------------------------------------------------------------------------------------------------------
     def receipt_doc(self, date, doc, lines, counter="GRNI"):
         """lines: [(key, qty, amount)] with the document's own (possibly 4 dp) line amounts."""
-        if self._guard_date(date):
-            return self._guard_date(date)
+        err = self._guard_date(date, [k for k, _, _ in lines])
+        if err:
+            return err
         inv = {}
         exact = F(0)
         full = F(0)
@@ -739,8 +750,9 @@ class P2Ledger:
         return "OK"
 
     def issue(self, iid, key, qty, wkey, date):
-        if self._guard_date(date):
-            return self._guard_date(date)
+        err = self._guard_date(date, [key])
+        if err:
+            return err
         b = self._bin(key)
         exact = qty * b[1] / b[0]
         svd = -b[1] if qty == b[0] else rnd(-exact, 4)
@@ -752,8 +764,9 @@ class P2Ledger:
         return "OK"
 
     def ret(self, iid, qty, date):
-        if self._guard_date(date):
-            return self._guard_date(date)
+        err = self._guard_date(date, [self.issues[iid]["key"]])
+        if err:
+            return err
         i = self.issues[iid]
         if i["rq"] + qty > i["qty"]:
             return "MFG_ISSUE_RETURN_EXCEEDS_ISSUE"            # 207 refuses this today (both revisions keep the guard)
@@ -1011,27 +1024,70 @@ class P2Ledger:
                         - sum((rnd(v, 2) - v for v in self.cm.values()), F(0)))
         return out
 
-    def remap(self, key, new_account, date):
-        """Change the warehouse's inventory account. rev4: only the mapping changes. rev5: the move is a dated event:
-        a reclass entry of round2(bin) from the old account to the new one, carried by two zero-value SLE rows whose
-        gl_amount is the reclass, so history keeps its accounts and both reconciliations stay exact. Like every other
-        writer, a change dated before the cutover is refused with no effect (ت8هـ; Codex review of ce325b47)."""
-        if self.rev >= 5 and self._guard_date(date):
-            return self._guard_date(date)
-        old = self.acct(key)
+    def remap(self, wh, new_account, date):
+        """Change a warehouse's inventory account. rev4: only the mapping changes. rev5: the move is a dated event:
+        a reclass entry of round2(bin) from the old account to the new one, carried by two zero-value SLE rows per bin
+        whose gl_amount is the reclass, so history keeps its accounts and both reconciliations stay exact. Like every other
+        writer, a change dated before the cutover is refused with no effect (ت8هـ; Codex review of ce325b47).
+        rev6 (review 5): every check runs before any write, and a refusal leaves no row, line, mapping or history:
+        not before the warehouse's last effective change, not before its latest posted movement, and never to a
+        historical account whose opening is missing."""
+        err = self._remap_guard(wh, new_account, date)
+        if err:
+            return err
+        keys = sorted(k for k in self.bins if self.wh(k) == wh)
+        old = self.acct(keys[0]) if keys else self.map_override.get(wh, self._acct_fn(wh))
         if self.rev >= 5 and new_account != old:
-            v = rnd(self._bin(key)[1], 2)
-            out_row = self._row(key, date, F(0), "remap_out")
-            out_row["gl"] = -v
-            self.map_override[key] = new_account
-            in_row = self._row(key, date, F(0), "remap_in")
-            in_row["gl"] = v
+            v = F(0)
+            for key in keys:
+                b = rnd(self._bin(key)[1], 2)
+                self._row(key, date, F(0), "remap_out")["gl"] = -b
+                v += b
+            self.map_override[wh] = new_account
+            for key in keys:
+                self._row(key, date, F(0), "remap_in")["gl"] = rnd(self._bin(key)[1], 2)
             self.linked.add(new_account)
             self._entry(date, [(new_account, v), (old, -v)], "remap")
+            self.map_hist.setdefault(wh, []).append((date, self.seq, new_account))
         else:
-            self.map_override[key] = new_account
+            self.map_override[wh] = new_account
             self.linked.add(new_account)
         return "OK"
+
+    def _remap_guard(self, wh, new_account, date):
+        if self.rev >= 5 and self._guard_date(date):
+            return self._guard_date(date)
+        if self.rev < 6:
+            return None
+        hist = self.map_hist.get(wh)
+        if hist and date < hist[-1][0]:
+            return "INVENTORY_REMAP_BEFORE_LAST_REMAP"          # mapping changes of one warehouse are dated in order
+        last_move = max((r["date"] for r in self.rows if self.wh(r["key"]) == wh
+                         and r["kind"] not in ("remap_out", "remap_in")), default=None)
+        if last_move is not None and date < last_move:
+            return "INVENTORY_REMAP_BEFORE_LAST_MOVEMENT"       # never reclassify a balance that did not exist on that date
+        if self.cutover and new_account in self.hist_accounts and new_account not in self.opening:
+            return "CUTOVER_OPENING_MISSING"                    # refused before any write, not found later by the recon
+        return None
+
+    def mapping_at(self, wh, asof):
+        """The account in force for a warehouse at the end of a date: its last effective change dated <= asof."""
+        acc = self._acct_fn(wh)
+        for d, _, a in sorted(self.map_hist.get(wh, []), key=lambda t: (t[0], t[1])):
+            if d <= asof:
+                acc = a
+        return acc
+
+    def expected_by_mapping(self, asof):
+        """Independent oracle for review 5 (ledgers with no history before cutover): what each inventory account must
+        hold at the end of a date = Σ round2(bin value at that date) over the bins of the warehouses mapped to it on that
+        date. It reads only movement values, dates and the dated mapping; never gl_amount, never the stored row account."""
+        out = {acc: F(0) for acc in self.control_accounts()[0]}
+        for key in self.bins:
+            v = sum((r["svd"] for r in self.rows if r["key"] == key and r["date"] <= asof), F(0))
+            acc = self.mapping_at(self.wh(key), asof)
+            out[acc] = out.get(acc, F(0)) + rnd(v, 2)
+        return out
 
     def close_year(self, date, account="ROUND", equity="RETAINED_EARNINGS"):
         """Year-end closing of a P&L account into retained earnings; the entry is flagged so the identity can set it apart."""
@@ -1729,8 +1785,184 @@ for rev in (4, 5):
               and led.bins["M"][1] == F(40) and [r["kind"] for r in led.rows[-2:]] == ["remap_out", "remap_in"]
               and all(r["svd"] == 0 for r in led.rows[-2:]) and led.entries_balanced() and led.all_lines_2dp())
 
+# A26 again under the rev6 rules: same results
+led = P2Ledger(6, inv_account=lambda k: "INV-A", linked={"INV-A"}, ever_linked={"INV-A", "INV-B"})
+led.do_cutover(20261201, {})
+led.receipt_doc(20261203, "R40", [("M", F(4), F("40.00"))])
+a26_early = led.remap("M", "INV-B", 20261120)
+a26_ok = led.remap("M", "INV-B", 20261210)
+check("rev6: acceptance 26 gives the same results (pre-cutover change refused; 5 Dec, 15 Dec and now reconcile at zero)",
+      a26_early == "INVENTORY_DATE_BEFORE_CUTOVER" and a26_ok == "OK"
+      and all(v == 0 for d in (20261205, 20261215) for v in led.recon_asof_rev1(d).values())
+      and all(v == 0 for v in led.recon_now()[0].values()))
+
+# ======================================================================================================================
+# REVISION 6 (owner review 5 of #348, 2026-12-06): four blockers on the warehouse mapping change (ت6د), nothing else.
+#   R5-1  a change dated before the warehouse's last effective change is refused (INVENTORY_REMAP_BEFORE_LAST_REMAP).
+#   R5-2  a change dated before the warehouse's latest posted movement is refused (INVENTORY_REMAP_BEFORE_LAST_MOVEMENT),
+#         so a balance that did not exist on that date is never reclassified.
+#   R5-3  a change to a historical account whose opening is missing is refused CUTOVER_OPENING_MISSING before any write.
+#   R5-4  a movement dated before its warehouse's last mapping change (it would cross the change) is refused
+#         INVENTORY_DATE_BEFORE_REMAP until a treatment is approved (OPEN-ت-3).
+# Each case checks, for every date, the actual balance of each inventory account against an independent oracle (the bins'
+# values at that date, on the account mapped on that date), as well as the zero reconciliation, and that a refusal leaves
+# no row, line, mapping or mapping history. "before" = rev5 (21afb2b1), "after" = rev6.
+# ======================================================================================================================
+DAYS = (20261201, 20261203, 20261205, 20261208, 20261210, 20261212, 20261215)
+
+
+def tag5(rev):
+    return "before (rev5)" if rev == 5 else "after (rev6) "
+
+
+def state(led):
+    return (snapshot(led), dict(led.map_override), copy.deepcopy(led.map_hist), set(led.linked), list(led.lines))
+
+
+def by_date(led, days=DAYS):
+    """Per date: actual inventory balances, the oracle, the as-of reconciliation; and the dates where they disagree."""
+    inv = sorted(led.control_accounts()[0])
+    rows, bad, rec_bad = [], [], []
+    for d in days:
+        bal = led.balances(d)
+        actual = {a: bal.get(a, F(0)) for a in inv}
+        want = {a: v for a, v in led.expected_by_mapping(d).items() if a in inv}
+        rec = led.recon_asof_rev1(d)
+        rows.append((d, actual, want, rec))
+        if actual != want:
+            bad.append(d)
+        if any(v != 0 for v in rec.values()):
+            rec_bad.append(d)
+    return rows, bad, rec_bad
+
+
+def show_dates(tag, rows, accts):
+    for d, actual, want, rec in rows:
+        flag = "" if actual == want else "   <-- differs"
+        print(f"    {tag} {d}: actual " + " ".join(f"{a[4:]} {f2(actual.get(a, F(0)))}" for a in accts)
+              + " | expected " + " ".join(f"{a[4:]} {f2(want.get(a, F(0)))}" for a in accts)
+              + f" | recon {'zero' if all(v == 0 for v in rec.values()) else rec}{flag}")
+
+
+ABC = ("INV-A", "INV-B", "INV-C")
+
+
+def ledger5(rev, warehouse=None):
+    led = P2Ledger(rev, inv_account=lambda k: "INV-A", linked={"INV-A"}, ever_linked=set(ABC), warehouse=warehouse)
+    led.do_cutover(20261201, {})
+    return led
+
+
+print("\n== 23. Review 5, R5-1: receipt 40.00 on A (3 Dec), change to B on 10 Dec, then a change to C dated 5 Dec")
+r51 = {}
+for rev in (5, 6):
+    led = ledger5(rev)
+    led.receipt_doc(20261203, "R40", [("M", F(4), F("40.00"))])
+    led.remap("M", "INV-B", 20261210)
+    before = state(led)
+    res = led.remap("M", "INV-C", 20261205)
+    rows, bad, rec_bad = by_date(led)
+    r51[rev] = (res, before == state(led), bad, rec_bad, rows)
+    print(f"  {tag5(rev)}: change to C dated 5 Dec -> {res}")
+    show_dates(tag5(rev), rows, ABC)
+check("R5-1 before: accepted; the reconciliation stays zero on every date, yet the actual balances are wrong from 5 Dec "
+      "(A 40.00 / B -40.00 / C 40.00 on 5-8 Dec, C 40.00 instead of B on 10-15 Dec)",
+      r51[5][0] == "OK" and r51[5][3] == [] and r51[5][2] == [20261205, 20261208, 20261210, 20261212, 20261215]
+      and r51[5][4][2][1] == {"INV-A": F(40), "INV-B": F(-40), "INV-C": F(40)})
+check("R5-1 after: refused INVENTORY_REMAP_BEFORE_LAST_REMAP with no effect; every date: actual = expected, recon zero",
+      r51[6][0] == "INVENTORY_REMAP_BEFORE_LAST_REMAP" and r51[6][1] and r51[6][2] == [] and r51[6][3] == [])
+
+print("\n== 24. Review 5, R5-2: warehouse W with two bins: M 40.00 on 3 Dec, N 60.00 on 12 Dec, then a change to B dated 10 Dec")
+r52 = {}
+for rev in (5, 6):
+    led = ledger5(rev, warehouse=lambda k: "W")
+    led.receipt_doc(20261203, "RM", [("M", F(4), F("40.00"))])
+    led.receipt_doc(20261212, "RN", [("N", F(6), F("60.00"))])
+    before = state(led)
+    res = led.remap("W", "INV-B", 20261210)
+    rows, bad, rec_bad = by_date(led)
+    r52[rev] = (res, before == state(led), bad, rec_bad, rows)
+    print(f"  {tag5(rev)}: change dated 10 Dec -> {res}")
+    show_dates(tag5(rev), rows, ABC)
+    if rev == 6:
+        same_day = led.remap("W", "INV-B", 20261212)                  # dated on the latest movement: allowed
+        rows2, bad2, rec_bad2 = by_date(led)
+        print(f"  {tag5(rev)}: the same change dated 12 Dec (the latest movement's date) -> {same_day}")
+        show_dates(tag5(rev), rows2, ABC)
+        r52["ok"] = (same_day, bad2, rec_bad2, rows2, {a: v for a, v in lines_of(led, "remap")})
+check("R5-2 before: accepted; the 10 Dec reclass moves 100.00 although W held 40.00 that day: A -60.00 / B 100.00 on "
+      "10 Dec while the reconciliation still shows zero",
+      r52[5][0] == "OK" and r52[5][3] == [] and 20261210 in r52[5][2]
+      and r52[5][4][4][1] == {"INV-A": F(-60), "INV-B": F(100), "INV-C": F(0)})
+check("R5-2 after: refused INVENTORY_REMAP_BEFORE_LAST_MOVEMENT (a movement of another bin of W counts) with no effect; "
+      "every date: actual = expected, recon zero",
+      r52[6][0] == "INVENTORY_REMAP_BEFORE_LAST_MOVEMENT" and r52[6][1] and r52[6][2] == [] and r52[6][3] == [])
+check("R5-2 after: dated on the latest movement (12 Dec) it is accepted: reclass B 100.00 / A -100.00; A 40.00 on 3-10 Dec, "
+      "B 100.00 from 12 Dec; every date: actual = expected, recon zero",
+      r52["ok"][0] == "OK" and r52["ok"][1] == [] and r52["ok"][2] == []
+      and r52["ok"][4] == {"INV-B": F(100), "INV-A": F(-100)}
+      and r52["ok"][3][4][1] == {"INV-A": F(40), "INV-B": F(0), "INV-C": F(0)}
+      and r52["ok"][3][5][1] == {"INV-A": F(0), "INV-B": F(100), "INV-C": F(0)})
+
+print("\n== 25. Review 5, R5-3: a change to a historical account whose opening is missing (INV-OLD, setup of R2-4)")
+r53 = {}
+for rev in (5, 6):
+    led = P2Ledger(rev, inv_account=acct)
+    led.hist_p0_receipt("M", F(10), F(100), 20261105)
+    led.hist_p0_receipt("O", F(5), F(50), 20261106)
+    led.do_cutover(20261201, {"INV-RM": F(100), "INV-OLD": F(50)})
+    del led.opening["INV-OLD"]                                   # simulate an opening that was never recorded
+    before = state(led)
+    res = led.remap("M", "INV-OLD", 20261205)
+    rec = led.recon_asof_rev1(20261210)
+    r53[rev] = (res, before == state(led), rec, len(led.rows) - before[0][0], len(led.lines) - len(before[4]))
+    print(f"  {tag5(rev)}: change M from INV-RM to INV-OLD -> {res}; rows written {r53[rev][3]}, lines written "
+          f"{r53[rev][4]}; recon 10 Dec: " + ", ".join(f"{a} {v if isinstance(v, str) else f2(v)}" for a, v in rec.items()))
+check("R5-3 before: accepted and written (2 rows, 2 lines, mapping changed); the missing opening is only found later by "
+      "the reconciliation", r53[5][0] == "OK" and r53[5][3] == 2 and r53[5][4] == 2
+      and r53[5][2].get("INV-OLD") == "CUTOVER_OPENING_MISSING")
+check("R5-3 after: refused CUTOVER_OPENING_MISSING before any write: no row, no line, mapping and history unchanged",
+      r53[6][0] == "CUTOVER_OPENING_MISSING" and r53[6][1] and r53[6][3] == 0 and r53[6][4] == 0)
+
+print("\n== 26. Review 5, R5-4: receipt 40.00 on A (3 Dec), change to B on 10 Dec, then movements dated 8 Dec posted later")
+r54 = {}
+for rev in (5, 6):
+    led = ledger5(rev)
+    led.receipt_doc(20261203, "R40", [("M", F(4), F("40.00"))])
+    led.issue("I1", "M", F(1), "MO1/S1/2026-12", 20261204)
+    led.remap("M", "INV-B", 20261210)
+    before = state(led)
+    rr = led.receipt_doc(20261208, "R20", [("M", F(2), F("20.00"))])
+    ri = led.issue("I2", "M", F(1), "MO1/S1/2026-12", 20261208) if rev == 6 else None
+    rt = led.ret("I1", F(1), 20261208) if rev == 6 else None
+    unchanged = before == state(led)
+    rows, bad, rec_bad = by_date(led)
+    r54[rev] = (rr, ri, rt, unchanged, bad, rec_bad, rows)
+    print(f"  {tag5(rev)}: receipt dated 8 Dec -> {rr}" + (f"; issue dated 8 Dec -> {ri}; return dated 8 Dec -> {rt}"
+                                                             if rev == 6 else ""))
+    show_dates(tag5(rev), rows, ABC)
+    if rev == 6:
+        same_day = led.receipt_doc(20261210, "R20b", [("M", F(2), F("20.00"))])   # on the change date, after it: allowed
+        rows2, bad2, rec_bad2 = by_date(led)
+        print(f"  {tag5(rev)}: the same receipt dated 10 Dec (the change date) -> {same_day}, posted on "
+              f"{next(r for r in led.rows if r['doc'] == 'R20b')['acct']}")
+        show_dates(tag5(rev), rows2, ABC)
+        r54["ok"] = (same_day, bad2, rec_bad2, next(r for r in led.rows if r["doc"] == "R20b")["acct"], rows2)
+check("R5-4 before: the 8 Dec receipt is accepted onto B while W was still on A: on 8 Dec A 30.00 / B 20.00 instead of "
+      "A 50.00 / B 0.00, and the reconciliation still shows zero",
+      r54[5][0] == "OK" and r54[5][5] == [] and r54[5][4] == [20261208]
+      and r54[5][6][3][1] == {"INV-A": F(30), "INV-B": F(20), "INV-C": F(0)}
+      and r54[5][6][3][2] == {"INV-A": F(50), "INV-B": F(0), "INV-C": F(0)})
+check("R5-4 after: receipt, issue and return dated 8 Dec are each refused INVENTORY_DATE_BEFORE_REMAP with no effect; "
+      "every date: actual = expected, recon zero",
+      r54[6][:3] == ("INVENTORY_DATE_BEFORE_REMAP",) * 3 and r54[6][3] and r54[6][4] == [] and r54[6][5] == [])
+check("R5-4 after: dated on the change date (10 Dec) the receipt is accepted onto B; every date: actual = expected, "
+      "recon zero; B 50.00 from 10 Dec",
+      r54["ok"][0] == "OK" and r54["ok"][3] == "INV-B" and r54["ok"][1] == [] and r54["ok"][2] == []
+      and r54["ok"][4][4][1] == {"INV-A": F(0), "INV-B": F(50), "INV-C": F(0)})
+
 print()
 if FAILS:
     print("FAILED:", FAILS)
     sys.exit(1)
-print("ALL CHECKS PASSED (revision 5: final)")
+print("ALL CHECKS PASSED (revision 6: review 5)")
