@@ -649,8 +649,9 @@ check("R1 P3: 3.33 + 3.34 + 3.33, all ledgers tie, no rounding line",
 
 
 class P2Ledger:
-    def __init__(self, rev=1, inv_account=None, linked=None):
+    def __init__(self, rev=1, inv_account=None, linked=None, ever_linked=None):
         self.rev = rev
+        self.ever_linked = set(ever_linked or ())   # rev4: accounts linked to a warehouse at any time (mapping history)
         self.linked = set(linked or ())   # rev3: inventory accounts linked to warehouses (mapping), with or without bins
         self.cm_src = {}                  # rev3: WIP key -> cost_material explained by source rows (historical issues)
         self.acct = inv_account or (lambda key: "INV")      # bin key -> inventory account
@@ -847,7 +848,20 @@ class P2Ledger:
     def control_accounts(self):
         """ت8(ز): the union of inventory accounts linked to warehouses, accounts of SLE rows and of bins, plus WIP."""
         inv = set(self.linked) | {self.acct(r["key"]) for r in self.rows} | {self.acct(k) for k in self.bins}
+        if self.rev >= 4:
+            inv |= self.ever_linked | (set(self.opening) - {"WIP"})   # rev4: unlinked historical accounts stay in
         return inv, inv | {"WIP"}
+
+    def wip_sources(self):
+        """rev4: cost_material per WIP key (order, stage, period) rebuilt independently from its source movements."""
+        src = {}
+        for r in self.rows:
+            if r["hist"] and r["kind"] == "issue":
+                src[r["wkey"]] = src.get(r["wkey"], F(0)) + r["wip"]
+            elif not r["hist"] and r["kind"] in ("issue", "return"):
+                w = self.issues[r["doc"]]["wkey"]
+                src[w] = src.get(w, F(0)) - r["svd"]
+        return src
 
     def replay_bin(self, key):
         """The old writer's arithmetic replayed over the bin's recorded rows (quantity, amount): the value it must hold."""
@@ -895,9 +909,16 @@ class P2Ledger:
         Returns an error code, or (unexplained, proven drift, explicit drift)."""
         _, control = self.control_accounts()
         forbidden = control | {"ROUND"}
-        for _, (_, counter) in list(classified.items()) + list(drift_classified.items()):
+        for _, (amount, counter) in list(classified.items()) + list(drift_classified.items()):
             if counter in forbidden:
                 return "CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN"     # even when the amount matches exactly
+            if self.rev >= 4 and amount != rnd(amount, 2):
+                return "CUTOVER_CLASSIFICATION_NOT_HALALA"            # rev4: a journal line cannot carry it
+        if self.rev >= 4:
+            src = self.wip_sources()
+            for w in set(self.cm) | set(src):
+                if self.cm.get(w, F(0)) != src.get(w, F(0)):
+                    return "CUTOVER_WIP_UNEXPLAINED"                  # per key, even when the totals agree
         unexplained = {a: v for a, v in self.cutover_report3(hist_gl).items() if v != 0}
         for acc, v in unexplained.items():
             if acc not in classified or classified[acc][0] != v:
@@ -923,9 +944,10 @@ class P2Ledger:
         after = self.balances(date)
         residual = {acc: after.get(acc, F(0)) - target[acc] for acc in target if after.get(acc, F(0)) != target[acc]}
         out_of_bound = [n for n, v, bound in items if abs(v) > bound]
-        if residual or posted_round != expected_round or out_of_bound:
+        not_2dp = [(acc, a) for acc, a in entry if a != rnd(a, 2)] if self.rev >= 4 else []
+        if residual or posted_round != expected_round or out_of_bound or not_2dp:
             return None, {"residual": residual, "round_posted": posted_round, "round_proven": expected_round,
-                          "out_of_bound": out_of_bound}
+                          "out_of_bound": out_of_bound, "not_2dp": not_2dp}
         return items, None
 
     def _do_cutover_rev3(self, date, hist_gl, classified, drift_classified, fault):
@@ -958,6 +980,8 @@ class P2Ledger:
                 lines.append((counter, -amt))
         if fault == "round_plug":
             lines.append(("SUSPENSE", F("0.03")))
+        if fault == "sub_halala_pair":
+            lines += [("SUSPENSE", F("0.005")), ("SUSPENSE-2", F("-0.005"))]   # balanced, off control, below a halala
         entry = self._entry(date, lines, "cutover")
         # ت8(ح) final check, inside the same transaction: any failure undoes everything above
         items, failure = self._rev3_final_check(date, entry, target, proven)
@@ -1004,7 +1028,7 @@ class P2Ledger:
     def recon_now(self):
         """Inventory accounts = Σ round2(bin) per account; WIP = Σ round2(cost_material); rounding = exact identity."""
         bal = self.balances()
-        inv = {}
+        inv = {acc: F(0) for acc in self.control_accounts()[0]} if self.rev >= 4 else {}   # rev4: the same union
         for key, b in self.bins.items():
             inv[self.acct(key)] = inv.get(self.acct(key), F(0)) + rnd(b[1], 2)
         diffs = {acc: bal.get(acc, F(0)) - v for acc, v in inv.items()}
@@ -1033,7 +1057,7 @@ class P2Ledger:
     def recon_asof_rev1(self, asof):
         """rev1: account at a date = opening at cutover + Σ gl_amount of post-cutover rows dated <= asof (ت6ج)."""
         bal = self.balances(asof)
-        out = {}
+        out = {acc: F(0) for acc in self.control_accounts()[0]} if self.rev >= 4 else {}   # rev4: the same union
         cdate, cseq = self.cutover
         for key in self.bins:
             acc = self.acct(key)
@@ -1497,8 +1521,132 @@ check("rev3: the review-2 cutover cases (R2-1 classified, R2-4 new vs missing op
       {a: v for a, v in r1["entry"] if v} == {"INV": F(1), APPROVED: F(-1)}
       and r4 == {"INV-RM": 0, "INV-OLD": "CUTOVER_OPENING_MISSING", "INV-NEW": 0})
 
+# ======================================================================================================================
+# REVISION 4 (owner review 4 of #348, 2026-12-06): three more blockers inside ت8 only.
+#   R4-1  WIP per (order, stage, period) against the net of its own source movements, independently of the totals.
+#   R4-2  the control-account union keeps historical inventory accounts after they are unlinked from warehouses, and the
+#         same union drives the current and the as-of reconciliation.
+#   R4-3  a classification below the halala is refused; the final cutover check also requires every line at 2 dp.
+# "before" = rev3 rules, "after" = rev4 rules. A WIP key in the calculator stands for (order, stage, period).
+# ======================================================================================================================
+def tag4(rev):
+    return "before (rev3)" if rev == 3 else "after (rev4) "
+
+
+print("\n== 19. Review 4, R4-1: issues of 30.00 (MO-A) and 20.00 (MO-B) against WIP 23.00 and 27.00")
+for rev in (3, 4):
+    led = P2Ledger(rev)
+    led.hist_p0_receipt("M", F(10), F(100), 20261105)
+    led.hist_p0_issue("M", F(3), "MO-A/S1/2026-11", 20261110)        # 30.00
+    led.hist_p0_issue("M", F(2), "MO-B/S1/2026-11", 20261112)        # 20.00
+    led.cm["MO-A/S1/2026-11"], led.cm["MO-B/S1/2026-11"] = F(23), F(27)   # the log rows disagree per key; total still 50
+    before = snapshot(led)
+    res = led.do_cutover(20261201, {"INV": F(100)})
+    src = led.wip_sources()
+    detail = "; ".join(f"{w}: WIP {f2(led.cm[w])} vs source {f2(src[w])}" for w in sorted(src))
+    if rev == 3:
+        print(f"  {tag4(rev)}: totals WIP {f2(sum(led.cm.values(), F(0)))} = source {f2(sum(src.values(), F(0)))}; "
+              f"accepted: {entry_str(res)}")
+        check("R4-1 before: equal totals hide the per-key mismatch; the cutover is accepted", isinstance(res, dict))
+    else:
+        print(f"  {tag4(rev)}: {detail}: {res}; state unchanged: {before == snapshot(led)}")
+        check("R4-1 after: refused CUTOVER_WIP_UNEXPLAINED although the totals agree, with no effect",
+              res == "CUTOVER_WIP_UNEXPLAINED" and before == snapshot(led))
+# with the WIP rows matching their sources (30 / 20) the same history passes, and a P2 issue + return keeps matching
+led = P2Ledger(4)
+led.hist_p0_receipt("M", F(10), F(100), 20261105)
+led.hist_p0_issue("M", F(3), "MO-A/S1/2026-11", 20261110)
+led.hist_p0_issue("M", F(2), "MO-B/S1/2026-11", 20261112)
+ok = led.do_cutover(20261201, {"INV": F(100)})
+led.issue("J1", "M", F(1, 3), "MO-A/S1/2026-12", 20261203)
+led.ret("J1", F(1, 6), 20261204)
+check("R4-1 after: matching per key the cutover passes; after a P2 issue and return every key still equals its sources",
+      isinstance(ok, dict) and all(led.cm.get(w, F(0)) == v for w, v in led.wip_sources().items())
+      and set(led.cm) == set(led.wip_sources()))
+
+print("\n== 20. Review 4, R4-2: INV-H unlinked with 50.00; INV-L linked, no bin, a later entry of 17.00")
+for rev in (3, 4):
+    led = P2Ledger(rev, linked={"INV", "INV-L"}, ever_linked={"INV", "INV-L", "INV-H"})
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)
+    before = snapshot(led)
+    res = led.do_cutover(20261201, {"INV": F(100), "INV-H": F(50)})
+    if rev == 3:
+        print(f"  {tag4(rev)}: INV-H outside the union: cutover accepted ({entry_str(res) or 'no lines'}); "
+              f"INV-H keeps {f2(led.balances().get('INV-H', F(0)))} with no opening")
+        check("R4-2 before: the unlinked historical account is left out; its 50.00 is never examined",
+              isinstance(res, dict) and "INV-H" not in res["opening"] and led.balances().get("INV-H") == F(50))
+    else:
+        print(f"  {tag4(rev)}: unclassified: {res}; state unchanged: {before == snapshot(led)}")
+        check("R4-2 after: INV-H is in the union: unclassified 50.00 refused CUTOVER_UNEXPLAINED_DIFFERENCE, no effect",
+              res == "CUTOVER_UNEXPLAINED_DIFFERENCE" and before == snapshot(led))
+        res = led.do_cutover(20261201, {"INV": F(100), "INV-H": F(50)}, classified={"INV-H": (F(50), APPROVED)})
+        print(f"  {tag4(rev)}: classified: {entry_str(res)}; opening INV-H {f2(res['opening']['INV-H'])}")
+        check("R4-2 after: classified, INV-H is zeroed and the 50.00 goes to the approved account only, no ROUND",
+              {a: v for a, v in res["entry"] if v} == {"INV-H": F(-50), APPROVED: F(50)})
+    led._entry(20261205, [("INV-L", F(17)), ("ACCRUALS", F(-17))], "manual")   # a manual entry on INV-L after cutover
+    now, _ = led.recon_now()
+    asof = led.recon_asof_rev1(20261210)
+    print(f"  {tag4(rev)}: after an entry of 17.00 on INV-L: current reconciliation {({a: f2(v) for a, v in now.items()})}; "
+          f"as of 10 Dec {({a: (v if isinstance(v, str) else f2(v)) for a, v in asof.items()})}")
+    if rev == 3:
+        check("R4-2 before: INV-L (no bin) is absent from both reconciliations: the 17.00 is invisible",
+              "INV-L" not in now and "INV-L" not in asof)
+    else:
+        check("R4-2 after: the same union in both reconciliations: INV-L shows 17.00 now and as of the date; INV-H 0.00",
+              now.get("INV-L") == F(17) and asof.get("INV-L") == F(17) and now.get("INV-H") == 0 and asof.get("INV-H") == 0)
+
+print("\n== 21. Review 4, R4-3: an unexplained bin drift of 0.0001; every cutover line at 2 dp")
+for rev in (3, 4):
+    led = P2Ledger(rev)
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)
+    led.bins["M"][1] = F("100.0001")                             # not reproduced by the old writer's arithmetic
+    before = snapshot(led)
+    plain = led.do_cutover(20261201, {"INV": F(100)})
+    res = led.do_cutover(20261201, {"INV": F(100)}, drift_classified={"M": (F("0.0001"), APPROVED)})
+    if rev == 3:
+        print(f"  {tag4(rev)}: unclassified {plain}; classified 0.0001: accepted: "
+              + ", ".join(f"{a} {float(v):.4f}" for a, v in res["entry"] if v))
+        check("R4-3 before: a 0.0001 classification is accepted and puts lines below the halala in the journal",
+              isinstance(res, dict) and any(v != rnd(v, 2) for _, v in res["entry"]))
+    else:
+        print(f"  {tag4(rev)}: unclassified {plain}; classified 0.0001: {res}; state unchanged: {before == snapshot(led)}")
+        check("R4-3 after: refused CUTOVER_CLASSIFICATION_NOT_HALALA, no effect; the drift stays unexplained until "
+              "corrected before cutover", plain == "CUTOVER_BIN_DRIFT_UNEXPLAINED"
+              and res == "CUTOVER_CLASSIFICATION_NOT_HALALA" and before == snapshot(led))
+fin = {}
+for rev in (3, 4):
+    led = P2Ledger(rev)
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)
+    before = snapshot(led)
+    fin[rev] = (led.do_cutover(20261201, {"INV": F(100)}, _fault="sub_halala_pair"), before == snapshot(led))
+print("  balanced pair 0.005 / -0.005 off the control accounts: before (rev3) accepted: "
+      + ", ".join(f"{a} {float(v):.4f}" for a, v in fin[3][0]["entry"] if v))
+print(f"  balanced pair 0.005 / -0.005 off the control accounts: after (rev4)  {fin[4][0][0]} "
+      f"(lines not at 2 dp: {[(a, float(v)) for a, v in fin[4][0][1]['not_2dp']]}); state unchanged: {fin[4][1]}")
+check("R4-3 before: the rev3 final check lets balanced sub-halala lines through", isinstance(fin[3][0], dict))
+check("R4-3 after: the final check refuses any line not at 2 dp and undoes the whole cutover",
+      isinstance(fin[4][0], tuple) and fin[4][0][0] == "CUTOVER_FINAL_CHECK_FAILED" and fin[4][1]
+      and len(fin[4][0][1]["not_2dp"]) == 2)
+
+# earlier cutover cases under the rev4 rules: same results
+led = P2Ledger(4)
+led.hist_p0_receipt("M", F(20000), F("100005.00"), 20261102)
+led.hist_p0_issue("M", F(1), "MO-H", 20261120)
+c9 = led.do_cutover(20261201, {"INV": F("100005.00")})
+led = P2Ledger(4, linked={"INV", "INV-X"})
+led.hist_p0_receipt("M", F(100), F(100), 20261105)
+c16 = led.do_cutover(20261201, {"INV": F(100), "INV-X": F(50)}, classified={"INV-X": (F(50), APPROVED)})
+led = P2Ledger(4)
+led.hist_p0_receipt("M", F(100), F(100), 20261105)
+led.bins["M"][1] = F(107)
+c17 = led.do_cutover(20261201, {"INV": F(100)}, drift_classified={"M": (F(7), APPROVED)})
+check("rev4: the section-9 cutover, R3-2 (50.00 classified) and R3-3 (7.00 classified) give the same results",
+      c9["opening"] == {"INV": F("100000.00"), "WIP": F("5.00")}
+      and {a: v for a, v in c16["entry"] if v} == {"INV-X": F(-50), APPROVED: F(50)}
+      and {a: v for a, v in c17["entry"] if v} == {"INV": F(7), APPROVED: F(-7)})
+
 print()
 if FAILS:
     print("FAILED:", FAILS)
     sys.exit(1)
-print("ALL CHECKS PASSED (revision 3)")
+print("ALL CHECKS PASSED (revision 4)")
