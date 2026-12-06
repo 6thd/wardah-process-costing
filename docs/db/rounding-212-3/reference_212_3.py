@@ -890,8 +890,10 @@ class P2Ledger:
                 items.append((f"unposted issue row {r['seq']} (SLE 4 dp vs WIP 6 dp)", r["svd"] + r["wip"], F(1, 10000)))
         return items
 
-    def _do_cutover_rev3(self, date, hist_gl, classified, drift_classified, fault):
-        inv_ctrl, control = self.control_accounts()
+    def _rev3_validate(self, hist_gl, classified, drift_classified):
+        """ت8(ب)(ج): forbidden classification accounts, unexplained journal differences, bin drift proven or classified.
+        Returns an error code, or (unexplained, proven drift, explicit drift)."""
+        _, control = self.control_accounts()
         forbidden = control | {"ROUND"}
         for _, (_, counter) in list(classified.items()) + list(drift_classified.items()):
             if counter in forbidden:
@@ -911,6 +913,27 @@ class P2Ledger:
                 explicit[key] = drift                                 # the owner's explicit treatment
             else:
                 return "CUTOVER_BIN_DRIFT_UNEXPLAINED"
+        return unexplained, proven, explicit
+
+    def _rev3_final_check(self, date, entry, target, proven):
+        """ت8(ح): no residual on any control account; ROUND equals the proven-source items, each within its bound."""
+        items = self.proven_rounding(proven)
+        expected_round = -sum((v for _, v, _ in items), F(0))
+        posted_round = sum((a for acc, a in entry if acc == "ROUND"), F(0))
+        after = self.balances(date)
+        residual = {acc: after.get(acc, F(0)) - target[acc] for acc in target if after.get(acc, F(0)) != target[acc]}
+        out_of_bound = [n for n, v, bound in items if abs(v) > bound]
+        if residual or posted_round != expected_round or out_of_bound:
+            return None, {"residual": residual, "round_posted": posted_round, "round_proven": expected_round,
+                          "out_of_bound": out_of_bound}
+        return items, None
+
+    def _do_cutover_rev3(self, date, hist_gl, classified, drift_classified, fault):
+        checked = self._rev3_validate(hist_gl, classified, drift_classified)
+        if isinstance(checked, str):
+            return checked
+        unexplained, proven, explicit = checked
+        inv_ctrl, _ = self.control_accounts()
         saved = copy.deepcopy({k: v for k, v in self.__dict__.items() if k != "acct"})
         for acc, bal in hist_gl.items():
             self.lines.append((0, date - 1, acc, bal, "history"))
@@ -937,16 +960,10 @@ class P2Ledger:
             lines.append(("SUSPENSE", F("0.03")))
         entry = self._entry(date, lines, "cutover")
         # ت8(ح) final check, inside the same transaction: any failure undoes everything above
-        items = self.proven_rounding(proven)
-        expected_round = -sum((v for _, v, _ in items), F(0))
-        posted_round = sum((a for acc, a in entry if acc == "ROUND"), F(0))
-        after = self.balances(date)
-        residual = {acc: after.get(acc, F(0)) - target[acc] for acc in target if after.get(acc, F(0)) != target[acc]}
-        out_of_bound = [n for n, v, bound in items if abs(v) > bound]
-        if residual or posted_round != expected_round or out_of_bound:
+        items, failure = self._rev3_final_check(date, entry, target, proven)
+        if failure:
             self.__dict__.update(saved)
-            return ("CUTOVER_FINAL_CHECK_FAILED", {"residual": residual, "round_posted": posted_round,
-                                                   "round_proven": expected_round, "out_of_bound": out_of_bound})
+            return ("CUTOVER_FINAL_CHECK_FAILED", failure)
         out["entry"] = entry
         out["opening"] = target
         out["round_items"] = items
