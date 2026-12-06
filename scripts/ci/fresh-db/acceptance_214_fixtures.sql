@@ -9,7 +9,7 @@
 -- tested separately). Accounting periods: monthly, open, for the current local year and the next.
 --
 -- Users (suffix): a1 issuer (consume, return, stage_costs.create), a2 settings, a3 snapshot (create, approve),
--- a4 rounding close + reopen (explicit), a5 remap (explicit), a6 org admin without any explicit key,
+-- a4 rounding close + reopen (explicit), a5 remap (explicit), a6 org admin (only explicit key: accounting.journals.reverse, for G5),
 -- a7 rounding close only, a8 reports.financial.read.
 SET TimeZone = 'UTC';
 
@@ -51,6 +51,7 @@ SELECT r.role_id::uuid, p.id FROM (VALUES
   ('52140214-0000-0000-0000-0000000000c4', 'accounting.rounding_year.close'),
   ('52140214-0000-0000-0000-0000000000c4', 'accounting.rounding_year.reopen'),
   ('52140214-0000-0000-0000-0000000000c5', 'inventory.warehouse_account.remap'),
+  ('52140214-0000-0000-0000-0000000000c6', 'accounting.journals.reverse'),
   ('52140214-0000-0000-0000-0000000000c7', 'accounting.rounding_year.close'),
   ('52140214-0000-0000-0000-0000000000c8', 'reports.financial.read')
 ) r(role_id, key) JOIN public.permissions p ON p.permission_key = r.key;

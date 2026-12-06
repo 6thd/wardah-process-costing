@@ -86,6 +86,7 @@ CREATE FUNCTION pg_temp.bal(p_code text) RETURNS numeric LANGUAGE sql AS $fn$
 $fn$;
 CREATE FUNCTION pg_temp.entries() RETURNS bigint LANGUAGE sql AS $fn$
   SELECT count(*) FROM public.gl_entries WHERE org_id = '52140214-0000-0000-0000-0000000000a1'
+    AND journal_origin IS DISTINCT FROM 'manual'  -- G0/G7 manual entries are not counted
 $fn$;
 CREATE FUNCTION pg_temp.bin(p_product text) RETURNS numeric LANGUAGE sql AS $fn$
   SELECT stock_value FROM public.bins WHERE product_id = p_product::uuid AND warehouse_id = '52140214-0000-0000-0000-0000000000f1'
@@ -164,21 +165,55 @@ SELECT pg_temp.refused(format('SELECT pg_temp.fx(%L, %L)', '52140214-0000-0000-0
   format('to_jsonb(public.update_warehouse_gl_mapping(%L, %L, %L))', '52140214-0000-0000-0000-0000000000f1',
          '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-000000001320')),
   'WAREHOUSE_INVENTORY_REMAP_REQUIRES_RPC_214', 'W1c update_warehouse_gl_mapping raises (not swallowed) on an account change');
+SELECT pg_temp.refused(format('SELECT pg_temp.fx(%L, %L)', '52140214-0000-0000-0000-000000000a02',
+  format('(SELECT to_jsonb(public.update_warehouse_gl_mapping(%L, %L, %L)) FROM (SELECT set_config(''wardah.warehouse_remap_214'', pg_current_xact_id()::text, true)) x)',
+         '52140214-0000-0000-0000-0000000000f1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-000000001320')),
+  'WAREHOUSE_INVENTORY_REMAP_REQUIRES_RPC_214', 'W1d a client-set custom setting does not open the remap path through a definer function');
+SELECT pg_temp.ok(NOT has_table_privilege('authenticated', 'wardah_internal.inventory_gl_txn_markers_214', 'INSERT')
+                  AND NOT has_table_privilege('service_role', 'wardah_internal.inventory_gl_txn_markers_214', 'INSERT')
+                  AND NOT has_table_privilege('authenticated', 'wardah_internal.inventory_gl_system_entries_214', 'INSERT')
+                  AND NOT has_table_privilege('service_role', 'wardah_internal.inventory_gl_system_entries_214', 'INSERT'),
+                  'W1e no client role can write the transaction markers or the system-entry registry');
 SELECT pg_temp.refused($q$SELECT public.rpc_complete_manufacturing_order('{}'::jsonb)$q$, '0A000',
                        'L1 legacy completion retired, even for the owner');
 
+-- Before the cutover (mode none) the organization admin keeps a posted manual entry and a draft on the inventory
+-- control account 1310 (allowed: no control-account guard before p2). Used by G4/G5 after the cutover.
+CREATE FUNCTION pg_temp.manual_je(p_user uuid, p_ref_type text, p_ref_no text, p_idem text, p_acc uuid, p_amount numeric)
+RETURNS uuid LANGUAGE plpgsql AS $fn$
+BEGIN
+  RETURN (pg_temp.fx(p_user, format('public.rpc_create_manual_journal_entry(%L::jsonb)', jsonb_build_object(
+    'org_id', '52140214-0000-0000-0000-0000000000a1', 'entry_date', current_setting('f.l'), 'description', 'manual',
+    'reference_type', p_ref_type, 'reference_number', p_ref_no, 'idempotency_key', p_idem,
+    'lines', jsonb_build_array(
+      jsonb_build_object('account_id', p_acc, 'debit', p_amount, 'credit', 0),
+      jsonb_build_object('account_id', '52140214-0000-0000-0000-000000005991', 'debit', 0, 'credit', p_amount)))::text))->>'entry_id')::uuid;
+END
+$fn$;
+SELECT set_config('f.pre_posted', pg_temp.manual_je('52140214-0000-0000-0000-000000000a06', NULL, NULL, 'g214-pre-1',
+                  '52140214-0000-0000-0000-000000001310', 0.50)::text, false);
+SELECT pg_temp.fx('52140214-0000-0000-0000-000000000a06', format('public.rpc_post_manual_journal_entry(%L)', current_setting('f.pre_posted')));
+SELECT set_config('f.pre_draft', pg_temp.manual_je('52140214-0000-0000-0000-000000000a06', NULL, NULL, 'g214-pre-2',
+                  '52140214-0000-0000-0000-000000001310', 0.25)::text, false);
+SET CONSTRAINTS ALL IMMEDIATE;
+SET CONSTRAINTS ALL DEFERRED;
+SELECT pg_temp.ok((SELECT status FROM public.gl_entries WHERE id = current_setting('f.pre_posted')::uuid) = 'posted'
+                  AND (SELECT status FROM public.gl_entries WHERE id = current_setting('f.pre_draft')::uuid) = 'draft',
+                  'G0 before the cutover a manual entry on 1310 is still allowed (mode none)');
+
 -- ===========================================================================================================
 -- B. Mode p2 by fixture (what the cutover writes): cutover row at today, openings, opening entry.
+--    (The G0 manual entry already put 0.50 on 1310, so the opening entry brings it to 7.68 with 7.18.)
 --    Inventory 1310 = round2(P1 6.6667) + round2(P2 1.0050) = 6.67 + 1.01 = 7.68; WIP 1340 = round2(3.3333) = 3.33;
 --    1320 and 1399 (warehouse-linked, events) open at zero.
 -- ===========================================================================================================
 INSERT INTO public.gl_entries (id, org_id, entry_number, entry_date, entry_type, status, total_debit, total_credit, reference_type)
 VALUES ('52140214-0000-0000-0000-00000000c000', '52140214-0000-0000-0000-0000000000a1', 'GL214-CUT', current_setting('f.l')::date,
-        'adjustment', 'draft', 11.01, 11.01, 'INVENTORY_CUTOVER');
+        'adjustment', 'draft', 10.51, 10.51, 'INVENTORY_CUTOVER');
 INSERT INTO public.gl_entry_lines (org_id, tenant_id, entry_id, line_number, account_id, debit, credit) VALUES
-  ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-00000000c000', 1, '52140214-0000-0000-0000-000000001310', 7.68, 0),
+  ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-00000000c000', 1, '52140214-0000-0000-0000-000000001310', 7.18, 0),
   ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-00000000c000', 2, '52140214-0000-0000-0000-000000001340', 3.33, 0),
-  ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-00000000c000', 3, '52140214-0000-0000-0000-000000003200', 0, 11.01);
+  ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-00000000c000', 3, '52140214-0000-0000-0000-000000003200', 0, 10.51);
 UPDATE public.gl_entries SET status = 'posted' WHERE id = '52140214-0000-0000-0000-00000000c000';
 INSERT INTO wardah_internal.inventory_gl_openings_214 (org_id, account_id, role, opening, ledger_before) VALUES
   ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-000000001310', 'inventory', 7.68, 0),
@@ -188,6 +223,9 @@ INSERT INTO wardah_internal.inventory_gl_openings_214 (org_id, account_id, role,
 INSERT INTO wardah_internal.inventory_gl_cutover_214 (org_id, cutover_date, cutover_seq, entry_id)
 SELECT '52140214-0000-0000-0000-0000000000a1', current_setting('f.l')::date, max(entry_seq), '52140214-0000-0000-0000-00000000c000'
 FROM public.stock_ledger_entries;
+-- The cutover RPC registers its opening entry as a system entry (control accounts guard, §10b); the fixture does the same.
+INSERT INTO wardah_internal.inventory_gl_system_entries_214 (entry_id, org_id, source, source_ref)
+VALUES ('52140214-0000-0000-0000-00000000c000', '52140214-0000-0000-0000-0000000000a1', 'inventory_cutover', 'fixture');
 SELECT pg_temp.ok((pg_temp.recon()->>'all_balanced')::boolean AND pg_temp.recon()->>'method' = 'p2',
                   'B0 reconciliation at the cutover: method p2, every difference exactly zero');
 
@@ -285,6 +323,18 @@ SELECT pg_temp.ok(pg_temp.entries() = 6
                        FROM public.stock_ledger_entries WHERE org_id = '52140214-0000-0000-0000-0000000000a1' ORDER BY entry_seq DESC LIMIT 1)
                   AND (SELECT result ? 'gl' FROM wardah_internal.material_issue_events WHERE event_id = '52140214-0000-0000-0000-00000000e004'),
                   'F1c all-zero issue in an open period: accepted, no entry, gl_amount 0 with the account kept');
+-- A4c (review item 7): the all-zero movement of F1c is neither posted nor missing. The commit-time check passes
+-- (its pending rows were consumed by the poster), no pending row is left, and the reconciliation stays exactly zero;
+-- it is classified by its own row (gl_amount = 0 with the account), not as a movement without an entry.
+SET CONSTRAINTS wardah_internal.inventory_gl_pending_check_214 IMMEDIATE;
+SET CONSTRAINTS wardah_internal.inventory_gl_pending_check_214 DEFERRED;
+SELECT pg_temp.ok(NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_pending_214)
+                  AND (pg_temp.recon()->>'all_balanced')::boolean
+                  AND (SELECT count(*) FROM public.stock_ledger_entries s
+                       WHERE s.org_id = '52140214-0000-0000-0000-0000000000a1'
+                         AND s.entry_seq > (SELECT cutover_seq FROM wardah_internal.inventory_gl_cutover_214)
+                         AND (s.gl_amount IS NULL OR s.gl_account_id IS NULL)) = 0,
+                  'A4c all-zero movement: not treated as missing (commit check passes, nothing pending, recon zero, every row classified)');
 
 -- Mapping and gate refusals.
 UPDATE public.gl_event_mappings SET is_active = false
@@ -297,7 +347,7 @@ SELECT set_config('request.jwt.claim.sub', '52140214-0000-0000-0000-000000000a01
 SELECT pg_temp.refused($q$SELECT public.wardah_apply_stock_incoming_value_214('52140214-0000-0000-0000-0000000000a1',
   '52140214-0000-0000-0000-0000000002f1', '52140214-0000-0000-0000-0000000000f1', 0.1, 1.0,
   'Material Return', gen_random_uuid(), 'X', NULL::date, gen_random_uuid())
-  FROM (SELECT set_config('wardah.inventory_gl_gate_214', '', true)) AS fresh_transaction$q$, 'INVENTORY_GL_GATE_NOT_HELD', 'A4b a helper call without the gate after the cutover (marker of this transaction cleared = a fresh transaction)');
+  FROM (SELECT set_config('wardah.inventory_gl_gate_214', 'forged', true)) AS no_effect$q$, 'INVENTORY_GL_GATE_NOT_HELD', 'A4b a helper call without the gate after the cutover (a custom setting forges nothing)');
 -- INVENTORY_DATE_BEFORE_REMAP: WB's account changed (pre-cutover event) dated today + 5; a movement into WB today.
 SELECT pg_temp.refused($q$SELECT wardah_internal.inventory_gl_gate_take_214('52140214-0000-0000-0000-0000000000a1'),
   public.wardah_apply_stock_incoming('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000002f1',
@@ -315,6 +365,112 @@ $fn$;
 SELECT pg_temp.refused($q$SELECT pg_temp.k3c()$q$,
   'INVENTORY_GL_POSTING_MISSING', 'K3c a stock row of a gated writer that never posts cannot commit');
 SET CONSTRAINTS wardah_internal.inventory_gl_pending_check_214 DEFERRED;
+
+-- G (review item 1): after the cutover no entry may carry a line on an inventory/WIP control account unless an
+-- internal poster registered it in the same transaction. All attempts below are by the organization admin (a6),
+-- whose admin bypass passes every journal permission: the guard reads no permission. The check is deferred to
+-- COMMIT; here it is forced IMMEDIATE for the one call.
+CREATE FUNCTION pg_temp.imm(p_user uuid, p_call text) RETURNS void LANGUAGE plpgsql AS $fn$
+BEGIN
+  PERFORM pg_temp.fx(p_user, p_call);
+  SET CONSTRAINTS zz_inventory_gl_control_account_guard_214 IMMEDIATE;
+  SET CONSTRAINTS zz_inventory_gl_control_account_guard_214 DEFERRED;
+END
+$fn$;
+CREATE FUNCTION pg_temp.imm_je(p_ref_type text, p_ref_no text, p_idem text, p_acc uuid) RETURNS void LANGUAGE plpgsql AS $fn$
+BEGIN
+  PERFORM pg_temp.manual_je('52140214-0000-0000-0000-000000000a06', p_ref_type, p_ref_no, p_idem, p_acc, 1.00);
+  SET CONSTRAINTS zz_inventory_gl_control_account_guard_214 IMMEDIATE;
+  SET CONSTRAINTS zz_inventory_gl_control_account_guard_214 DEFERRED;
+END
+$fn$;
+SELECT pg_temp.refused($q$SELECT pg_temp.imm_je(NULL, NULL, 'g214-1', '52140214-0000-0000-0000-000000001310')$q$,
+                       'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY', 'G1 manual draft on the inventory control account (org admin)');
+SELECT pg_temp.refused($q$SELECT pg_temp.imm_je(NULL, NULL, 'g214-1w', '52140214-0000-0000-0000-000000001340')$q$,
+                       'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY', 'G1w manual draft on the WIP control account (org admin)');
+SELECT pg_temp.refused($q$SELECT pg_temp.imm_je(NULL, NULL, 'g214-1x', '52140214-0000-0000-0000-000000001399')$q$,
+                       'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY', 'G1x manual draft on an account linked only through a remap event');
+-- Forged reference: the system entry's reference type and number, an issue-like key, a system-like description.
+SELECT pg_temp.refused(format($q$SELECT pg_temp.imm_je('MATERIAL_ISSUE', %L, %L, '52140214-0000-0000-0000-000000001340')$q$,
+                              (SELECT g.reference_number FROM wardah_internal.inventory_gl_system_entries_214 r
+                               JOIN public.gl_entries g ON g.id = r.entry_id WHERE r.source = 'material_issue' LIMIT 1),
+                              'mfg-issue-214:manual-event:' || gen_random_uuid()::text),
+                       'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY', 'G2 forged reference of a system issue entry');
+SELECT pg_temp.refused(format($q$SELECT pg_temp.imm(%L, %L)$q$, '52140214-0000-0000-0000-000000000a06',
+                              format('to_jsonb(public.rpc_post_manual_event_journal(''MATERIAL_ISSUE'', 1.00, ''forged'', ''MATERIAL_ISSUE'', gen_random_uuid(), %L, ''g214-ev'', %L::date))',
+                                     '52140214-0000-0000-0000-0000000000a1', current_setting('f.l'))),
+                       'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY', 'G3 the event journal path with the MATERIAL_ISSUE mapping (org admin)');
+SELECT pg_temp.refused(format($q$SELECT pg_temp.imm(%L, %L)$q$, '52140214-0000-0000-0000-000000000a06',
+                              format('to_jsonb(public.rpc_post_manual_journal_entry(%L))', current_setting('f.pre_draft'))),
+                       'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY', 'G4 posting a draft made before the cutover');
+SELECT pg_temp.refused(format($q$SELECT pg_temp.imm(%L, %L)$q$, '52140214-0000-0000-0000-000000000a06',
+                              format('to_jsonb(public.rpc_reverse_manual_journal_entry(%L, ''undo'', %L::date))',
+                                     current_setting('f.pre_posted'), current_setting('f.l'))),
+                       'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY', 'G5 reversing a manual entry on 1310 posted before the cutover');
+SELECT pg_temp.refused(format($q$SELECT pg_temp.imm(%L, %L)$q$, '52140214-0000-0000-0000-000000000a06',
+                              format('to_jsonb(public.rpc_reverse_manual_journal_entry(%L, ''undo'', %L::date))',
+                                     (SELECT entry_id FROM wardah_internal.inventory_gl_system_entries_214 WHERE source = 'material_issue' LIMIT 1),
+                                     current_setting('f.l'))),
+                       'JOURNAL_SYSTEM_ENTRY_REQUIRES_SOURCE_DOCUMENT_REVERSAL', 'G5s reversing a system issue entry (178 refuses first; the control guard would too)');
+SELECT pg_temp.imm('52140214-0000-0000-0000-000000000a06',
+                   format('to_jsonb(public.rpc_delete_manual_journal_entry(%L))', current_setting('f.pre_draft')));
+SELECT pg_temp.ok(NOT EXISTS (SELECT 1 FROM public.gl_entries WHERE id = current_setting('f.pre_draft')::uuid AND status = 'posted'),
+                  'G6 the earlier draft can still be deleted or cancelled (it never posts)');
+SELECT pg_temp.imm_je(NULL, NULL, 'g214-7', '52140214-0000-0000-0000-000000005990');
+SELECT pg_temp.ok(true, 'G7 a manual draft on accounts that are not control accounts is unaffected');
+-- V (review item 5): FIFO and LIFO keep their queue cost (not the weighted average); only the stored value is rounded
+-- once to 4dp. Receipts 2 kg x 1.00 then 3 kg for 4.0000 (rate 1.333333). Weighted average of 3 kg would be 3.6000.
+-- Inside a savepoint (the stock rows of this block are not posted; it is rolled back).
+SAVEPOINT v214;
+INSERT INTO public.products (id, org_id, code, name, base_uom_id, valuation_method, is_stockable)
+SELECT v.id::uuid, '52140214-0000-0000-0000-0000000000a1', v.code, v.code, (SELECT id FROM public.uoms WHERE code = 'KG' AND org_id IS NULL), v.m::public.valuation_method_enum, true
+FROM (VALUES ('52140214-0000-0000-0000-0000000002f5', 'GL214-FIFO', 'FIFO'), ('52140214-0000-0000-0000-0000000002f6', 'GL214-LIFO', 'LIFO'),
+             ('52140214-0000-0000-0000-0000000002f7', 'GL214-WAVG', 'Weighted Average')) v(id, code, m);
+SELECT wardah_internal.inventory_gl_gate_take_214('52140214-0000-0000-0000-0000000000a1');
+SELECT public.wardah_apply_stock_incoming('52140214-0000-0000-0000-0000000000a1', p::uuid, '52140214-0000-0000-0000-0000000000f1',
+         2, 1.00, 'Manual Stock Movement', gen_random_uuid(), 'V214-R1', NULL::date, NULL::uuid),
+       public.wardah_apply_stock_incoming_value_214('52140214-0000-0000-0000-0000000000a1', p::uuid, '52140214-0000-0000-0000-0000000000f1',
+         3, 4.0000, 'Manual Stock Movement', gen_random_uuid(), 'V214-R2', NULL::date, NULL::uuid)
+FROM unnest(ARRAY['52140214-0000-0000-0000-0000000002f5', '52140214-0000-0000-0000-0000000002f6']) p;
+CREATE FUNCTION pg_temp.vout(p_product text, p_qty numeric) RETURNS numeric LANGUAGE sql AS $fn$
+  SELECT (public.wardah_apply_stock_outgoing('52140214-0000-0000-0000-0000000000a1', p_product::uuid, '52140214-0000-0000-0000-0000000000f1',
+            p_qty, 'Manual Stock Movement', gen_random_uuid(), 'V214-I', NULL::date, NULL::uuid)->>'stock_value_difference')::numeric
+$fn$;
+CREATE FUNCTION pg_temp.vbin(p_product text) RETURNS numeric LANGUAGE sql AS $fn$
+  SELECT stock_value FROM public.bins WHERE product_id = p_product::uuid AND warehouse_id = '52140214-0000-0000-0000-0000000000f1'
+$fn$;
+SELECT set_config('f.v', pg_temp.vout('52140214-0000-0000-0000-0000000002f5', 3)::text, false);
+SELECT pg_temp.ok(current_setting('f.v')::numeric = -3.3333 AND pg_temp.vbin('52140214-0000-0000-0000-0000000002f5') = 2.6667,
+                  'V1 FIFO partial: 2 x 1.00 + 1 x 1.333333 = 3.3333 (oldest first; not the average 3.6000)');
+SELECT set_config('f.v', pg_temp.vout('52140214-0000-0000-0000-0000000002f5', 2)::text, false);
+SELECT pg_temp.ok(current_setting('f.v')::numeric = -2.6667 AND pg_temp.vbin('52140214-0000-0000-0000-0000000002f5') = 0
+                  AND (SELECT stock_queue FROM public.bins WHERE product_id = '52140214-0000-0000-0000-0000000002f5'::uuid
+                       AND warehouse_id = '52140214-0000-0000-0000-0000000000f1') = '[]'::jsonb,
+                  'V2 FIFO full: the remaining quantity takes the remaining value exactly; queue empty');
+SELECT set_config('f.v', pg_temp.vout('52140214-0000-0000-0000-0000000002f6', 3)::text, false);
+SELECT pg_temp.ok(current_setting('f.v')::numeric = -4.0000 AND pg_temp.vbin('52140214-0000-0000-0000-0000000002f6') = 2.0000,
+                  'V3 LIFO partial: 3 x 1.333333 = 3.999999 -> 4.0000 (newest first; not the average 3.6000)');
+SELECT set_config('f.v', pg_temp.vout('52140214-0000-0000-0000-0000000002f6', 2)::text, false);
+SELECT pg_temp.ok(current_setting('f.v')::numeric = -2.0000 AND pg_temp.vbin('52140214-0000-0000-0000-0000000002f6') = 0,
+                  'V4 LIFO full: the remaining quantity takes the remaining value exactly');
+-- Unexplained negative value: a bin whose value no longer covers its queue cost, or a negative bin value, is refused
+-- (before 214 it was capped at zero silently). The corrupt bins are prepared by the owner with the bin guards
+-- disabled inside this savepoint only (test data preparation, not an operational path).
+SELECT public.wardah_apply_stock_incoming('52140214-0000-0000-0000-0000000000a1', p::uuid, '52140214-0000-0000-0000-0000000000f1',
+         2, 1.00, 'Manual Stock Movement', gen_random_uuid(), 'V214-R3', NULL::date, NULL::uuid)
+FROM unnest(ARRAY['52140214-0000-0000-0000-0000000002f5', '52140214-0000-0000-0000-0000000002f7']) p;
+DELETE FROM wardah_internal.inventory_gl_pending_214;  -- this block's unposted rows (rolled back with the savepoint)
+SET CONSTRAINTS ALL IMMEDIATE;
+SET CONSTRAINTS ALL DEFERRED;
+ALTER TABLE public.bins DISABLE TRIGGER USER;
+UPDATE public.bins SET stock_value = 0.5000 WHERE product_id = '52140214-0000-0000-0000-0000000002f5' AND warehouse_id = '52140214-0000-0000-0000-0000000000f1';
+UPDATE public.bins SET stock_value = -0.0100 WHERE product_id = '52140214-0000-0000-0000-0000000002f7' AND warehouse_id = '52140214-0000-0000-0000-0000000000f1';
+ALTER TABLE public.bins ENABLE TRIGGER USER;
+SELECT pg_temp.refused($q$SELECT pg_temp.vout('52140214-0000-0000-0000-0000000002f5', 1)$q$, 'STOCK_VALUE_NEGATIVE_UNEXPLAINED',
+                       'V5 FIFO partial issue whose queue cost (1.0000) exceeds the bin value (0.5000)');
+SELECT pg_temp.refused($q$SELECT pg_temp.vout('52140214-0000-0000-0000-0000000002f7', 1)$q$, 'STOCK_VALUE_NEGATIVE_UNEXPLAINED',
+                       'V6 weighted-average issue from a negative bin value');
+ROLLBACK TO SAVEPOINT v214;
 SELECT set_config('request.jwt.claim.sub', '', false);
 
 -- Post-cutover remap of WA (1310 -> 1320) today: two zero-value rows per bin (P1 6.6657 -> -6.67 on 1310, +6.67 on
@@ -375,7 +531,7 @@ BEGIN
   VALUES (v, '52140214-0000-0000-0000-0000000000a1', 'GL214-R-' || substr(v::text, 1, 8), p_date, 'manual', 'draft', abs(p_amount), abs(p_amount));
   INSERT INTO public.gl_entry_lines (org_id, tenant_id, entry_id, line_number, account_id, debit, credit) VALUES
     ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', v, 1, '52140214-0000-0000-0000-000000005990', GREATEST(p_amount, 0), GREATEST(-p_amount, 0)),
-    ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', v, 2, '52140214-0000-0000-0000-000000001399', GREATEST(-p_amount, 0), GREATEST(p_amount, 0));
+    ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', v, 2, '52140214-0000-0000-0000-000000005991', GREATEST(-p_amount, 0), GREATEST(p_amount, 0));
   UPDATE public.gl_entries SET status = 'posted' WHERE id = v;
 END
 $fn$;
@@ -435,7 +591,7 @@ SELECT pg_temp.ok((SELECT e.amount = 0.02 AND e.cycle_no = 2 AND g.entry_date = 
                           AND g.idempotency_key = 'rounding-year:' || e.id::text
                    FROM wardah_internal.rounding_year_events_214 e JOIN public.gl_entries g ON g.id = e.entry_id
                    ORDER BY e.event_seq DESC LIMIT 1)
-                  AND pg_temp.bal('5990') = 0 AND pg_temp.bal('3200') = -11.01 + 0.02,
+                  AND pg_temp.bal('5990') = 0 AND pg_temp.bal('3200') = -10.51 + 0.02,
                   'Y1b/Y8 debit 0.02: close entry Dr RE / Cr rounding, last day of the year, in a closed period');
 SELECT pg_temp.refused(format('SELECT pg_temp.rounding_line(%L::date, 0.05)', current_setting('f.ye')),
                        'PERIOD_CLOSED', 'Y8d another entry on the same date in the same transaction, without an event');
@@ -443,6 +599,27 @@ SELECT pg_temp.refused($q$INSERT INTO public.gl_entries (org_id, entry_number, e
                           VALUES ('52140214-0000-0000-0000-0000000000a1', 'GL214-FORGED', current_setting('f.ye')::date, 'manual',
                                   'draft', 'ROUNDING_YEAR_CLOSE')$q$,
                        'ROUNDING_YEAR_CLOSE_FORGED', 'Y6 a ROUNDING_YEAR_CLOSE entry without its event (owner insert)');
+-- Y6b (review item 2): a forged close entry cannot be written by any path (Y6). To show that the reconciliation would
+-- still expose one, it is prepared here in an isolated savepoint with the guards disabled by the owner in this test
+-- database only; the identity does not exclude an unregistered entry, so the rounding difference appears.
+SET CONSTRAINTS ALL IMMEDIATE;
+SET CONSTRAINTS ALL DEFERRED;
+SAVEPOINT y6b;
+SELECT set_config('f.rd', pg_temp.recon()->'p2'->'rounding'->>'difference', false);
+ALTER TABLE public.gl_entries DISABLE TRIGGER USER;
+ALTER TABLE public.gl_entry_lines DISABLE TRIGGER USER;
+INSERT INTO public.gl_entries (id, org_id, entry_number, entry_date, entry_type, status, total_debit, total_credit, reference_type)
+VALUES ('52140214-0000-0000-0000-00000000f06b', '52140214-0000-0000-0000-0000000000a1', 'GL214-FORGED-B', current_setting('f.l')::date,
+        'adjustment', 'posted', 0.07, 0.07, 'ROUNDING_YEAR_CLOSE');
+INSERT INTO public.gl_entry_lines (org_id, tenant_id, entry_id, line_number, account_id, debit, credit) VALUES
+  ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-00000000f06b', 1, '52140214-0000-0000-0000-000000005990', 0, 0.07),
+  ('52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-0000000000a1', '52140214-0000-0000-0000-00000000f06b', 2, '52140214-0000-0000-0000-000000003200', 0.07, 0);
+ALTER TABLE public.gl_entries ENABLE TRIGGER USER;
+ALTER TABLE public.gl_entry_lines ENABLE TRIGGER USER;
+SELECT pg_temp.ok((pg_temp.recon()->'p2'->'rounding'->>'difference')::numeric = current_setting('f.rd')::numeric - 0.07
+                  AND NOT (pg_temp.recon()->>'all_balanced')::boolean,
+                  'Y6b a forged close entry prepared in isolation is not excluded by the identity: its 0.07 shows as a difference');
+ROLLBACK TO SAVEPOINT y6b;
 -- Flush this transaction's deferred checks first (ALTER TABLE refuses while trigger events are pending).
 SET CONSTRAINTS ALL IMMEDIATE;
 SET CONSTRAINTS ALL DEFERRED;
@@ -515,6 +692,42 @@ ROLLBACK TO SAVEPOINT y13;
 SELECT pg_temp.ok((SELECT prosrc = E'\nBEGIN\n  RETURN;\nEND\n' FROM pg_proc
                    WHERE oid = 'wardah_internal.rounding_year_engine_gate_214(uuid,integer,text)'::regprocedure),
                   'Y13c the hook body in 214 is RETURN only');
+
+-- I1 (review item 2): the corrupt data of Y8e, Y9c and V5/V6 is prepared only inside savepoints of this test, with
+-- the guards disabled by the owner; nothing of it survives, and 214 offers no operational bypass: every 214 guard
+-- trigger is enabled, and no 214 function reads session_replication_role or a bypass setting.
+SELECT pg_temp.ok(
+  NOT EXISTS (SELECT 1 FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid
+              WHERE NOT t.tgisinternal AND f.proname ~ '_214$' AND t.tgenabled <> 'O')
+  AND (SELECT count(*) FROM pg_trigger t JOIN pg_proc f ON f.oid = t.tgfoid WHERE NOT t.tgisinternal AND f.proname ~ '_214$') >= 15
+  AND NOT EXISTS (SELECT 1 FROM pg_trigger WHERE NOT tgisinternal AND tgenabled <> 'O'
+                  AND tgrelid IN ('public.gl_entries'::regclass, 'public.gl_entry_lines'::regclass, 'public.bins'::regclass,
+                                  'public.stock_ledger_entries'::regclass))
+  AND NOT EXISTS (SELECT 1 FROM pg_proc WHERE (proname ~ '_214$' OR proname = 'post_registered_period_end_entry')
+                  AND prosrc ~* 'session_replication_role|bypass|skip_guard|wardah\.allow')
+  AND NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_txn_markers_214),
+  'I1 no corrupt data or disabled guard left; no operational bypass in 214; no transaction marker left behind');
+
+-- L2 (review item 4): in every writer body the gate call precedes every lock statement (row locks, the 206/207/191
+-- lock helpers, advisory locks). Real-session proof for the issue and the return: acceptance_214_concurrency.sh.
+CREATE FUNCTION pg_temp.gate_first(p_src text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $fn$
+  SELECT g.pos IS NOT NULL AND (l.pos IS NULL OR g.pos < l.pos)
+  FROM (SELECT min(m.pos) AS pos FROM (SELECT position(t IN p_src) AS pos
+          FROM unnest(ARRAY['inventory_gl_gate_take_214(', 'inventory_gl_writer_begin_214(']) t) m WHERE m.pos > 0) g,
+       (SELECT min(m.pos) AS pos FROM (SELECT (regexp_match(p_src, t, 'in'))[1] AS hit,
+                                              length(substring(p_src FROM '(?is)^(.*?)' || t)) AS pos
+          FROM unnest(ARRAY['for update', 'for share', 'perform\s+[a-z_.]*lock[a-z_0-9]*\(', 'pg_advisory']) t) m
+        WHERE m.pos IS NOT NULL) l
+$fn$;
+SELECT pg_temp.ok(bool_and(pg_temp.gate_first(prosrc)) AND count(*) = 4, 'L2 gate first in the issue, return, backflush and approval bodies')
+FROM pg_proc WHERE oid IN ('public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)'::regprocedure,
+                           'public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid)'::regprocedure,
+                           'wardah_internal.mfg_backflush_on_approve_207(uuid,uuid)'::regprocedure,
+                           'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)'::regprocedure);
+SELECT pg_temp.ok(NOT pg_temp.gate_first(E'BEGIN\n  PERFORM wardah_internal.mfg_production_lock_mo_206(v_mo);\n  PERFORM wardah_internal.inventory_gl_gate_take_214(p_org);\nEND')
+                  AND NOT pg_temp.gate_first(E'BEGIN\n  PERFORM 1 FROM public.manufacturing_orders WHERE id = x FOR UPDATE;\n  PERFORM wardah_internal.inventory_gl_writer_begin_214(p_org, d);\nEND')
+                  AND NOT pg_temp.gate_first(E'BEGIN\n  PERFORM 1;\nEND'),
+                  'L2n negative control: a lock before the gate, or no gate at all, is detected');
 
 -- Every deferred check of the whole run (184 integrity, pending GL, rounding entry shape) fires here as at COMMIT.
 SET CONSTRAINTS ALL IMMEDIATE;

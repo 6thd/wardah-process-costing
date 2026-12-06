@@ -40,6 +40,8 @@
 --   public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)       gate, P2 entry per event
 --   wardah_internal.mfg_backflush_on_approve_207(uuid,uuid)       gate, value reversal, P2 entry per record
 --   public.rpc_return_material_issue_207(...)                     gate, cumulative value, value incoming, P2 entry
+--   public.rpc_transition_production_entry_206(...)               gate first on every approval (the auto-issue path:
+--                                                                 calendar, order and record locks come after it)
 --   public.rpc_set_gl_event_mapping(...)                          ROUNDING_DIFFERENCE: one P&L account
 --   public.update_warehouse_gl_mapping(uuid x 7)                  inventory account change refused, not swallowed
 --   public.rpc_complete_manufacturing_order(jsonb)                retired (0A000 LEGACY_COMPLETION_RETIRED_214)
@@ -74,6 +76,7 @@ BEGIN
     ('public.rpc_consume_material_event(uuid,uuid,uuid,jsonb)', 'b60f2ec24e05aae8134f0d1bdca9b1a7', 'CONSUME'),
     ('wardah_internal.mfg_backflush_on_approve_207(uuid,uuid)', 'a5c0635e16c919aa1486d499d9ab0b59', 'BACKFLUSH'),
     ('public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid)', 'cc2e82558badf7eea44f8515c5adc84f', 'RETURN'),
+    ('public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)', '4ae3448264254a873450f39a9f23984d', 'TRANSITION'),
     ('wardah_internal.mfg_issue_capture_manual_207()', '55c427b135627cdb7961d09d7dc02923', 'CAPTURE'),
     ('wardah_internal.mfg_issue_wip_add_207(uuid,numeric)', 'd2f9ac9e6f54ab1f5b2bee803e732de2', 'WIP_ADD'),
     ('public.rpc_set_gl_event_mapping(uuid,text,text,text,text,text,boolean)', '68a55461e73a5829728b45f430d4db59', 'SET_MAPPING'),
@@ -332,13 +335,38 @@ CREATE TABLE wardah_internal.inventory_gl_pending_214 (
   CHECK ((kind = 'sle') = (sle_id IS NOT NULL)),
   CHECK ((kind = 'wip') = (wip_id IS NOT NULL))
 );
+-- 9. System entries on control accounts (review 2026-12-06, item 1): the only proof that an entry carrying a line on
+--    an inventory or WIP control account comes from a system movement. Written only by the internal posters, in the
+--    transaction that creates the entry (xact), never by a client; reference_type, entry_type and journal_origin are
+--    not trusted on their own.
+CREATE TABLE wardah_internal.inventory_gl_system_entries_214 (
+  entry_id uuid PRIMARY KEY REFERENCES public.gl_entries(id) DEFERRABLE INITIALLY DEFERRED,
+  org_id uuid NOT NULL REFERENCES public.organizations(id),
+  source text NOT NULL CHECK (source IN ('material_issue', 'warehouse_remap', 'inventory_cutover')),
+  source_ref text NOT NULL,
+  xact xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id(),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- 10. Transaction markers (review 2026-12-06, items 1 and 2): which gate this transaction holds and whether the remap
+--     RPC is running in it. Rows, not settings: a client can set any custom setting with set_config, but cannot write
+--     this table, so a marker cannot be forged through another SECURITY DEFINER path. Each row is removed by the
+--     function that set it before its transaction ends (the poster for 'gate', the remap RPC for 'remap').
+CREATE TABLE wardah_internal.inventory_gl_txn_markers_214 (
+  xact xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id(),
+  kind text NOT NULL CHECK (kind IN ('gate', 'remap')),
+  org_id uuid NOT NULL,
+  PRIMARY KEY (xact, kind, org_id)
+);
+
 CREATE UNIQUE INDEX inventory_gl_pending_214_wip ON wardah_internal.inventory_gl_pending_214(xact, wip_id) WHERE kind = 'wip';
 CREATE INDEX inventory_gl_pending_214_xact ON wardah_internal.inventory_gl_pending_214(xact, org_id);
 
 REVOKE ALL ON wardah_internal.inventory_gl_gates_214, wardah_internal.inventory_gl_cutover_214,
   wardah_internal.inventory_gl_openings_214, wardah_internal.inventory_gl_rounding_sources_214,
   wardah_internal.warehouse_account_events_214, wardah_internal.inventory_gl_cutover_classifications_214,
-  wardah_internal.rounding_year_events_214, wardah_internal.inventory_gl_pending_214
+  wardah_internal.rounding_year_events_214, wardah_internal.inventory_gl_pending_214,
+  wardah_internal.inventory_gl_system_entries_214, wardah_internal.inventory_gl_txn_markers_214
   FROM PUBLIC, anon, authenticated, service_role;
 
 -- Append-only guards (registries, openings, cutover, classifications, sources).
@@ -361,7 +389,7 @@ DECLARE
 BEGIN
   FOREACH v_t IN ARRAY ARRAY['rounding_year_events_214', 'warehouse_account_events_214', 'inventory_gl_openings_214',
                              'inventory_gl_cutover_214', 'inventory_gl_cutover_classifications_214',
-                             'inventory_gl_rounding_sources_214'] LOOP
+                             'inventory_gl_rounding_sources_214', 'inventory_gl_system_entries_214'] LOOP
     EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE OR DELETE ON wardah_internal.%I FOR EACH ROW '
                    'EXECUTE FUNCTION wardah_internal.append_only_guard_214()', v_t || '_append_only', v_t);
     EXECUTE format('CREATE TRIGGER %I BEFORE TRUNCATE ON wardah_internal.%I FOR EACH STATEMENT '
@@ -410,32 +438,40 @@ SECURITY DEFINER
 SET search_path = ''
 AS $fn$
 DECLARE
-  v_x text := pg_catalog.pg_current_xact_id()::text;
-  v_cur text := COALESCE(pg_catalog.current_setting('wardah.inventory_gl_gate_214', true), '');
+  v_mode text;
 BEGIN
   PERFORM 1 FROM wardah_internal.inventory_gl_gates_214 WHERE org_id = p_org FOR SHARE;
   IF NOT FOUND THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'INVENTORY_GL_GATE_MISSING';
   END IF;
-  IF split_part(v_cur, ':', 1) <> v_x THEN
-    v_cur := v_x || ':';
+  v_mode := wardah_internal.inventory_gl_mode_214(p_org);
+  IF v_mode = 'p2' THEN  -- only p2 checks the marker; the poster removes it
+    INSERT INTO wardah_internal.inventory_gl_txn_markers_214(kind, org_id) VALUES ('gate', p_org) ON CONFLICT DO NOTHING;
   END IF;
-  IF position(p_org::text IN v_cur) = 0 THEN
-    PERFORM pg_catalog.set_config('wardah.inventory_gl_gate_214', v_cur || p_org::text || ',', true);
-  END IF;
-  RETURN wardah_internal.inventory_gl_mode_214(p_org);
+  RETURN v_mode;
 END
 $fn$;
+
+CREATE FUNCTION wardah_internal.inventory_gl_marker_held_214(p_kind text, p_org uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  SELECT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_txn_markers_214 m
+                 WHERE m.xact = pg_catalog.pg_current_xact_id() AND m.kind = p_kind AND m.org_id = p_org)
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_marker_held_214(text,uuid) FROM PUBLIC, anon, authenticated, service_role;
 
 CREATE FUNCTION wardah_internal.inventory_gl_gate_held_214(p_org uuid)
 RETURNS boolean
 LANGUAGE sql
 STABLE
+SECURITY DEFINER
 SET search_path = ''
 AS $fn$
-  SELECT split_part(COALESCE(pg_catalog.current_setting('wardah.inventory_gl_gate_214', true), ''), ':', 1)
-           = pg_catalog.pg_current_xact_id()::text
-     AND position(p_org::text IN COALESCE(pg_catalog.current_setting('wardah.inventory_gl_gate_214', true), '')) > 0
+  SELECT wardah_internal.inventory_gl_marker_held_214('gate', p_org)
 $fn$;
 
 CREATE FUNCTION wardah_internal.rounding_fy_of_214(p_org uuid, p_date date)
@@ -549,21 +585,17 @@ AS $fn$
   WHERE e.warehouse_id = p_warehouse ORDER BY e.event_date DESC, e.event_seq DESC LIMIT 1
 $fn$;
 
-DO $revoke$
-DECLARE
-  v_f text;
-BEGIN
-  FOREACH v_f IN ARRAY ARRAY[
-    'wardah_internal.inventory_gl_mode_214(uuid)', 'wardah_internal.inventory_gl_gate_take_214(uuid)',
-    'wardah_internal.inventory_gl_gate_held_214(uuid)', 'wardah_internal.rounding_fy_of_214(uuid,date)',
-    'wardah_internal.rounding_fy_start_214(uuid,integer)', 'wardah_internal.rounding_fy_end_214(uuid,integer)',
-    'wardah_internal.rounding_year_state_214(uuid,integer)', 'wardah_internal.inventory_gl_assert_period_214(uuid,date)',
-    'wardah_internal.inventory_gl_writer_begin_214(uuid,date,boolean)',
-    'wardah_internal.inventory_gl_event_account_214(uuid,text)', 'wardah_internal.warehouse_last_remap_date_214(uuid)'] LOOP
-    EXECUTE format('REVOKE ALL ON FUNCTION %s FROM PUBLIC, anon, authenticated, service_role', v_f);
-  END LOOP;
-END
-$revoke$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_mode_214(uuid) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_gate_take_214(uuid) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_gate_held_214(uuid) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.rounding_fy_of_214(uuid,date) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.rounding_fy_start_214(uuid,integer) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.rounding_fy_end_214(uuid,integer) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.rounding_year_state_214(uuid,integer) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_assert_period_214(uuid,date) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_writer_begin_214(uuid,date,boolean) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_event_account_214(uuid,text) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.warehouse_last_remap_date_214(uuid) FROM PUBLIC, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- 4. SLE and WIP triggers (§4.3, §4.5): in mode p2 the gate, the cutover date, the warehouse account and its last
@@ -580,8 +612,7 @@ DECLARE
   v_cut wardah_internal.inventory_gl_cutover_214;
   v_acc uuid;
   v_last date;
-  v_remap boolean := COALESCE(pg_catalog.current_setting('wardah.warehouse_remap_214', true), '')
-                     = pg_catalog.pg_current_xact_id()::text;
+  v_remap boolean := wardah_internal.inventory_gl_marker_held_214('remap', NEW.org_id);
 BEGIN
   SELECT * INTO v_cut FROM wardah_internal.inventory_gl_cutover_214 WHERE org_id = NEW.org_id;
   IF NOT FOUND THEN
@@ -708,6 +739,7 @@ DECLARE
   v_n int := 0;
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_pending_214 WHERE xact = v_x AND org_id = p_org) THEN
+    DELETE FROM wardah_internal.inventory_gl_txn_markers_214 WHERE xact = v_x AND kind = 'gate' AND org_id = p_org;
     RETURN NULL;
   END IF;
   IF wardah_internal.inventory_gl_mode_214(p_org) <> 'p2' THEN
@@ -750,6 +782,7 @@ BEGIN
       'debit', GREATEST(v_round, 0), 'credit', GREATEST(-v_round, 0), 'description', 'rounding');
   END IF;
   DELETE FROM wardah_internal.inventory_gl_pending_214 WHERE xact = v_x AND org_id = p_org;
+  DELETE FROM wardah_internal.inventory_gl_txn_markers_214 WHERE xact = v_x AND kind = 'gate' AND org_id = p_org;
   IF jsonb_array_length(v_lines) = 0 THEN
     RETURN jsonb_build_object('posted', false, 'reason', 'ALL_LINES_ZERO', 'entry_date', v_date);
   END IF;
@@ -760,6 +793,8 @@ BEGIN
   IF COALESCE((v_res->>'duplicate')::boolean, false) THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'INVENTORY_GL_ENTRY_ALREADY_POSTED: ' || p_idempotency_key;
   END IF;
+  INSERT INTO wardah_internal.inventory_gl_system_entries_214(entry_id, org_id, source, source_ref)
+  VALUES ((v_res->>'entry_id')::uuid, p_org, 'material_issue', p_idempotency_key);
   IF v_round <> 0 THEN
     INSERT INTO wardah_internal.inventory_gl_rounding_sources_214(org_id, entry_id, amount, sle_ids, wip_ids)
     VALUES (p_org, (v_res->>'entry_id')::uuid, v_round, v_sle, v_wips);
@@ -790,11 +825,19 @@ BEGIN
         E'    ''cogs'', round(v_cogs, 6),'],
       ARRAY[
         E'  v_cogs numeric := 0;\n  v_svd numeric;\n',
-        E'    -- 214 (t2): one stored value per movement; the full quantity takes the full value; bin = prev + svd.\n' ||
-        E'    v_svd := CASE WHEN v_new_qty = 0 THEN -v_prev_value ELSE -LEAST(round(v_cogs, 4), v_prev_value) END;\n' ||
+        E'    -- 214 (t2): FIFO/LIFO keep their queue cost (the batches taken above, oldest or newest first); only the\n' ||
+        E'    -- stored value is rounded once to 4dp, and the full quantity takes the full value; bin = prev + svd.\n' ||
+        E'    -- A value that would go below zero is not capped silently (review 2026-12-06, item 5).\n' ||
+        E'    IF v_prev_value < 0 OR (v_new_qty > 0 AND round(v_cogs, 4) > v_prev_value) THEN\n' ||
+        E'      RAISE EXCEPTION USING ERRCODE = ''23514'', MESSAGE = format(''STOCK_VALUE_NEGATIVE_UNEXPLAINED: value=%s, cost=%s'', v_prev_value, round(v_cogs, 4));\n' ||
+        E'    END IF;\n' ||
+        E'    v_svd := CASE WHEN v_new_qty = 0 THEN -v_prev_value ELSE -round(v_cogs, 4) END;\n' ||
         E'    v_cogs := -v_svd;\n' ||
         E'    v_new_value := v_prev_value + v_svd;\n    IF v_new_qty = 0 THEN',
         E'    -- 214 (t2): svd = -round(qty x prev_value / prev_qty, 4); the full quantity takes the full value.\n' ||
+        E'    IF v_prev_value < 0 THEN\n' ||
+        E'      RAISE EXCEPTION USING ERRCODE = ''23514'', MESSAGE = format(''STOCK_VALUE_NEGATIVE_UNEXPLAINED: value=%s, cost=%s'', v_prev_value, round(p_qty * v_prev_value / v_prev_qty, 4));\n' ||
+        E'    END IF;\n' ||
         E'    v_svd := CASE WHEN v_new_qty = 0 THEN -v_prev_value ELSE -round(p_qty * v_prev_value / v_prev_qty, 4) END;\n' ||
         E'    v_cogs := -v_svd;\n' ||
         E'    v_new_value := v_prev_value + v_svd;',
@@ -906,6 +949,18 @@ SELECT pg_temp.m214_edit('wardah_internal.mfg_backflush_on_approve_207(uuid,uuid
     E'    ''released'', v_released, ''gl'', v_gl,\n    ''stock_movements''']);
 
 -- Return (207): gate before the order lock; cumulative value per original issue; value incoming; one entry.
+-- The auto-issue (backflush) runs inside the approval of a production record, after the 206 calendar, order and
+-- record locks. The gate must be the first lock of that writer too (§4.7.1, review: lock order), so the approval
+-- takes it before any of them. The backflush still takes it again (a no-op re-lock in the same transaction).
+SELECT pg_temp.m214_edit('public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)', 'TRANSITION',
+  ARRAY[E'  -- 208: the approval reads the 206 calendar (WIP log by local date); calendar lock first, as 206 orders it.\n'],
+  ARRAY[E'  -- 214 (§4.7.1): on approval the organization inventory GL gate is the first lock of the transaction.\n' ||
+        E'  IF p_action = ''approve'' THEN\n' ||
+        E'    PERFORM wardah_internal.inventory_gl_gate_take_214(p_org_id);\n' ||
+        E'  END IF;\n' ||
+        E'  -- 208: the approval reads the 206 calendar (WIP log by local date); calendar lock first, as 206 orders it.\n'],
+  ARRAY[1]);
+
 SELECT pg_temp.m214_edit('public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid)', 'RETURN',
   ARRAY[
     E'  v_stock jsonb;\n',
@@ -958,11 +1013,13 @@ SECURITY INVOKER
 SET search_path = ''
 AS $fn$
 DECLARE
-  v_ok boolean := COALESCE(pg_catalog.current_setting('wardah.warehouse_remap_214', true), '')
-                  = pg_catalog.pg_current_xact_id()::text
-                  AND current_user NOT IN ('anon', 'authenticated', 'service_role');
+  v_ok boolean := false;
   v_wh_acc uuid;
 BEGIN
+  -- A client role never qualifies (checked first, without reading the marker table it has no access to).
+  IF current_user NOT IN ('anon', 'authenticated', 'service_role') THEN
+    v_ok := wardah_internal.inventory_gl_marker_held_214('remap', NEW.org_id);
+  END IF;
   IF TG_TABLE_NAME = 'warehouses' THEN
     IF NEW.inventory_account_id IS DISTINCT FROM OLD.inventory_account_id AND NOT v_ok THEN
       RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'WAREHOUSE_INVENTORY_REMAP_REQUIRES_RPC_214';
@@ -1596,7 +1653,7 @@ BEGIN
     IF v_bins2 IS DISTINCT FROM v_bins THEN
       RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'INVENTORY_REMAP_CONCURRENT_CHANGE';
     END IF;
-    PERFORM pg_catalog.set_config('wardah.warehouse_remap_214', pg_catalog.pg_current_xact_id()::text, true);
+    INSERT INTO wardah_internal.inventory_gl_txn_markers_214(kind, org_id) VALUES ('remap', p_org_id) ON CONFLICT DO NOTHING;
     FOR v_b IN SELECT b.* FROM public.bins b WHERE b.id = ANY(v_bins) ORDER BY b.id FOR UPDATE LOOP
       INSERT INTO public.stock_ledger_entries (voucher_type, voucher_id, voucher_number, product_id, warehouse_id,
         posting_date, actual_qty, qty_after_transaction, valuation_rate, stock_value, stock_value_difference,
@@ -1618,11 +1675,13 @@ BEGIN
           jsonb_build_object('account_id', p_new_account_id, 'debit', GREATEST(v_total, 0), 'credit', GREATEST(-v_total, 0)),
           jsonb_build_object('account_id', v_old, 'debit', GREATEST(-v_total, 0), 'credit', GREATEST(v_total, 0)))));
       v_entry := (v_res->>'entry_id')::uuid;
+      INSERT INTO wardah_internal.inventory_gl_system_entries_214(entry_id, org_id, source, source_ref)
+      VALUES (v_entry, p_org_id, 'warehouse_remap', 'warehouse-remap-214:' || v_id::text);
     END IF;
   ELSE
     -- s3: before the cutover the event is recorded with both accounts and audited; no SLE row and no entry.
     PERFORM 1 FROM public.warehouses w WHERE w.id = p_warehouse_id FOR UPDATE;
-    PERFORM pg_catalog.set_config('wardah.warehouse_remap_214', pg_catalog.pg_current_xact_id()::text, true);
+    INSERT INTO wardah_internal.inventory_gl_txn_markers_214(kind, org_id) VALUES ('remap', p_org_id) ON CONFLICT DO NOTHING;
   END IF;
 
   UPDATE public.warehouses SET inventory_account_id = p_new_account_id, updated_at = CURRENT_TIMESTAMP
@@ -1630,7 +1689,8 @@ BEGIN
   INSERT INTO public.warehouse_gl_mapping (warehouse_id, org_id, stock_account)
   VALUES (p_warehouse_id, p_org_id, p_new_account_id)
   ON CONFLICT (warehouse_id) DO UPDATE SET stock_account = EXCLUDED.stock_account, updated_at = CURRENT_TIMESTAMP;
-  PERFORM pg_catalog.set_config('wardah.warehouse_remap_214', '', true);
+  DELETE FROM wardah_internal.inventory_gl_txn_markers_214
+  WHERE xact = pg_catalog.pg_current_xact_id() AND kind = 'remap' AND org_id = p_org_id;
 
   INSERT INTO wardah_internal.warehouse_account_events_214 (id, org_id, warehouse_id, event_date, old_account_id,
     new_account_id, reclass_entry_id, posted, idempotency_key, actor, reason)
@@ -1650,6 +1710,78 @@ $fn$;
 REVOKE ALL ON FUNCTION public.rpc_remap_warehouse_inventory_account_214(uuid,uuid,uuid,date,text,text)
   FROM PUBLIC, anon, service_role;
 GRANT EXECUTE ON FUNCTION public.rpc_remap_warehouse_inventory_account_214(uuid,uuid,uuid,date,text,text) TO authenticated;
+
+-- ---------------------------------------------------------------------------
+-- 10b. Control accounts after the cutover (review 2026-12-06, item 1). In mode p2 no entry may carry a line on an
+--      inventory or WIP control account unless an internal poster registered it in the same transaction
+--      (inventory_gl_system_entries_214). This covers manual entries (also by an organization admin: the trigger
+--      reads no permission), posting an earlier draft, reversals and later edits of a system entry. The check is
+--      deferred to COMMIT, so the 178 journal_origin update made after the lines does not matter, and it does not
+--      read reference_type, entry_type or journal_origin. A draft that never posts may still be cancelled.
+--      Control accounts: every account with an opening, every current warehouse source (both tables), every account
+--      of a remap event, and the WIP account (MATERIAL_ISSUE debit).
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION wardah_internal.inventory_gl_is_control_account_214(p_org uuid, p_account uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  SELECT p_account IS NOT NULL AND (
+       EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_openings_214 o WHERE o.org_id = p_org AND o.account_id = p_account)
+    OR EXISTS (SELECT 1 FROM public.warehouses w WHERE w.org_id = p_org AND w.inventory_account_id = p_account)
+    OR EXISTS (SELECT 1 FROM public.warehouse_gl_mapping m WHERE m.org_id = p_org AND m.stock_account = p_account)
+    OR EXISTS (SELECT 1 FROM wardah_internal.warehouse_account_events_214 e
+               WHERE e.org_id = p_org AND p_account IN (e.old_account_id, e.new_account_id))
+    OR p_account = wardah_internal.inventory_gl_event_account_214(p_org, 'MATERIAL_ISSUE'))
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_is_control_account_214(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE FUNCTION wardah_internal.inventory_gl_control_account_guard_214()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_entries uuid[];
+  v_e uuid;
+  v_g record;
+  v_old_control boolean := false;
+BEGIN
+  IF TG_TABLE_NAME = 'gl_entries' THEN
+    IF OLD.status IS DISTINCT FROM 'posted' AND NEW.status IS DISTINCT FROM 'posted' THEN
+      RETURN NULL;  -- a draft that is not being posted (e.g. cancelled)
+    END IF;
+    v_entries := ARRAY[NEW.id];
+  ELSE
+    v_entries := ARRAY[NEW.entry_id];
+    IF TG_OP = 'UPDATE' THEN
+      v_entries := v_entries || OLD.entry_id;
+      v_old_control := wardah_internal.inventory_gl_is_control_account_214(OLD.org_id, OLD.account_id);
+    END IF;
+  END IF;
+  FOREACH v_e IN ARRAY v_entries LOOP
+    SELECT g.id, g.org_id, g.entry_number INTO v_g FROM public.gl_entries g WHERE g.id = v_e;
+    CONTINUE WHEN v_g.id IS NULL;
+    CONTINUE WHEN wardah_internal.inventory_gl_mode_214(v_g.org_id) IS DISTINCT FROM 'p2';
+    CONTINUE WHEN NOT v_old_control AND NOT EXISTS (
+      SELECT 1 FROM public.gl_entry_lines l
+      WHERE l.entry_id = v_e AND wardah_internal.inventory_gl_is_control_account_214(v_g.org_id, l.account_id));
+    CONTINUE WHEN EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_system_entries_214 r
+                          WHERE r.entry_id = v_e AND r.org_id = v_g.org_id AND r.xact = pg_catalog.pg_current_xact_id());
+    RAISE EXCEPTION USING ERRCODE = '42501',
+      MESSAGE = 'INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY: ' || COALESCE(v_g.entry_number, v_e::text);
+  END LOOP;
+  RETURN NULL;
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_control_account_guard_214() FROM PUBLIC, anon, authenticated, service_role;
+CREATE CONSTRAINT TRIGGER zz_inventory_gl_control_account_guard_214 AFTER UPDATE ON public.gl_entries
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wardah_internal.inventory_gl_control_account_guard_214();
+CREATE CONSTRAINT TRIGGER zz_inventory_gl_control_account_guard_214 AFTER INSERT OR UPDATE ON public.gl_entry_lines
+  DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION wardah_internal.inventory_gl_control_account_guard_214();
 
 -- ---------------------------------------------------------------------------
 -- 11. Zero-tolerance reconciliation (§4.8, t7). For an organization with a cutover and a date on or after it, every
@@ -1803,3 +1935,40 @@ BEGIN
   END IF;
 END
 $postflight$;
+
+-- Final closure of every internal 214 routine, as top-level statements after all body edits (the edit helper and the
+-- DO blocks run dynamic SQL, so the scanner cannot replay what happened before this point; this restates it).
+REVOKE ALL ON FUNCTION
+  public.wardah_apply_stock_incoming_value_214(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid),
+  wardah_internal.append_only_guard_214(),
+  wardah_internal.inventory_gl_assert_period_214(uuid,date),
+  wardah_internal.inventory_gl_control_account_guard_214(),
+  wardah_internal.inventory_gl_event_account_214(uuid,text),
+  wardah_internal.inventory_gl_gate_held_214(uuid),
+  wardah_internal.inventory_gl_gate_take_214(uuid),
+  wardah_internal.inventory_gl_is_control_account_214(uuid,uuid),
+  wardah_internal.inventory_gl_marker_held_214(text,uuid),
+  wardah_internal.inventory_gl_mode_214(uuid),
+  wardah_internal.inventory_gl_pending_check_214(),
+  wardah_internal.inventory_gl_post_p2_214(uuid,text,text,text,text),
+  wardah_internal.inventory_gl_recon_p2_214(uuid,date),
+  wardah_internal.inventory_gl_sle_before_insert_214(),
+  wardah_internal.inventory_gl_wip_before_update_214(),
+  wardah_internal.inventory_gl_writer_begin_214(uuid,date,boolean),
+  wardah_internal.period_end_registered_event_214(uuid,uuid,text,text,date),
+  wardah_internal.post_registered_period_end_entry(regclass,uuid),
+  wardah_internal.require_explicit_grant_214(uuid,text),
+  wardah_internal.rounding_fy_end_214(uuid,integer),
+  wardah_internal.rounding_fy_of_214(uuid,date),
+  wardah_internal.rounding_fy_start_214(uuid,integer),
+  wardah_internal.rounding_year_closed_line_guard_214(),
+  wardah_internal.rounding_year_engine_gate_214(uuid,integer,text),
+  wardah_internal.rounding_year_entry_forgery_guard_214(),
+  wardah_internal.rounding_year_entry_shape_214(),
+  wardah_internal.rounding_year_lock_periods_214(uuid,integer,boolean),
+  wardah_internal.rounding_year_state_214(uuid,integer),
+  wardah_internal.seed_inventory_gl_gate_214(),
+  wardah_internal.sle_gl_fields_immutable_214(),
+  wardah_internal.warehouse_account_source_guard_214(),
+  wardah_internal.warehouse_last_remap_date_214(uuid)
+  FROM PUBLIC, anon, authenticated, service_role;
