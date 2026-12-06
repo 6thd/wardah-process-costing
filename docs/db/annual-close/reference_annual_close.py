@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reference model for the general annual fiscal close design (docs/db/ANNUAL_FISCAL_CLOSE_DESIGN.md).
 
-Revision 2 (owner review 1 of #350, 2026-12-06). Design only: no SQL, no database. The model
+Revision 3 (owner review 2 of #350, 2026-12-06: the two integration points with M214; revision 2 =
+owner review 1). Design only: no SQL, no database. The model
 implements the contract of the design and prints every number the acceptance tests in §13 expect.
 Every refusal is proven RED -> GREEN: the refused call leaves the whole state unchanged (entries,
 periods, events, rounding events), then the cause is removed and the same call succeeds.
@@ -18,6 +19,14 @@ Scenarios:
   F  fiscal year April-March with repeated reopen
   G  decisions: q3 manufacturing before M215, q7 explicit rounding keys, q9 frozen year start,
      retained-earnings account mandatory although 3200 exists in M01
+  H  integration with M214 (review 2), each with a zero, a debit and a credit rounding balance:
+     H1 M214 alone (no annual engine): standalone rounding close / reopen work as in #349
+     H2 with the engine: standalone rounding reopen refused while the year is preliminarily or
+        finally closed; allowed only inside the year-reopen transaction
+     H3 final readiness requires the rounding year to be closed, even at a zero balance
+     H4 q7: the preliminary-close approver needs the explicit rounding close key even when the
+        rounding year was already closed before; no bypass by organization or super admin
+     Every H refusal is RED with the revision-2 rule reproduced first, then RED/GREEN under rev 3.
 
 Amounts are integer halalas (1 SAR = 100). Run: python3 docs/db/annual-close/reference_annual_close.py
 """
@@ -102,6 +111,9 @@ class Org:
         self.sub = Subledgers()
         self._tx = 0
         self.cur_tx: int | None = None
+        self.annual_engine = True   # False = M214 alone, before the annual engine exists (H1)
+        self.rev = 3                # 2 reproduces the revision-2 integration rules for the RED proofs
+        self.admins: set[str] = set()  # organization / super admins: never a substitute for an explicit key
 
     # --- transactions: a refusal leaves the whole state unchanged ---------------------------------
     def _state(self):
@@ -128,6 +140,7 @@ class Org:
         self.grants.setdefault(user, set()).update(keys)
 
     def need(self, user: str, key: str) -> None:
+        """Explicit keys only: an organization or super admin without the grant is refused (pattern 210)."""
         if key not in self.grants.get(user, set()):
             raise Refused(f"PERMISSION_DENIED:{key}")
 
@@ -260,11 +273,18 @@ class Org:
         self.periods[(fy, idx)] = target
 
     # --- M214 §4.4 contract (rounding account), with q7 explicit keys ------------------------------
-    def _close_rounding_year(self, fy: int, actor: str) -> None:
+    def _close_rounding_year(self, fy: int, actor: str, from_engine: bool = False) -> None:
         fs, fe = self.fy_bounds(fy)
+        if from_engine and self.rev >= 3:
+            # q7 (review 2, point 2): the approver needs the key even when the rounding year is already closed
+            self.need(actor, "accounting.rounding_year.close")
         if self.round_state(fy) == "close":
-            return
+            if from_engine:
+                return            # the engine reuses the earlier close; M214 itself refuses a second close
+            raise Refused("ROUNDING_YEAR_ALREADY_CLOSED")
         self.need(actor, "accounting.rounding_year.close")
+        if any(self.period_status(d) == "open" for d in self._year_dates(fy)):
+            raise Refused("ROUNDING_YEAR_PERIODS_OPEN")
         if self.balance(ROUND, fs - dt.timedelta(days=1)) != 0:
             raise Refused("ROUNDING_PRIOR_YEAR_BALANCE_NONZERO")
         amt = self.balance(ROUND, fe, fs)
@@ -274,15 +294,34 @@ class Org:
         self.round_events.append(ev)
         self.post_registered(self.round_events, ev, "ROUNDING_YEAR_CLOSE")
 
-    def _reopen_rounding_year(self, fy: int, actor: str) -> None:
+    def _reopen_rounding_year(self, fy: int, actor: str, from_engine: bool = False) -> None:
         if self.round_state(fy) != "close":
-            return
+            if from_engine:
+                return
+            raise Refused("ROUNDING_YEAR_NOT_CLOSED")
         self.need(actor, "accounting.rounding_year.reopen")
+        if self.annual_engine and self.rev >= 3 and self.year_state(fy) in ("prelim_close", "final_close"):
+            # review 2, point 1: allowed only inside the year-reopen transaction, proven by the year-close
+            # registry (a `reopen` event of this year in this transaction), never by a flag or a GUC
+            if not any(e["fy"] == fy and e["kind"] == "reopen" and e["tx"] == self.cur_tx for e in self.events):
+                raise Refused("ROUNDING_YEAR_REOPEN_REQUIRES_YEAR_REOPEN")
         last = [e for e in self.round_events if e["fy"] == fy][-1]
         ev = {"fy": fy, "kind": "reopen", "cycle": last["cycle"], "amount": -last["amount"], "tx": self.cur_tx,
               "entry_ids": [], "lines": {a: -v for a, v in last["lines"].items()}}
         self.round_events.append(ev)
         self.post_registered(self.round_events, ev, "ROUNDING_YEAR_REOPEN")
+
+    def _year_dates(self, fy: int) -> list[dt.date]:
+        fs, _ = self.fy_bounds(fy)
+        return [D(fs.year + (fs.month - 1 + i) // 12, (fs.month - 1 + i) % 12 + 1, 1) for i in range(12)]
+
+    def rounding_close(self, fy: int, actor: str) -> None:
+        """M214 rpc_close_rounding_year_214, called directly (works with or without the annual engine)."""
+        self.atomic(self._close_rounding_year, fy, actor)
+
+    def rounding_reopen(self, fy: int, actor: str) -> None:
+        """M214 rpc_reopen_rounding_year_214, called directly."""
+        self.atomic(self._reopen_rounding_year, fy, actor)
 
     # --- readiness (design §9) ----------------------------------------------------------------------
     def readiness(self, fy: int, stage: str) -> list[str]:
@@ -353,7 +392,7 @@ class Org:
         del classify
         if b:
             raise Refused("YEAR_CLOSE_NOT_READY:" + ",".join(b))
-        self._close_rounding_year(fy, approver)
+        self._close_rounding_year(fy, approver, from_engine=True)
         fs, fe = self.fy_bounds(fy)
         lines = {a: -self.balance(a, fe, fs) for a in PNL if a != ROUND}
         lines = {a: v for a, v in lines.items() if v}
@@ -417,7 +456,7 @@ class Org:
               "lines": {a: v for a, v in net.items() if v}, "entry_ids": []}
         self.events.append(ev)
         self.post_registered(self.events, ev, "YEAR_CLOSE_REOPEN")
-        self._reopen_rounding_year(fy, actor)
+        self._reopen_rounding_year(fy, actor, from_engine=True)
 
     def final_close(self, fy: int, requester: str, approver: str) -> str:
         return self.atomic(self._final_close, fy, requester, approver)
@@ -438,6 +477,8 @@ class Org:
         fs, fe = self.fy_bounds(fy)
         if any(self.balance(a, fe, fs) for a in PNL):
             b.append("YEAR_PNL_NOT_ZERO")
+        if self.rev >= 3 and self.round_state(fy) != "close":
+            b.append("ROUNDING_YEAR_NOT_CLOSED")   # review 2, point 1: even at a zero rounding balance
         if b:
             raise Refused("YEAR_FINAL_NOT_READY:" + ",".join(b))
         ev = {"fy": fy, "kind": "final_close", "cycle": cyc, "tx": self.cur_tx, "actor": requester,
@@ -833,6 +874,114 @@ def scenario_g() -> None:
     fresh.post(D(2027, 6, 1), {"1100": 1, "4100": -1})
     expect_refused(fresh, lambda: fresh.atomic(fresh.set_fy_start, 1), "FISCAL_YEAR_START_FROZEN", "q9b year start frozen after the first posted entry")
 
+# --- H: integration with M214 (owner review 2) --------------------------------------------------------
+BALANCES = (("zero", 0), ("debit", 3), ("credit", -2))
+
+
+def rounding_org(amount: int, engine: bool = True) -> Org:
+    """One sale of 100.00 in 2027, plus rounding lines netting to `amount` halalas; every month closed."""
+    org = simple_org()
+    org.annual_engine = engine
+    org.grant("rnd1", "accounting.rounding_year.close", "accounting.rounding_year.reopen")
+    org.admins.add("adm1")
+    org.grant("adm1", "accounting.year_close.prepare", "accounting.year_close.approve")
+    org.generate_periods(2027)
+    org.post(D(2027, 6, 1), {"1100": 10_000, "4100": -10_000})
+    if amount:
+        org.post(D(2027, 7, 1), {ROUND: amount, "1100": -amount})
+    else:   # a debit and a credit that net to zero: a zero balance with movements
+        org.post(D(2027, 7, 1), {ROUND: 1, "1100": -1})
+        org.post(D(2027, 8, 1), {ROUND: -1, "1100": 1})
+    close_all(org, 2027)
+    return org
+
+
+def h1_m214_alone(name: str, amt: int) -> None:
+    org = rounding_org(amt, engine=False)
+    org.rounding_close(2027, "rnd1")
+    ev = org.round_events[-1]
+    check(org.round_state(2027) == "close" and ev["amount"] == amt and bool(ev["entry_ids"]) == bool(amt)
+          and org.balance(ROUND, D(2027, 12, 31)) == 0,
+          f"GREEN H1 {name}: M214 alone closes the rounding year ({sar(amt)}, entry {'yes' if amt else 'none'}), balance 0")
+    org.rounding_reopen(2027, "rnd1")
+    check(org.round_state(2027) == "reopen" and org.balance(ROUND, D(2027, 12, 31)) == amt,
+          f"GREEN H1 {name}: M214 alone reopens it without any annual engine; balance back to {sar(amt)}")
+
+
+def h2_standalone_reopen(name: str, amt: int) -> None:
+    old = rounding_org(amt)
+    old.rev = 2
+    old.preliminary_close(2027, "acc1", "ctl1")
+    old.rounding_reopen(2027, "rnd1")
+    check(old.year_state(2027) == "prelim_close" and old.round_state(2027) == "reopen",
+          f"RED   H2 {name}: revision 2 let the rounding year reopen alone under a preliminarily closed year (the gap)")
+    org = rounding_org(amt)
+    org.preliminary_close(2027, "acc1", "ctl1")
+    expect_refused(org, lambda: org.rounding_reopen(2027, "rnd1"), "ROUNDING_YEAR_REOPEN_REQUIRES_YEAR_REOPEN",
+                   f"H2 {name}: standalone rounding reopen while the year is preliminarily closed")
+    org.reopen(2027, "cfo1")
+    check(org.year_state(2027) == "reopen" and org.round_state(2027) == "reopen"
+          and org.balance(ROUND, D(2027, 12, 31)) == amt and org.balance(RE, D(2027, 12, 31)) == 0,
+          f"GREEN H2 {name}: reopened inside the year-reopen transaction; rounding balance {sar(amt)}, retained earnings 0")
+    org.preliminary_close(2027, "acc1", "ctl1")
+    org.final_close(2027, "acc1", "cfo1")
+    expect_refused(org, lambda: org.rounding_reopen(2027, "rnd1"), "ROUNDING_YEAR_REOPEN_REQUIRES_YEAR_REOPEN",
+                   f"H2 {name}: standalone rounding reopen while the year is finally closed")
+
+
+def h3_final_requires_rounding_closed(name: str, amt: int) -> None:
+    old = rounding_org(amt)
+    old.rev = 2
+    old.preliminary_close(2027, "acc1", "ctl1")
+    old.rounding_reopen(2027, "rnd1")       # the revision-2 gap leaves the rounding year open
+    new = copy.deepcopy(old)                # the same state, judged by revision-3 readiness below
+    new.rev = 3
+    if amt == 0:
+        old.final_close(2027, "acc1", "cfo1")
+        check(old.year_state(2027) == "final_close" and old.round_state(2027) == "reopen",
+              "RED   H3 zero: revision 2 finally closed the year with the rounding year still open (no P&L residue to catch it)")
+    else:
+        expect_refused(old, lambda: old.final_close(2027, "acc1", "cfo1"), "YEAR_PNL_NOT_ZERO",
+                       f"H3 {name}: revision 2 caught it only through the residue {sar(amt)}")
+    expect_refused(new, lambda: new.final_close(2027, "acc1", "cfo1"), "ROUNDING_YEAR_NOT_CLOSED",
+                   f"H3 {name}: final readiness with the rounding year open")
+    new.rounding_close(2027, "rnd1")
+    new.final_close(2027, "acc1", "cfo1")
+    check(new.year_state(2027) == "final_close" and new.round_state(2027) == "close",
+          f"GREEN H3 {name}: final close passes once the rounding year is closed again")
+
+
+def h4_q7_key(name: str, amt: int) -> None:
+    old = rounding_org(amt)
+    old.rev = 2
+    old.rounding_close(2027, "rnd1")
+    old.grants["ctl1"].discard("accounting.rounding_year.close")
+    old.preliminary_close(2027, "acc1", "ctl1")
+    check(old.year_state(2027) == "prelim_close",
+          f"RED   H4 {name}: revision 2 let an approver without the rounding key close after an earlier rounding close")
+    org = rounding_org(amt)
+    org.rounding_close(2027, "rnd1")
+    n_round = len(org.round_events)
+    org.grants["ctl1"].discard("accounting.rounding_year.close")
+    expect_refused(org, lambda: org.preliminary_close(2027, "acc1", "ctl1"), "PERMISSION_DENIED:accounting.rounding_year.close",
+                   f"H4 {name}: approver without the explicit rounding key, rounding year already closed")
+    expect_refused(org, lambda: org.preliminary_close(2027, "acc1", "adm1"), "PERMISSION_DENIED:accounting.rounding_year.close",
+                   f"H4 {name}: organization / super admin is no substitute for the explicit key")
+    org.grant("ctl1", "accounting.rounding_year.close")
+    org.preliminary_close(2027, "acc1", "ctl1")
+    check(org.year_state(2027) == "prelim_close" and len(org.round_events) == n_round
+          and org.balance(ROUND, D(2027, 12, 31)) == 0,
+          f"GREEN H4 {name}: with the key the close reuses the earlier rounding close (no second rounding event)")
+
+
+def scenario_h() -> None:
+    print("== H: integration with M214 (owner review 2) ==")
+    for name, amt in BALANCES:
+        h1_m214_alone(name, amt)
+        h2_standalone_reopen(name, amt)
+        h3_final_requires_rounding_closed(name, amt)
+        h4_q7_key(name, amt)
+
 
 def main() -> None:
     scenario_a()
@@ -842,7 +991,8 @@ def main() -> None:
     scenario_e()
     scenario_f()
     scenario_g()
-    print(f"\nALL CHECKS PASSED ({CHECKS[0]} checks, revision 2)")
+    scenario_h()
+    print(f"\nALL CHECKS PASSED ({CHECKS[0]} checks, revision 3)")
 
 
 if __name__ == "__main__":
