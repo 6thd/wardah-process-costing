@@ -653,6 +653,8 @@ class P2Ledger:
         self.rev = rev
         self._wh_fn = warehouse or (lambda key: key)   # bin key -> warehouse (default: one bin per warehouse)
         self.map_hist = {}      # rev5+: warehouse -> [(date, seq, account)] of effective mapping changes, in posting order
+        self.remap_seq = 0      # rev7: an independent sequence of mapping-change events, unique even for an empty warehouse
+        self.read_reversed = False   # test switch: the store returns mapping history in another physical order
         self.ever_linked = set(ever_linked or ())   # rev4: accounts linked to a warehouse at any time (mapping history)
         self.linked = set(linked or ())   # rev3: inventory accounts linked to warehouses (mapping), with or without bins
         self.cm_src = {}                  # rev3: WIP key -> cost_material explained by source rows (historical issues)
@@ -704,8 +706,8 @@ class P2Ledger:
             return "INVENTORY_DATE_BEFORE_CUTOVER"
         if self.rev >= 6:   # rev6 (review 5): a movement dated before its warehouse's last mapping change is refused
             for key in keys:
-                hist = self.map_hist.get(self.wh(key))
-                if hist and date < hist[-1][0]:
+                last = self.last_remap(self.wh(key))
+                if last and date < last[0]:
                     return "INVENTORY_DATE_BEFORE_REMAP"
         return None
 
@@ -1048,7 +1050,11 @@ class P2Ledger:
                 self._row(key, date, F(0), "remap_in")["gl"] = rnd(self._bin(key)[1], 2)
             self.linked.add(new_account)
             self._entry(date, [(new_account, v), (old, -v)], "remap")
-            self.map_hist.setdefault(wh, []).append((date, self.seq, new_account))
+            if self.rev >= 7:
+                self.remap_seq += 1                             # its own sequence: never shared with SLE rows
+                self.map_hist.setdefault(wh, []).append((date, self.remap_seq, new_account))
+            else:
+                self.map_hist.setdefault(wh, []).append((date, self.seq, new_account))   # rev5/6: last SLE seq
         else:
             self.map_override[wh] = new_account
             self.linked.add(new_account)
@@ -1059,8 +1065,8 @@ class P2Ledger:
             return self._guard_date(date)
         if self.rev < 6:
             return None
-        hist = self.map_hist.get(wh)
-        if hist and date < hist[-1][0]:
+        last = self.last_remap(wh)
+        if last and date < last[0]:
             return "INVENTORY_REMAP_BEFORE_LAST_REMAP"          # mapping changes of one warehouse are dated in order
         last_move = max((r["date"] for r in self.rows if self.wh(r["key"]) == wh
                          and r["kind"] not in ("remap_out", "remap_in")), default=None)
@@ -1070,23 +1076,54 @@ class P2Ledger:
             return "CUTOVER_OPENING_MISSING"                    # refused before any write, not found later by the recon
         return None
 
+    def _read_hist(self, wh):
+        """The mapping history as the store returns it (a set: no physical order may be relied on)."""
+        h = list(self.map_hist.get(wh, []))
+        return h[::-1] if self.read_reversed else h
+
+    def last_remap(self, wh):
+        h = self._read_hist(wh)
+        if not h:
+            return None
+        if self.rev >= 7:
+            return max(h, key=lambda t: (t[0], t[1]))         # rev7: (date, event sequence) is a total order
+        return h[-1]                                           # rev5/6: the last one read
+
     def mapping_at(self, wh, asof):
-        """The account in force for a warehouse at the end of a date: its last effective change dated <= asof."""
+        """The account in force for a warehouse at the end of a date: its last effective change dated <= asof.
+        rev6: ordered by (date, last SLE seq), which ties for an empty warehouse, so the read order decides.
+        rev7: ordered by (date, event sequence), unique, so the result never depends on the read order."""
         acc = self._acct_fn(wh)
-        for d, _, a in sorted(self.map_hist.get(wh, []), key=lambda t: (t[0], t[1])):
+        for d, _, a in sorted(self._read_hist(wh), key=lambda t: (t[0], t[1])):
             if d <= asof:
                 acc = a
         return acc
 
+    def replayed_amounts(self, key):
+        """rev7 oracle helper: the journal amount of each movement row of a bin, rebuilt from the recorded values alone,
+        replayed in insertion order (cumulative round2 before and after); never reads the stored gl_amount."""
+        out, c = {}, F(0)
+        for r in sorted((r for r in self.rows if r["key"] == key and r["kind"] not in ("remap_out", "remap_in")),
+                        key=lambda r: r["seq"]):
+            out[r["seq"]] = rnd(c + r["svd"], 2) - rnd(c, 2)
+            c += r["svd"]
+        return out
+
     def expected_by_mapping(self, asof):
         """Independent oracle for review 5 (ledgers with no history before cutover): what each inventory account must
-        hold at the end of a date = Σ round2(bin value at that date) over the bins of the warehouses mapped to it on that
-        date. It reads only movement values, dates and the dated mapping; never gl_amount, never the stored row account."""
+        hold at the end of a date. rev6: Σ round2(bin value at that date); rev7: Σ of each movement's amount replayed
+        from the recorded values in insertion order (review 6), over the bins of the warehouses mapped to it on that
+        date. It reads only movement values, dates, insertion order and the dated mapping; never gl_amount, never the
+        stored row account."""
         out = {acc: F(0) for acc in self.control_accounts()[0]}
         for key in self.bins:
-            v = sum((r["svd"] for r in self.rows if r["key"] == key and r["date"] <= asof), F(0))
             acc = self.mapping_at(self.wh(key), asof)
-            out[acc] = out.get(acc, F(0)) + rnd(v, 2)
+            if self.rev >= 7:   # rev7: cumulative rounding in insertion order, summed over the rows dated <= asof
+                amt = self.replayed_amounts(key)
+                v = sum((amt[r["seq"]] for r in self.rows if r["seq"] in amt and r["date"] <= asof), F(0))
+            else:               # rev6: round2 of the value at the date, wrong once a movement is backdated
+                v = rnd(sum((r["svd"] for r in self.rows if r["key"] == key and r["date"] <= asof), F(0)), 2)
+            out[acc] = out.get(acc, F(0)) + v
         return out
 
     def close_year(self, date, account="ROUND", equity="RETAINED_EARNINGS"):
@@ -1961,8 +1998,92 @@ check("R5-4 after: dated on the change date (10 Dec) the receipt is accepted ont
       r54["ok"][0] == "OK" and r54["ok"][3] == "INV-B" and r54["ok"][1] == [] and r54["ok"][2] == []
       and r54["ok"][4][4][1] == {"INV-A": F(0), "INV-B": F(50), "INV-C": F(0)})
 
+# ======================================================================================================================
+# REVISION 7 (owner review 6 of #348, 2026-12-06): two points, nothing else.
+#   R6-1  mapping-change events carry their own sequence, unique even for an empty warehouse; two changes on the same day
+#         give the same account in force whatever order the store returns the history in.
+#   R6-2  the oracle replays cumulative rounding in insertion order when a movement is backdated, from the recorded
+#         values only (two receipts of 1.0049 dated 12 then 5 Dec), never from the stored gl_amount.
+# "before" = rev6 (e07eff28), "after" = rev7.
+# ======================================================================================================================
+def tag6(rev):
+    return "before (rev6)" if rev == 6 else "after (rev7) "
+
+
+print("\n== 27. Review 6, R6-1: empty warehouse E: change A->B then B->C, both on 10 Dec; history read in two orders")
+r61 = {}
+for rev in (6, 7):
+    led = ledger5(rev, warehouse=lambda k: k[:1])
+    a = led.remap("E", "INV-B", 20261210)
+    b = led.remap("E", "INV-C", 20261210)
+    seqs = [t[1] for t in led.map_hist["E"]]
+    res = {}
+    for rev_read in (False, True):
+        led.read_reversed = rev_read
+        res[rev_read] = (led.mapping_at("E", 20261210), led.last_remap("E")[2])
+    led.read_reversed = True
+    rr = led.receipt_doc(20261210, "RE", [("E1", F(1), F("7.00"))])  # bin E1 of warehouse E, posted after both changes
+    rows, bad, rec_bad = by_date(led)
+    led.read_reversed = False
+    rows_f, bad_f, _ = by_date(led)
+    r61[rev] = (a, b, seqs, res, rr, bad, bad_f, rec_bad, next(r for r in led.rows if r["doc"] == "RE")["acct"])
+    print(f"  {tag6(rev)}: changes {a}/{b}; event sequences {seqs}; in force on 10 Dec, read forward: {res[False][0]}, "
+          f"read reversed: {res[True][0]}; last change read: {res[False][1]} / {res[True][1]}")
+    print(f"  {tag6(rev)}: receipt 7.00 into E on 10 Dec posted on {r61[rev][8]}; dates where actual != expected: "
+          f"read forward {bad_f}, read reversed {bad}")
+check("R6-1 before: an empty warehouse gives both events the same sequence (0, 0); the account in force on 10 Dec "
+      "depends on the read order (C forward, B reversed), and the reversed read disagrees with the ledger from 10 Dec",
+      r61[6][2] == [0, 0] and r61[6][3][False][0] == "INV-C" and r61[6][3][True][0] == "INV-B"
+      and r61[6][6] == [] and r61[6][5] == [20261210, 20261212, 20261215])
+check("R6-1 after: the events carry their own unique sequence (1, 2) although no SLE row was written; C is in force on "
+      "10 Dec in both read orders, the last change is C both ways; every date: actual = expected, recon zero",
+      r61[7][2] == [1, 2] and r61[7][3][False] == ("INV-C", "INV-C") and r61[7][3][True] == ("INV-C", "INV-C")
+      and r61[7][8] == "INV-C" and r61[7][5] == [] and r61[7][6] == [] and r61[7][7] == [])
+
+print("\n== 28. Review 6, R6-2: two receipts of 1.0049 into one bin, dated 12 Dec then (posted second) 5 Dec")
+r62 = {}
+for rev in (6, 7):
+    led = ledger5(rev)
+    led.receipt_doc(20261212, "R1", [("M", F(1), F("1.0049"))])
+    led.receipt_doc(20261205, "R2", [("M", F(1), F("1.0049"))])
+    stored = [r["gl"] for r in led.rows if r["doc"] in ("R1", "R2")]
+    for r in led.rows:                                   # the oracle must not need the stored amounts
+        r["gl_saved"], r["gl"] = r["gl"], None
+    exp = {d: led.expected_by_mapping(d)["INV-A"] for d in (20261203, 20261205, 20261212)}
+    for r in led.rows:
+        r["gl"] = r.pop("gl_saved")
+    rows, bad, rec_bad = by_date(led)
+    act = {d: led.balances(d).get("INV-A", F(0)) for d in (20261203, 20261205, 20261212)}
+    r62[rev] = (stored, exp, act, bad, rec_bad)
+    print(f"  {tag6(rev)}: stored gl_amount {[f2(x) for x in stored]}; A actual "
+          + ", ".join(f"{d % 100} Dec {f2(v)}" for d, v in act.items()) + "; expected (stored amounts hidden) "
+          + ", ".join(f"{d % 100} Dec {f2(v)}" for d, v in exp.items()) + f"; dates differing {bad}; recon "
+          + ("zero" if not rec_bad else str(rec_bad)))
+check("R6-2 before: the rev6 oracle expects round2(1.0049) = 1.00 on 5 Dec, but the ledger correctly holds 1.01 (the second "
+      "row, posted after 1.0049, carries round2(2.0098) - 1.00); a false difference on 5-10 Dec",
+      r62[6][0] == [F("1.00"), F("1.01")] and r62[6][1][20261205] == F("1.00") and r62[6][2][20261205] == F("1.01")
+      and r62[6][3] == [20261205, 20261208, 20261210] and r62[6][4] == [])
+check("R6-2 after: replaying insertion order from the recorded values alone (stored amounts hidden) expects 0.00 / 1.01 / "
+      "2.01 on 3 / 5 / 12 Dec; every date: actual = expected, recon zero",
+      r62[7][1] == {20261203: 0, 20261205: F("1.01"), 20261212: F("2.01")} and r62[7][2] == r62[7][1]
+      and r62[7][3] == [] and r62[7][4] == [])
+
+# earlier review-5 cases rerun with the rev7 oracle and sequence: same results
+led = ledger5(7)
+led.receipt_doc(20261203, "R40", [("M", F(4), F("40.00"))])
+led.remap("M", "INV-B", 20261210)
+e1 = led.remap("M", "INV-C", 20261205)
+led2 = ledger5(7, warehouse=lambda k: "W")
+led2.receipt_doc(20261203, "RM", [("M", F(4), F("40.00"))])
+led2.receipt_doc(20261212, "RN", [("N", F(6), F("60.00"))])
+e2 = led2.remap("W", "INV-B", 20261210)
+ok2 = led2.remap("W", "INV-B", 20261212)
+check("rev7: review-5 cases give the same results (27 and 28 refused, the 12 Dec change accepted; every date matches)",
+      e1 == "INVENTORY_REMAP_BEFORE_LAST_REMAP" and e2 == "INVENTORY_REMAP_BEFORE_LAST_MOVEMENT" and ok2 == "OK"
+      and by_date(led)[1] == [] and by_date(led2)[1] == [] and by_date(led2)[2] == [])
+
 print()
 if FAILS:
     print("FAILED:", FAILS)
     sys.exit(1)
-print("ALL CHECKS PASSED (revision 6: review 5)")
+print("ALL CHECKS PASSED (revision 7: review 6)")
