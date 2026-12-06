@@ -23,6 +23,7 @@
 #
 # Self-check: P0 reproduces the measured output of scripts/ci/fresh-db/acceptance_212_rounding_stress.sql (runbook 212 §10 R3)
 # for scenarios A and B to the last digit, so the model and the real writers agree before the other policies are compared.
+import copy
 import random
 import sys
 from fractions import Fraction as F
@@ -648,8 +649,10 @@ check("R1 P3: 3.33 + 3.34 + 3.33, all ledgers tie, no rounding line",
 
 
 class P2Ledger:
-    def __init__(self, rev=1, inv_account=None):
+    def __init__(self, rev=1, inv_account=None, linked=None):
         self.rev = rev
+        self.linked = set(linked or ())   # rev3: inventory accounts linked to warehouses (mapping), with or without bins
+        self.cm_src = {}                  # rev3: WIP key -> cost_material explained by source rows (historical issues)
         self.acct = inv_account or (lambda key: "INV")      # bin key -> inventory account
         self.bins = {}          # key -> [qty, value]  (value chained at 4 dp)
         self.rows = []          # SLE: dict(seq, key, date, svd, gl, kind, doc, hist)
@@ -770,6 +773,7 @@ class P2Ledger:
         b[1] = rnd(b[1] + amount, 4)
         r = self._row(key, date, rnd(amount, 4), "receipt", hist=True)
         r["hj"] = rnd(amount, 2) if journal is None else journal
+        r["qty"], r["amt"] = qty, amount                                   # kept for the rev3 replay of the old writer
 
     def hist_p0_issue(self, key, qty, wkey, date):
         b = self._bin(key)
@@ -778,7 +782,9 @@ class P2Ledger:
         b[1] = rnd(b[1] - exact, 4)
         r = self._row(key, date, rnd(-exact, 4), "issue", hist=True)
         r["hj"] = None                                                   # M192 today: no journal entry
+        r["qty"], r["wip"], r["wkey"] = qty, rnd(exact, 6), wkey
         self.cm[wkey] = self.cm.get(wkey, F(0)) + rnd(exact, 6)        # 192/207 today: 6 dp into the WIP log
+        self.cm_src[wkey] = self.cm_src.get(wkey, F(0)) + rnd(exact, 6)
 
     def cutover_report(self, hist_gl):
         """rev2 ت8(ب): per account, the journal before cutover minus what the historical rows explain (journalised rows at
@@ -791,9 +797,14 @@ class P2Ledger:
         accounts = set(hist_gl) | set(explained)
         return {acc: hist_gl.get(acc, F(0)) - explained.get(acc, F(0)) for acc in accounts}
 
-    def do_cutover(self, date, hist_gl, classified=None):
+    def do_cutover(self, date, hist_gl, classified=None, drift_classified=None, _fault=None):
         """hist_gl: {account: balance} of the journal before cutover (lines dated before the cutover date).
-        classified (rev2): {account: (amount, counter account)} approved by the owner for an unexplained difference."""
+        classified (rev2): {account: (amount, counter account)} approved by the owner for an unexplained difference.
+        drift_classified (rev3): {bin key: (amount, counter account)} approved by the owner for a bin drift that the
+        old writer's arithmetic does not reproduce. _fault: test-only defect injected into the entry builder, to show
+        that the final check (rev3) catches a builder error the earlier checks cannot see."""
+        if self.rev >= 3:
+            return self._do_cutover_rev3(date, hist_gl, classified or {}, drift_classified or {}, _fault)
         classified = classified or {}
         unexplained = {}
         if self.rev >= 2:
@@ -820,10 +831,127 @@ class P2Ledger:
         for acc, (amt, counter) in classified.items():
             if acc in unexplained:
                 lines.append((counter, amt))     # the owner's classified difference, on its own line and account
+        if _fault == "round_plug":
+            lines.append(("SUSPENSE", F("0.03")))   # an amount with no source: the balancing line pushes it into ROUND
         out["entry"] = self._entry(date, lines, "cutover")
         out["opening"] = target
         self.opening = dict(target)
         self.hist_accounts = {self.acct(r["key"]) for r in self.rows if r["hist"]} | set(hist_gl)
+        self.cutover = (date, self.seq)
+        self.round_c = (self.balances().get("ROUND", F(0)),
+                        -sum((rnd(b[1], 2) - b[1] for b in self.bins.values()), F(0))
+                        - sum((rnd(v, 2) - v for v in self.cm.values()), F(0)))
+        return out
+
+    # -- rev3 (review 3): control-account union, forbidden classification accounts, proven drift, final check --------
+    def control_accounts(self):
+        """ت8(ز): the union of inventory accounts linked to warehouses, accounts of SLE rows and of bins, plus WIP."""
+        inv = set(self.linked) | {self.acct(r["key"]) for r in self.rows} | {self.acct(k) for k in self.bins}
+        return inv, inv | {"WIP"}
+
+    def replay_bin(self, key):
+        """The old writer's arithmetic replayed over the bin's recorded rows (quantity, amount): the value it must hold."""
+        q, v = F(0), F(0)
+        for r in sorted((r for r in self.rows if r["key"] == key), key=lambda r: r["seq"]):
+            if r["hist"] and r["kind"] == "receipt":
+                q += r["qty"]
+                v = rnd(v + r["amt"], 4)
+            elif r["hist"] and r["kind"] == "issue":
+                exact = r["qty"] * v / q
+                q -= r["qty"]
+                v = rnd(v - exact, 4)
+            else:
+                v += r["svd"]
+        return v
+
+    def cutover_report3(self, hist_gl):
+        """Per control account (the union): journal before cutover minus what the historical rows explain."""
+        _, control = self.control_accounts()
+        explained = {}
+        for r in self.rows:
+            if r["hist"] and r.get("hj") is not None:
+                explained[self.acct(r["key"])] = explained.get(self.acct(r["key"]), F(0)) + r["hj"]
+        return {acc: hist_gl.get(acc, F(0)) - explained.get(acc, F(0)) for acc in control}
+
+    def proven_rounding(self, proven_drift):
+        """Every amount the cutover may put on the rounding account, each from a named source and within its bound."""
+        items = []
+        for key, b in self.bins.items():
+            items.append(("opening rounding of bin " + key, rnd(b[1], 2) - b[1], F(1, 200)))
+        for w, v in self.cm.items():
+            items.append(("opening rounding of WIP " + w, rnd(v, 2) - v, F(1, 200)))
+        for key, d in proven_drift.items():
+            n = sum(1 for r in self.rows if r["key"] == key)
+            items.append(("old-writer drift of bin " + key + " (replayed)", d, F(1, 10000) * n))
+        for r in self.rows:
+            if r["hist"] and r.get("hj") is not None:
+                items.append((f"historical document row {r['seq']} (4 dp vs posted)", r["svd"] - r["hj"], F(1, 200)))
+            elif r["hist"] and r["kind"] == "issue":
+                items.append((f"unposted issue row {r['seq']} (SLE 4 dp vs WIP 6 dp)", r["svd"] + r["wip"], F(1, 10000)))
+        return items
+
+    def _do_cutover_rev3(self, date, hist_gl, classified, drift_classified, fault):
+        inv_ctrl, control = self.control_accounts()
+        forbidden = control | {"ROUND"}
+        for _, (_, counter) in list(classified.items()) + list(drift_classified.items()):
+            if counter in forbidden:
+                return "CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN"     # even when the amount matches exactly
+        unexplained = {a: v for a, v in self.cutover_report3(hist_gl).items() if v != 0}
+        for acc, v in unexplained.items():
+            if acc not in classified or classified[acc][0] != v:
+                return "CUTOVER_UNEXPLAINED_DIFFERENCE"
+        proven, explicit = {}, {}
+        for key, b in self.bins.items():
+            drift = b[1] - sum((r["svd"] for r in self.rows if r["key"] == key), F(0))
+            if not drift:
+                continue
+            if self.replay_bin(key) == b[1]:
+                proven[key] = drift                                   # the old writer's own rounding, shown by replay
+            elif key in drift_classified and drift_classified[key][0] == drift:
+                explicit[key] = drift                                 # the owner's explicit treatment
+            else:
+                return "CUTOVER_BIN_DRIFT_UNEXPLAINED"
+        saved = copy.deepcopy({k: v for k, v in self.__dict__.items() if k != "acct"})
+        for acc, bal in hist_gl.items():
+            self.lines.append((0, date - 1, acc, bal, "history"))
+        out = {"alignment": {}}
+        for key, d in list(proven.items()) + list(explicit.items()):
+            r = self._row(key, date, d, "rounding_alignment" if key in proven else "classified_alignment")
+            r["gl"] = F(0) if key in proven else d
+            out["alignment"][key] = d
+        target = {acc: F(0) for acc in inv_ctrl}
+        for key, b in self.bins.items():
+            target[self.acct(key)] += rnd(b[1], 2)
+        target["WIP"] = sum((rnd(v, 2) for v in self.cm.values()), F(0))
+        cur = self.balances(date - 1)
+        lines = [(acc, target[acc] - cur.get(acc, F(0))) for acc in sorted(target)]
+        if fault == "drop_account":
+            lines = [ln for ln in lines if ln[0] != "INV-X"]          # a builder that forgets one control account
+        for acc, (amt, counter) in classified.items():
+            if acc in unexplained:
+                lines.append((counter, amt))
+        for key, (amt, counter) in drift_classified.items():
+            if key in explicit:
+                lines.append((counter, -amt))
+        if fault == "round_plug":
+            lines.append(("SUSPENSE", F("0.03")))
+        entry = self._entry(date, lines, "cutover")
+        # ت8(ح) final check, inside the same transaction: any failure undoes everything above
+        items = self.proven_rounding(proven)
+        expected_round = -sum((v for _, v, _ in items), F(0))
+        posted_round = sum((a for acc, a in entry if acc == "ROUND"), F(0))
+        after = self.balances(date)
+        residual = {acc: after.get(acc, F(0)) - target[acc] for acc in target if after.get(acc, F(0)) != target[acc]}
+        out_of_bound = [n for n, v, bound in items if abs(v) > bound]
+        if residual or posted_round != expected_round or out_of_bound:
+            self.__dict__.update(saved)
+            return ("CUTOVER_FINAL_CHECK_FAILED", {"residual": residual, "round_posted": posted_round,
+                                                   "round_proven": expected_round, "out_of_bound": out_of_bound})
+        out["entry"] = entry
+        out["opening"] = target
+        out["round_items"] = items
+        self.opening = dict(target)
+        self.hist_accounts = {self.acct(r["key"]) for r in self.rows if r["hist"]} | set(hist_gl) | inv_ctrl
         self.cutover = (date, self.seq)
         self.round_c = (self.balances().get("ROUND", F(0)),
                         -sum((rnd(b[1], 2) - b[1] for b in self.bins.values()), F(0))
@@ -1191,8 +1319,169 @@ for rev in (1, 2):
           "CUTOVER_OPENING_MISSING, never treated as zero; INV-RM zero",
           r == {"INV-RM": 0, "INV-OLD": "CUTOVER_OPENING_MISSING", "INV-NEW": 0})
 
+# ======================================================================================================================
+# REVISION 3 (owner review 3 of #348, 2026-12-06): four blockers for the final approval of ت8.
+#   R3-1  a classified difference may never go to ROUND or to an inventory / WIP control account, even at the exact amount.
+#   R3-2  openings and reconciliation over the union of linked inventory accounts, SLE, bins and the journal:
+#         a historical account with 50.00 and no bin, classified -> zeroed, counter to the approved account only, no ROUND.
+#   R3-3  bin 107 against SLE and journal 100: no automatic alignment; proven by replaying the old writer, or refused.
+#   R3-4  a final check inside the cutover transaction: any residual on a control account, or any amount on ROUND
+#         without a proven source, undoes the whole cutover.
+# "before" = rev2 rules, "after" = rev3 rules.
+# ======================================================================================================================
+APPROVED = "INVENTORY_DIFFERENCE_APPROVED"
+
+
+def tagof(rev):
+    return "before (rev2)" if rev == 2 else "after (rev3) "
+
+
+def entry_str(res):
+    return ", ".join(f"{a} {f2(v)}" for a, v in res["entry"] if v)
+
+
+print("\n== 15. Review 3, R3-1: classification to ROUND or to a control account is refused, even at the exact amount")
+for rev in (2, 3):
+    results = {}
+    for counter in ("ROUND", "INV", "INV-B", "WIP"):
+        led = P2Ledger(rev, linked={"INV", "INV-B"})
+        led.hist_p0_receipt("M", F(100), F(100), 20261105)
+        before = snapshot(led)
+        res = led.do_cutover(20261201, {"INV": F(99)}, classified={"INV": (F(-1), counter)})
+        results[counter] = (res if isinstance(res, str) else "accepted: " + entry_str(res), before == snapshot(led))
+    print(f"  {tagof(rev)}: " + "; ".join(f"to {c}: {r[0]}" for c, r in results.items()))
+    if rev == 2:
+        check("R3-1 before: the exact amount classified to ROUND, to the same or another inventory account, or to WIP "
+              "is accepted", all(r[0].startswith("accepted") for r in results.values()))
+    else:
+        check("R3-1 after: all four refused CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN with no effect",
+              all(r == ("CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN", True) for r in results.values()))
+        led = P2Ledger(3, linked={"INV", "INV-B"})
+        led.hist_p0_receipt("M", F(100), F(100), 20261105)
+        ok = led.do_cutover(20261201, {"INV": F(99)}, classified={"INV": (F(-1), APPROVED)})
+        print(f"  {tagof(rev)}: to {APPROVED}: accepted: {entry_str(ok)}")
+        check("R3-1 after: the same amount to an approved non-control account is accepted, its own line, no ROUND",
+              {a: v for a, v in ok["entry"] if v} == {"INV": F(1), APPROVED: F(-1)})
+
+print("\n== 16. Review 3, R3-2: historical account INV-X with 50.00, linked to a warehouse, no bin and no SLE row")
+for rev in (2, 3):
+    led = P2Ledger(rev, linked={"INV", "INV-X"})
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)
+    hist = {"INV": F(100), "INV-X": F(50)}
+    refused = None
+    if rev == 3:
+        refused = led.do_cutover(20261201, hist)
+    res = led.do_cutover(20261201, hist, classified={"INV-X": (F(50), APPROVED)})
+    bal = led.balances()
+    print(f"  {tagof(rev)}: entry {entry_str(res)}; after: INV-X {f2(bal.get('INV-X', F(0)))}, "
+          f"{APPROVED} {f2(bal.get(APPROVED, F(0)))}, ROUND {f2(bal.get('ROUND', F(0)))}; opening "
+          + ", ".join(f"{a} {f2(v)}" for a, v in sorted(res["opening"].items())))
+    if rev == 2:
+        check("R3-2 before: INV-X is outside the bins' accounts: it keeps 50.00 and the counter's 50.00 lands in ROUND",
+              bal.get("INV-X") == F(50) and bal.get("ROUND") == F(-50) and "INV-X" not in res["opening"])
+    else:
+        check("R3-2 after: unclassified, the 50.00 is refused CUTOVER_UNEXPLAINED_DIFFERENCE",
+              refused == "CUTOVER_UNEXPLAINED_DIFFERENCE")
+        check("R3-2 after: classified, INV-X is zeroed (opening 0.00), the counter goes to the approved account only, "
+              "no rounding line", bal.get("INV-X", F(0)) == 0 and bal.get(APPROVED) == F(50)
+              and "ROUND" not in dict(res["entry"]) and res["opening"]["INV-X"] == 0 and led.entries_balanced())
+
+print("\n== 17. Review 3, R3-3: bin 107.00 against SLE 100.00 and journal 100.00")
+for rev in (2, 3):
+    led = P2Ledger(rev)
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)
+    led.bins["M"][1] = F(107)                                    # written outside any writer; no row explains it
+    before = snapshot(led)
+    res = led.do_cutover(20261201, {"INV": F(100)})
+    if rev == 2:
+        print(f"  {tagof(rev)}: accepted; automatic alignment row {f4(res['alignment']['M'])}; entry {entry_str(res)}")
+        check("R3-3 before: the 7.00 is taken as an automatic rounding alignment and lands in ROUND",
+              res["alignment"]["M"] == 7 and dict(res["entry"]).get("ROUND") == F(-7))
+        continue
+    print(f"  {tagof(rev)}: replay of the old writer gives {f4(led.replay_bin('M'))} against bin 107.0000: {res}; "
+          f"state unchanged: {before == snapshot(led)}")
+    check("R3-3 after: not reproduced by replaying the old writer -> CUTOVER_BIN_DRIFT_UNEXPLAINED, no effect",
+          res == "CUTOVER_BIN_DRIFT_UNEXPLAINED" and before == snapshot(led))
+    bad = led.do_cutover(20261201, {"INV": F(100)}, drift_classified={"M": (F(7), "ROUND")})
+    ok = led.do_cutover(20261201, {"INV": F(100)}, drift_classified={"M": (F(7), APPROVED)})
+    print(f"  {tagof(rev)}: explicit treatment to ROUND: {bad}; to {APPROVED}: alignment "
+          f"{f4(ok['alignment']['M'])} (gl_amount {f2(led.rows[-1]['gl'])}), entry {entry_str(ok)}")
+    check("R3-3 after: an explicit treatment is accepted only to an approved account, on its own line, no ROUND",
+          bad == "CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN"
+          and {a: v for a, v in ok["entry"] if v} == {"INV": F(7), APPROVED: F(-7)} and led.recon_now()[0]["INV"] == 0)
+# the 0.0001 drift of the section-9 history is the old writer's own rounding: proven by replay, accepted, same opening
+led = P2Ledger(3)
+led.hist_p0_receipt("M", F(20000), F("100005.00"), 20261102)
+led.hist_p0_issue("M", F(1), "MO-H", 20261120)
+co = led.do_cutover(20261201, {"INV": F("100005.00")})
+print(f"  after (rev3) : section-9 history: drift {f4(co['alignment']['M'])} reproduced by replay; opening "
+      + ", ".join(f"{a} {f2(v)}" for a, v in co["opening"].items()) + "; rounding sources "
+      + "; ".join(f"{n} {float(v):.6f}" for n, v, _ in co["round_items"] if v))
+check("R3-3 after: the section-9 drift 0.0001 is proven by replay; opening 100,000.00 / 5.00 unchanged; final check passes",
+      co["alignment"] == {"M": F(1, 10000)} and co["opening"] == {"INV": F("100000.00"), "WIP": F("5.00")})
+
+print("\n== 18. Review 3, R3-4: final check inside the cutover transaction")
+cases = {}
+for rev in (2, 3):
+    led = P2Ledger(rev)
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)
+    led.cm["MO-X"] = F(7)                                        # a WIP log row of 7.00 with no issue behind it
+    before = snapshot(led)
+    cases[("wip", rev)] = (led.do_cutover(20261201, {"INV": F(100)}), before == snapshot(led))
+    led = P2Ledger(rev)
+    led.hist_p0_receipt("M", F(100), F(100), 20261105)
+    before = snapshot(led)
+    cases[("plug", rev)] = (led.do_cutover(20261201, {"INV": F(100)}, _fault="round_plug"), before == snapshot(led))
+led = P2Ledger(3, linked={"INV", "INV-X"})
+led.hist_p0_receipt("M", F(100), F(100), 20261105)
+before = snapshot(led)
+cases[("drop", 3)] = (led.do_cutover(20261201, {"INV": F(100), "INV-X": F(50)},
+                                     classified={"INV-X": (F(50), APPROVED)}, _fault="drop_account"), before == snapshot(led))
+
+
+def show(r):
+    res, same = r
+    if isinstance(res, dict):
+        return "accepted: " + entry_str(res)
+    if isinstance(res, tuple):
+        d = res[1]
+        return (f"{res[0]} (residual {({a: f2(v) for a, v in d['residual'].items()})}, ROUND posted "
+                f"{f2(d['round_posted'])} vs proven {float(d['round_proven']):.4f}); state unchanged: {same}")
+    return res
+
+
+for name, label in (("wip", "WIP log row 7.00 with no source"), ("plug", "builder adds 0.03 with no source")):
+    print(f"  {label}: before (rev2) {show(cases[(name, 2)])}")
+    print(f"  {label}: after (rev3)  {show(cases[(name, 3)])}")
+print(f"  builder forgets control account INV-X (classified 50.00): after (rev3) {show(cases[('drop', 3)])}")
+check("R3-4 before: an unproven amount (WIP row with no source, or a builder error) is accepted into ROUND",
+      isinstance(cases[("wip", 2)][0], dict) and dict(cases[("wip", 2)][0]["entry"]).get("ROUND") == F(-7)
+      and isinstance(cases[("plug", 2)][0], dict) and dict(cases[("plug", 2)][0]["entry"]).get("ROUND") == F("-0.03"))
+check("R3-4 after: each is refused CUTOVER_FINAL_CHECK_FAILED and the whole cutover is undone (state identical)",
+      all(isinstance(cases[(n, 3)][0], tuple) and cases[(n, 3)][0][0] == "CUTOVER_FINAL_CHECK_FAILED" and cases[(n, 3)][1]
+          for n in ("wip", "plug", "drop")))
+check("R3-4 after: the check names the cause: ROUND -7.00 vs proven 0 (WIP), -0.03 vs 0 (builder), residual INV-X 50.00",
+      cases[("wip", 3)][0][1]["round_posted"] == F(-7) and cases[("wip", 3)][0][1]["round_proven"] == 0
+      and cases[("plug", 3)][0][1]["round_posted"] == F("-0.03")
+      and cases[("drop", 3)][0][1]["residual"] == {"INV-X": F(50)})
+
+# earlier cutover cases, rerun under the rev3 rules: same results
+led = P2Ledger(3)
+led.hist_p0_receipt("M", F(100), F(100), 20261105)
+r1 = led.do_cutover(20261201, {"INV": F(99)}, classified={"INV": (F(-1), APPROVED)})
+led = P2Ledger(3, inv_account=acct)
+led.hist_p0_receipt("M", F(10), F(100), 20261105)
+led.hist_p0_receipt("O", F(5), F(50), 20261106)
+led.do_cutover(20261201, {"INV-RM": F(100), "INV-OLD": F(50)})
+led.receipt_doc(20261205, "RN", [("N", F(2), F("20.00"))])
+del led.opening["INV-OLD"]
+r4 = led.recon_asof_rev1(20261210)
+check("rev3: the review-2 cutover cases (R2-1 classified, R2-4 new vs missing opening) give the same results",
+      {a: v for a, v in r1["entry"] if v} == {"INV": F(1), APPROVED: F(-1)}
+      and r4 == {"INV-RM": 0, "INV-OLD": "CUTOVER_OPENING_MISSING", "INV-NEW": 0})
+
 print()
 if FAILS:
     print("FAILED:", FAILS)
     sys.exit(1)
-print("ALL CHECKS PASSED (revision 2)")
+print("ALL CHECKS PASSED (revision 3)")
