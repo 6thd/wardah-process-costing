@@ -654,7 +654,8 @@ class P2Ledger:
         self.ever_linked = set(ever_linked or ())   # rev4: accounts linked to a warehouse at any time (mapping history)
         self.linked = set(linked or ())   # rev3: inventory accounts linked to warehouses (mapping), with or without bins
         self.cm_src = {}                  # rev3: WIP key -> cost_material explained by source rows (historical issues)
-        self.acct = inv_account or (lambda key: "INV")      # bin key -> inventory account
+        self._acct_fn = inv_account or (lambda key: "INV")  # bin key -> inventory account (the warehouse mapping)
+        self.map_override = {}                              # remap(): the mapping after a change, per bin key
         self.bins = {}          # key -> [qty, value]  (value chained at 4 dp)
         self.rows = []          # SLE: dict(seq, key, date, svd, gl, kind, doc, hist)
         self.cm = {}            # WIP key -> cost_material (4 dp values, ت3)
@@ -669,12 +670,16 @@ class P2Ledger:
         self.round_c = (F(0), F(0))   # rounding account and its identity at cutover
 
     # -- helpers ------------------------------------------------------------------------------------------------------
+    def acct(self, key):
+        return self.map_override.get(key, self._acct_fn(key))
+
     def _bin(self, key):
         return self.bins.setdefault(key, [F(0), F(0)])
 
     def _row(self, key, date, svd, kind, doc=None, hist=False):
         self.seq += 1
-        r = {"seq": self.seq, "key": key, "date": date, "svd": svd, "gl": None, "kind": kind, "doc": doc, "hist": hist}
+        r = {"seq": self.seq, "key": key, "date": date, "svd": svd, "gl": None, "kind": kind, "doc": doc, "hist": hist,
+             "acct": self.acct(key)}                     # rev5: the account in force when the row is posted
         self.rows.append(r)
         return r
 
@@ -1006,6 +1011,24 @@ class P2Ledger:
                         - sum((rnd(v, 2) - v for v in self.cm.values()), F(0)))
         return out
 
+    def remap(self, key, new_account, date):
+        """Change the warehouse's inventory account. rev4: only the mapping changes. rev5: the move is a dated event:
+        a reclass entry of round2(bin) from the old account to the new one, carried by two zero-value SLE rows whose
+        gl_amount is the reclass, so history keeps its accounts and both reconciliations stay exact."""
+        old = self.acct(key)
+        if self.rev >= 5 and new_account != old:
+            v = rnd(self._bin(key)[1], 2)
+            out_row = self._row(key, date, F(0), "remap_out")
+            out_row["gl"] = -v
+            self.map_override[key] = new_account
+            in_row = self._row(key, date, F(0), "remap_in")
+            in_row["gl"] = v
+            self.linked.add(new_account)
+            self._entry(date, [(new_account, v), (old, -v)], "remap")
+        else:
+            self.map_override[key] = new_account
+            self.linked.add(new_account)
+
     def close_year(self, date, account="ROUND", equity="RETAINED_EARNINGS"):
         """Year-end closing of a P&L account into retained earnings; the entry is flagged so the identity can set it apart."""
         bal = self.balances(date).get(account, F(0))
@@ -1066,10 +1089,15 @@ class P2Ledger:
         bal = self.balances(asof)
         out = {acc: F(0) for acc in sorted(self.control_accounts()[0])} if self.rev >= 4 else {}   # rev4: the same union
         cdate, cseq = self.cutover
-        for key in self.bins:
-            acc = self.acct(key)
-            post = sum((r["gl"] for r in self.rows if r["key"] == key and r["seq"] > cseq and r["date"] <= asof), F(0))
-            out[acc] = out.get(acc, F(0)) + post
+        if self.rev >= 5:   # rev5: each row counts on the account stored at posting, never on today's mapping
+            for r in self.rows:
+                if r["seq"] > cseq and r["date"] <= asof:
+                    out[r["acct"]] = out.get(r["acct"], F(0)) + r["gl"]
+        else:
+            for key in self.bins:
+                acc = self.acct(key)
+                post = sum((r["gl"] for r in self.rows if r["key"] == key and r["seq"] > cseq and r["date"] <= asof), F(0))
+                out[acc] = out.get(acc, F(0)) + post
         res = {}
         for acc, post in out.items():
             if asof < cdate:
@@ -1652,8 +1680,46 @@ check("rev4: the section-9 cutover, R3-2 (50.00 classified) and R3-3 (7.00 class
       and {a: v for a, v in c16["entry"] if v} == {"INV-X": F(-50), APPROVED: F(50)}
       and {a: v for a, v in c17["entry"] if v} == {"INV": F(7), APPROVED: F(-7)})
 
+# ======================================================================================================================
+# M214 ACCEPTANCE 26 (owner, final approval 2026-12-06): historical reconciliation is stable when a warehouse's inventory
+# account mapping changes. Each SLE row keeps the account in force at posting; a mapping change is a dated reclass event and
+# never re-routes earlier movements. "before" = rev4 (account read from today's mapping), "after" = rev5.
+# ======================================================================================================================
+def fmt_ab(d):
+    return {a: f2(v) for a, v in d.items() if a in ("INV-A", "INV-B")}
+
+
+print("\n== 22. M214 acceptance 26: receipt of 40.00 on account A, then the warehouse is remapped to account B")
+for rev in (4, 5):
+    led = P2Ledger(rev, inv_account=lambda k: "INV-A", linked={"INV-A"}, ever_linked={"INV-A", "INV-B"})
+    led.do_cutover(20261201, {})
+    led.receipt_doc(20261203, "R40", [("M", F(4), F("40.00"))])
+    pre_change = led.recon_asof_rev1(20261205)
+    led.remap("M", "INV-B", 20261210)
+    asof_before = led.recon_asof_rev1(20261205)
+    asof_after = led.recon_asof_rev1(20261215)
+    now, _ = led.recon_now()
+    tag = "before (rev4)" if rev == 4 else "after (rev5) "
+
+    print(f"  {tag}: as of 5 Dec before the change {fmt_ab(pre_change)}; as of 5 Dec after the change {fmt_ab(asof_before)}; "
+          f"as of 15 Dec {fmt_ab(asof_after)}; now {fmt_ab(now)}; GL A {f2(led.balances().get('INV-A', F(0)))}, "
+          f"B {f2(led.balances().get('INV-B', F(0)))}")
+    if rev == 4:
+        check("A26 before: the change re-routes the old receipt to B: the 5 Dec reconciliation turns from zero to "
+              "A 40.00 / B -40.00", all(v == 0 for v in pre_change.values())
+              and asof_before.get("INV-A") == F(40) and asof_before.get("INV-B") == F(-40))
+    else:
+        check("A26 after: the 5 Dec reconciliation stays zero after the change; 15 Dec and now are zero; the receipt "
+              "row still carries A", all(v == 0 for v in pre_change.values()) and all(v == 0 for v in asof_before.values())
+              and all(v == 0 for v in asof_after.values()) and all(v == 0 for v in now.values())
+              and next(r for r in led.rows if r["doc"] == "R40")["acct"] == "INV-A")
+        check("A26 after: the change is one dated reclass (B 40.00 / A -40.00) carried by two zero-value rows; bin "
+              "value unchanged; history rows untouched", {a: v for a, v in lines_of(led, "remap")} == {"INV-B": F(40), "INV-A": F(-40)}
+              and led.bins["M"][1] == F(40) and [r["kind"] for r in led.rows[-2:]] == ["remap_out", "remap_in"]
+              and all(r["svd"] == 0 for r in led.rows[-2:]) and led.entries_balanced() and led.all_lines_2dp())
+
 print()
 if FAILS:
     print("FAILED:", FAILS)
     sys.exit(1)
-print("ALL CHECKS PASSED (revision 4)")
+print("ALL CHECKS PASSED (revision 5: final)")
