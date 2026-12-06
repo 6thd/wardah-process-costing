@@ -1,0 +1,351 @@
+name: Late Costing Period 213 Acceptance
+
+# Migration 213 (group E: E1-a = 3, E1-b = 2, E2 = 4, E4 = 1; design approved at 1134342d with Q1-Q7 option (a),
+# amendments M1-M6, review 2 P1/P2): a costing period separate from the execution period, written once at approval;
+# late labor and machine to the first month not frozen; a late record in a frozen month only through an approved
+# late-quantity reconciliation (source continuity, pinned target, cap under the order lock, release on reject/withdraw);
+# the automatic issue on the costing period's WIP log; one 209 move entry point with a mandatory reference unique per
+# organization; entries on done orders listed for 215.
+# Reference models first (examples_e_230.py, reference_213.py with the rev=1 RED); RED on 212 (acceptance refused; the
+# behaviour probe finds exactly the seven known findings), GREEN after 213; re-apply refused; every other function,
+# trigger, ACL, constraint, index, policy and existing row unchanged; post-213 fingerprints; two-session concurrency;
+# the readiness report finds exactly the seeded rows; the earlier suites stay green (with the documented exceptions of
+# runbook §7). Review 3 (owner, 2026-12-05; runbook §9): non-finite quantities and white-space-only references and
+# confirmations are refused, and one reference key serves the entry point, the approval re-check and the unique index
+# (RED on the reviewed 14b23b9e, GREEN now). Review 4: the reason constraint uses IS NOT DISTINCT FROM (RED on cf75543b).
+# See sql/migrations/213_late_costing_period.sql and docs/db/LATE_COSTING_PERIOD_213_RUNBOOK.md.
+# Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/213_late_costing_period.sql'
+      - 'scripts/ci/fresh-db/acceptance_213_*'
+      - 'docs/db/late-costing-period-213/**'
+      - 'docs/db/group-e-230/**'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/late-costing-period-213-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Late costing period (213)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Reference models (Group E examples; M213 rules, with the rev=1 RED of P1/P2)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -I docs/db/group-e-230/examples_e_230.py | tee /tmp/ex.out
+          tail -n 1 /tmp/ex.out | grep -qx 'ALL PASS'
+          python3 -I docs/db/late-costing-period-213/reference_213.py | tee /tmp/ref.out
+          tail -n 1 /tmp/ref.out | grep -qx 'ALL PASS'
+          # The RED halves of design §8 items 19 and 21 (the rules of 56a0c29a, no SQL): rev=1 shows each defect.
+          grep -q '^PASS P1 RED rev 1' /tmp/ref.out
+          grep -q '^PASS P2 RED rev 1' /tmp/ref.out
+
+      - name: Resolve Baseline pair and the chain before 213
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 213)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          grep -q '^212_org_local_posting_date.sql$' /tmp/chain_order_full.txt
+          # 213 follows 212 directly; it is applied by hand below.
+          test "$(sed -n '/^212_org_local_posting_date.sql$/,$p' /tmp/chain_order_full.txt | head -n 2 | tr '\n' ' ')" \
+            = '212_org_local_posting_date.sql 213_late_costing_period.sql '
+          sed '/^213_late_costing_period.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre213_order.txt
+
+      - name: Build fresh database through 212; a copy with history rows for the snapshot
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_212
+          psql -v ON_ERROR_STOP=1 -d wardah_212 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_212 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_212 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_212.txt PGDATABASE=wardah_212 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre213_order.txt
+          # History before 213 (committed): an approved month, legacy late rows, submitted rows, a closed log, a 209 move.
+          createdb -T wardah_212 hist_212
+          ( cd scripts/ci/fresh-db && psql -X -q -v ON_ERROR_STOP=1 -d hist_212 -f acceptance_213_history.sql ) > /dev/null
+          psql -v ON_ERROR_STOP=1 -q -d hist_212 -f scripts/ci/fresh-db/acceptance_213_unchanged_snapshot.sql -o /tmp/snapshot_before.txt
+
+      - name: RED on 212 (acceptance refused; the behaviour probe finds the seven known findings)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_212 red_212
+          if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d red_212 -f acceptance_213_late_costing_period.sql ) > /tmp/red.out 2>&1; then
+            echo "213 acceptance unexpectedly passed before 213"; exit 1
+          fi
+          grep -q 'LC213_NOT_APPLIED' /tmp/red.out
+          if ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d red_212 -f acceptance_213_red_probe.sql ) > /tmp/probe212.out 2>&1; then
+            echo "213 behaviour probe unexpectedly passed before 213"; exit 1
+          fi
+          cat /tmp/probe212.out
+          grep -q 'LC213_PROBE_FAILED: case 1 Dec, case 1 Nov recalc, case 2 log, case 2 Nov calc, case 4 approval, case 4 Nov recalc, P2 move 209$' /tmp/probe212.out
+          # Design §8 item 8: cases 1, 2 and 4 are refused as undecided late periods on 212, and case 2 hits December's log.
+          test "$(grep -c '^PROBE case [124] .*: got refused late want not refused late$' /tmp/probe212.out)" = 3
+          grep -q '^PROBE case 2 log: got [0-9-]*-01 want ' /tmp/probe212.out
+
+      - name: Readiness report runs read-only before 213
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -F '|' -v ON_ERROR_STOP=1 -d hist_212 -c 'SET default_transaction_read_only = on' \
+            -f docs/db/late-costing-period-213/readiness_213.sql | tee /tmp/readiness_212.out
+
+      - name: Apply 213 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_212 wardah_213
+          createdb -T hist_212 hist_213
+          for d in wardah_213 hist_213; do
+            psql -v ON_ERROR_STOP=1 --single-transaction -q -d "$d" -f sql/migrations/213_late_costing_period.sql
+          done
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_213 \
+               -f sql/migrations/213_late_costing_period.sql > /tmp/reapply.out 2>&1; then
+            echo "213 re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M213_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Everything else unchanged by 213 (functions, triggers, ACLs, constraints, indexes, policies, existing rows)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -v ON_ERROR_STOP=1 -q -d hist_213 -f scripts/ci/fresh-db/acceptance_213_unchanged_snapshot.sql -o /tmp/snapshot_after.txt
+          wc -l /tmp/snapshot_before.txt
+          grep -q '^rows wardah_internal.mfg_production_records_206 [1-9]' /tmp/snapshot_before.txt
+          grep -q '^rows wardah_internal.mfg_stage_cost_calcs_209 [1-9]' /tmp/snapshot_before.txt
+          diff -u /tmp/snapshot_before.txt /tmp/snapshot_after.txt
+          # No backfill (Q1): every existing row keeps the new columns NULL.
+          test "$(psql -X -At -d hist_213 -c "SELECT
+              (SELECT count(*) FROM wardah_internal.mfg_production_records_206 WHERE costing_period_start IS NOT NULL OR costing_period_basis IS NOT NULL OR late_qty_reconciliation_id IS NOT NULL)
+            + (SELECT count(*) FROM wardah_internal.mfg_production_inputs_206 WHERE costing_period_start IS NOT NULL OR costing_period_basis IS NOT NULL OR late_qty_reconciliation_id IS NOT NULL)
+            + (SELECT count(*) FROM wardah_internal.mfg_stage_moves_209 WHERE source_ref IS NOT NULL OR similar_confirmation IS NOT NULL OR similar_to_move_ids IS NOT NULL)")" = 0
+
+      - name: Post-213 body fingerprints (runbook §4)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_213 -c 'SET search_path TO pg_catalog' -c "SELECT p.oid::regprocedure::text || ' ' || md5(p.prosrc)
+            FROM pg_proc p WHERE p.proname LIKE '%\_213' ESCAPE '\' OR p.oid IN (SELECT unnest(ARRAY[
+              'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)'::regprocedure,
+              'wardah_internal.mfg_production_immutable_206()'::regprocedure,
+              'wardah_internal.mfg_backflush_on_approve_207(uuid,uuid)'::regprocedure,
+              'wardah_internal.mfg_sc_gather_209(uuid,uuid,uuid,date,boolean,jsonb)'::regprocedure,
+              'wardah_internal.mfg_sc_issue_period_209(uuid,uuid,uuid,date)'::regprocedure,
+              'public.rpc_decide_stage_move_209(uuid,uuid,text,text)'::regprocedure,
+              'public.rpc_decide_stage_period_count_209(uuid,uuid,text,text)'::regprocedure,
+              'public.create_role_from_template(uuid,uuid,character varying,uuid)'::regprocedure,
+              'public.rpc_record_stage_move_209(uuid,uuid,text,uuid,uuid,date,numeric,date,text,uuid)'::regprocedure,
+              'wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean)'::regprocedure,
+              'wardah_internal.mfg_sc_gates_209(uuid,boolean)'::regprocedure])) ORDER BY 1" > /tmp/fp.txt
+          cat > /tmp/fp_want.txt <<'FP'
+          public.create_role_from_template(uuid,uuid,character varying,uuid) 2a879b3e5aba8a3b232dd2324e414f7c
+          public.rpc_decide_late_qty_reconciliation_213(uuid,uuid,text,text) 4ec9a67bbd94cae24e09f97a3a40938c
+          public.rpc_decide_stage_move_209(uuid,uuid,text,text) 2cff05691529c586c401b177e1a48bef
+          public.rpc_decide_stage_period_count_209(uuid,uuid,text,text) 94ded4951d5b2bedf46263b3940b9bff
+          public.rpc_list_closed_order_late_effects_213(uuid,text) b5932b5890c5acbaf559bc839a699a9d
+          public.rpc_record_late_qty_reconciliation_213(uuid,uuid,text,uuid) 947bdd56896626d3324075b39e38b0c7
+          public.rpc_record_stage_move_209(uuid,uuid,text,uuid,uuid,date,numeric,date,text,uuid) 1f28d3908cb32f577f2ab65fd6286f74
+          public.rpc_record_stage_move_213(uuid,uuid,text,uuid,uuid,date,numeric,date,text,text,text,uuid) 28080617f20c1324702069cc4b02e80c
+          public.rpc_transition_production_entry_206(uuid,text,uuid,text,text) 4ae3448264254a873450f39a9f23984d
+          wardah_internal.mfg_backflush_on_approve_207(uuid,uuid) a5c0635e16c919aa1486d499d9ab0b59
+          wardah_internal.mfg_closed_effect_guard_213() f53d8ef7bd4e5ed015bcd614ac22180b
+          wardah_internal.mfg_costing_freeze_213(uuid,uuid,date) 59ea12fe1e7b19f36e10b5b7543a1983
+          wardah_internal.mfg_costing_frozen_213(uuid,uuid,date) 0b149b3e392436c3919282292ccde250
+          wardah_internal.mfg_costing_period_for_cost_213(uuid,uuid,uuid,date) 76637ff1f36e7f33ce5b183921177418
+          wardah_internal.mfg_costing_period_once_213() 4058c410a948d59cc3483666c0de049b
+          wardah_internal.mfg_costing_place_213(uuid,text,uuid) 883686dd04465aeb2fa13c83550d8a7c
+          wardah_internal.mfg_issue_lock_wip_207(uuid,uuid,uuid,uuid[],boolean) b42cc3e8363125d86a20e4175b33e83f
+          wardah_internal.mfg_issue_lock_wip_period_213(uuid,uuid,uuid,date,uuid[]) c9414564ad655f289592b74a99c7fd25
+          wardah_internal.mfg_late_recon_chain_213(uuid,uuid,date,date) 811179326ead4b4d484af1d1a552cfce
+          wardah_internal.mfg_late_recon_check_cap_213(uuid,uuid,uuid,jsonb,numeric) 9b8c5e898eb1455f1e0bfe3ea19cb84a
+          wardah_internal.mfg_late_recon_check_pinned_213(uuid,wardah_internal.mfg_late_qty_reconciliations_213) 716d70bf648636f4a873b17655030293
+          wardah_internal.mfg_late_recon_guard_213() 0749f895c7033106d4784654127dc69b
+          wardah_internal.mfg_late_release_213(uuid,uuid,text) 7a2e6b05a5ccd79eeb87a7d6b13d4ec0
+          wardah_internal.mfg_late_require_213(uuid,text) 6e870dcb185a02100c70a3f17cb4c324
+          wardah_internal.mfg_late_require_explicit_213(uuid,text) 3ed5eecae4976d219f20f67ed21ae927
+          wardah_internal.mfg_move_ref_key_213(text) 9a2cc359a286831cd8108cd7b3dc431d
+          wardah_internal.mfg_move_source_ref_213() d3d4af2dbadc87b9ac54b41e2017b70f
+          wardah_internal.mfg_production_immutable_206() ac78c5491f6d6c9c9c8e24f1b82399c7
+          wardah_internal.mfg_qty_finite_213(numeric) 1cee76fc0a4f7e12978e1d775cb46ddf
+          wardah_internal.mfg_qty_finite_guard_213() c9de0d29ed8593d9f932667c1dcddd35
+          wardah_internal.mfg_sc_gates_209(uuid,boolean) a7d8228f925cadf8c43de4ac4ef49ba0
+          wardah_internal.mfg_sc_gather_209(uuid,uuid,uuid,date,boolean,jsonb) a20a8758e88049655b31412491098f87
+          wardah_internal.mfg_sc_issue_period_209(uuid,uuid,uuid,date) e57711f522e3391a24c0905bae9b6671
+          wardah_internal.mfg_text_norm_213(text) e2fcb9a4aa968faa0f61db72ceaf5ed9
+          FP
+          sed -i 's/^ *//' /tmp/fp_want.txt
+          diff -u <(sort /tmp/fp_want.txt) <(sort /tmp/fp.txt)
+
+      - name: Run Migration 213 acceptance (design §8) and the behaviour probe (GREEN)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_213 acc_213
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_213 -f acceptance_213_late_costing_period.sql ) 2>&1 | tee /tmp/acc213.out
+          grep -q 'LC213_INVARIANTS_OK' /tmp/acc213.out
+          test "$(grep -c 'NOTICE:  LC213_[A-Z0-9_]*_OK' /tmp/acc213.out)" -ge 18
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d acc_213 -f acceptance_213_red_probe.sql ) 2>&1 | tee /tmp/probe213.out
+          grep -q 'LATE_COSTING_PERIOD_213_PROBE_OK' /tmp/probe213.out
+
+      - name: Review 3 (P1 finite quantities, P2 white space and one reference key) - GREEN now, RED on the reviewed 14b23b9e
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_213 rev3_213
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d rev3_213 -f acceptance_213_review3.sql ) 2>&1 | tee /tmp/rev3.out
+          grep -q 'LATE_COSTING_PERIOD_213_REVIEW3_OK' /tmp/rev3.out
+          git fetch --no-tags --depth=1 origin 14b23b9e872852c2bb2d291426b2d373fed87b39
+          git show 14b23b9e872852c2bb2d291426b2d373fed87b39:sql/migrations/213_late_costing_period.sql > /tmp/213_reviewed.sql
+          createdb -T wardah_212 rev3_red
+          psql -v ON_ERROR_STOP=1 -q --single-transaction -d rev3_red -f /tmp/213_reviewed.sql
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d rev3_red -f acceptance_213_review3.sql ) > /tmp/rev3red.out 2>&1
+          if grep -q 'LATE_COSTING_PERIOD_213_REVIEW3_OK' /tmp/rev3red.out; then
+            echo "review 3 probe unexpectedly ran clean on the reviewed 213"; exit 1
+          fi
+          grep '^LC213_REVIEW3_FAILED' /tmp/rev3red.out | tr ';' '\n'
+          # Every refusal the fix adds is accepted on the reviewed head; every control passes on both.
+          grep '^LC213_REVIEW3_FAILED' /tmp/rev3red.out | tr ';' '\n' | sed 's/^ *//; s/^LC213_REVIEW3_FAILED: //; s/ \[got.*//' > /tmp/rev3red.labels
+          test "$(wc -l < /tmp/rev3red.labels)" = 53
+          test "$(grep -c '^P1 ' /tmp/rev3red.labels)" = 14
+          test "$(grep -c '^P2 ' /tmp/rev3red.labels)" = 39
+          if grep -q 'control' /tmp/rev3red.labels; then echo "a control failed on the reviewed 213"; exit 1; fi
+          # Review 4: on cf75543b the only difference is the reconciliation reason constraint (= instead of IS NOT DISTINCT FROM).
+          git fetch --no-tags --depth=1 origin cf75543bd9235cec829f6e7867c35d02269da54f
+          git show cf75543bd9235cec829f6e7867c35d02269da54f:sql/migrations/213_late_costing_period.sql > /tmp/213_review3.sql
+          createdb -T wardah_212 rev4_red
+          psql -v ON_ERROR_STOP=1 -q --single-transaction -d rev4_red -f /tmp/213_review3.sql
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -d rev4_red -f acceptance_213_review3.sql ) > /tmp/rev4red.out 2>&1
+          grep '^LC213_REVIEW3_FAILED' /tmp/rev4red.out | tr ';' '\n' | sed 's/^ *//; s/^LC213_REVIEW3_FAILED: //; s/ \[got.*//' > /tmp/rev4red.labels
+          cat /tmp/rev4red.labels
+          test "$(wc -l < /tmp/rev4red.labels)" = 4
+          test "$(grep -c '^P2 owner reconciliation reason white space #[1-4]$' /tmp/rev4red.labels)" = 4
+
+      - name: Run Migration 213 concurrency (two real sessions; M3, P1, E1-7, org-wide reference)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_213 conc_213
+          PGDATABASE=conc_213 bash scripts/ci/fresh-db/acceptance_213_concurrency.sh | tee /tmp/conc213.out
+          grep -q 'LATE_COSTING_PERIOD_213_CONCURRENCY_OK' /tmp/conc213.out
+          test "$(grep -c '_PAIR_OK (second waited' /tmp/conc213.out)" = 11
+
+      - name: Run Migration 213 readiness report acceptance
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_212 bash scripts/ci/fresh-db/acceptance_213_readiness.sh | tee /tmp/ready213.out
+          grep -q 'LATE_COSTING_PERIOD_213_READINESS_OK' /tmp/ready213.out
+
+      - name: Existing suites unchanged by 213 (accounting, RBAC, stock, manufacturing)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_144_base_uom_guard.sql \
+                   acceptance_145_uom_stock_write_guard.sql \
+                   acceptance_146_trusted_product_insert_guard.sql \
+                   acceptance_146_uom_master_data_hardening.sql \
+                   acceptance_147_atomic_uom_purchase_order.sql \
+                   acceptance_148_uom_partial_receipts.sql \
+                   acceptance_166_current_permission_contract.sql \
+                   acceptance_167_current_allocation_contract.sql \
+                   acceptance_168_current_tenant_cancel_contract.sql \
+                   acceptance_170_tenant_isolation_and_permission_hardening.sql \
+                   acceptance_171_ai_usage_daily.sql \
+                   acceptance_172_has_permission_exact_key_match.sql \
+                   acceptance_173_has_permission_active_role_check.sql \
+                   acceptance_174_sensitive_permission_class.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_178_journal_rbac.sql \
+                   acceptance_180_legacy_journal_approval_retirement.sql \
+                   acceptance_183_financial_report_read_rbac.sql \
+                   acceptance_184_gl_posting_integrity.sql \
+                   acceptance_185_stock_write_surface_closure.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_210_accounting_period_rbac.sql \
+                   acceptance_212_org_local_date.sql \
+                   acceptance_212_review_guards.sql \
+                   acceptance_212_public_date_defaults.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_reference_uom.sql \
+                   acceptance_definer_guard_contract.sql; do
+            createdb -T wardah_213 "reg_${f%.sql}"
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+            dropdb "reg_${f%.sql}"
+          done
+          for c in 206:PRODUCTION_RECORDING_206_CONCURRENCY_OK 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK \
+                   211:MATERIAL_ISSUE_LOCAL_WIP_211_CONCURRENCY_OK 212:ORG_LOCAL_DATE_212_CONCURRENCY_OK; do
+            n=${c%%:*}; createdb -T wardah_213 "conc_$n"
+            PGDATABASE="conc_$n" bash "scripts/ci/fresh-db/acceptance_${n}_concurrency.sh" | tail -1 | grep -q "${c#*:}"
+            echo "PASS acceptance_${n}_concurrency.sh"
+            dropdb "conc_$n"
+          done
+          PGDATABASE=wardah_213 bash scripts/ci/fresh-db/acceptance_211_readiness.sh | tail -1 | grep -q 'MATERIAL_ISSUE_LOCAL_WIP_211_READINESS_OK'
+          echo "PASS acceptance_211_readiness.sh"
+          PGDATABASE=wardah_213 bash scripts/ci/fresh-db/acceptance_212_readiness.sh | tail -1 | grep -q 'ORG_LOCAL_DATE_212_READINESS_OK'
+          echo "PASS acceptance_212_readiness.sh"
+
+      - name: 209 engine parity unchanged by 213 (reference calculator, to the halala)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -I scripts/ci/fresh-db/gen_209_parity_cases.py /tmp/parity_209.jsonl
+          createdb -T wardah_213 parity_213
+          psql -v ON_ERROR_STOP=1 -q -d parity_213 \
+            -c 'CREATE SCHEMA parity_209' \
+            -c 'CREATE TABLE parity_209.cases(id_no bigserial PRIMARY KEY, j jsonb NOT NULL)' \
+            -c "\\copy parity_209.cases(j) from '/tmp/parity_209.jsonl'"
+          psql -v ON_ERROR_STOP=1 -d parity_213 \
+            -f scripts/ci/fresh-db/acceptance_209_parity.sql 2>&1 | tee /tmp/parity.out
+          grep -q 'M209 PARITY PASS: .* 0 mismatches' /tmp/parity.out
+          grep -q 'M209 PARITY PASS: component and category order' /tmp/parity.out
+
+      - name: Suites with documented exceptions under 213 (runbook §7)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_213 bash scripts/ci/fresh-db/acceptance_213_regression_exceptions.sh | tee /tmp/exc213.out
+          grep -q 'LATE_COSTING_PERIOD_213_REGRESSION_EXCEPTIONS_OK' /tmp/exc213.out
