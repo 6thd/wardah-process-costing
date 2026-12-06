@@ -635,8 +635,390 @@ check("R1 P2: inventory journal 0.00, WIP journal = engine for MO1 (3.33) and MO
 check("R1 P3: 3.33 + 3.34 + 3.33, all ledgers tie, no rounding line",
       [x[2] for x in ex["P3"][1]] == [F("3.33"), F("3.34"), F("3.33")] and l3.gl_round == 0)
 
+
+
+# ======================================================================================================================
+# REVISION 1 (owner review of #348, 2026-12-06): P2 as journal entries with explicit lines, and the three review points.
+#   P1-a  repeated partial returns: cumulative rounding per original issue (rev0: each return rounded on its own).
+#   P1-b  external documents: every journal line at 2 dp, the counter line included (rev0: counter = the 4 dp amount);
+#         the rounding-account "cap" replaced by an exact identity; multi-line documents.
+#   P2    cutover: opening balance per account, reconciliation before and after, backdated movements, history untouched.
+# "before" = rev0 behaviour, "after" = rev1 rule. Every case runs both and asserts what each one shows.
+# ======================================================================================================================
+
+
+class P2Ledger:
+    def __init__(self, rev=1, inv_account=None):
+        self.rev = rev
+        self.acct = inv_account or (lambda key: "INV")      # bin key -> inventory account
+        self.bins = {}          # key -> [qty, value]  (value chained at 4 dp)
+        self.rows = []          # SLE: dict(seq, key, date, svd, gl, kind, doc, hist)
+        self.cm = {}            # WIP key -> cost_material (4 dp values, ت3)
+        self.lines = []         # journal lines: (entry, date, account, signed amount, source)
+        self.entries = 0
+        self.issues = {}        # iid -> dict(key, qty, value, wkey, returned_qty, returned_value)
+        self.docs = []          # (counter signed line, exact signed inventory value) per document and counter account
+        self.cutover = None     # (date, seq)
+        self.seq = 0
+
+    # -- helpers ------------------------------------------------------------------------------------------------------
+    def _bin(self, key):
+        return self.bins.setdefault(key, [F(0), F(0)])
+
+    def _row(self, key, date, svd, kind, doc=None, hist=False):
+        self.seq += 1
+        r = {"seq": self.seq, "key": key, "date": date, "svd": svd, "gl": None, "kind": kind, "doc": doc, "hist": hist}
+        self.rows.append(r)
+        return r
+
+    def _entry(self, date, lines, source):
+        """lines: list of (account, signed amount); a rounding line closes the entry. All lines must be at 2 dp."""
+        self.entries += 1
+        tot = sum((a for _, a in lines), F(0))
+        if tot != 0:
+            lines = lines + [("ROUND", -tot)]
+        for acc, amt in lines:
+            if amt != 0:
+                self.lines.append((self.entries, date, acc, amt, source))
+        return lines
+
+    def _guard_date(self, date):
+        if self.cutover and date < self.cutover[0]:
+            return "INVENTORY_DATE_BEFORE_CUTOVER"
+        return None
+
+    def _move(self, key, date, svd, kind, doc=None):
+        """Chain the bin; return (row, inventory journal amount for this row)."""
+        b = self._bin(key)
+        before = b[1]
+        b[1] = b[1] + svd
+        r = self._row(key, date, svd, kind, doc)
+        r["gl"] = rnd(b[1], 2) - rnd(before, 2)
+        return r, r["gl"]
+
+    def _wip(self, wkey, delta):
+        before = self.cm.get(wkey, F(0))
+        self.cm[wkey] = before + delta
+        return rnd(self.cm[wkey], 2) - rnd(before, 2)
+
+    # -- writers ------------------------------------------------------------------------------------------------------
+    def receipt_doc(self, date, doc, lines, counter="GRNI"):
+        """lines: [(key, qty, amount)] with the document's own (possibly 4 dp) line amounts."""
+        if self._guard_date(date):
+            return self._guard_date(date)
+        inv = {}
+        exact = F(0)
+        for key, qty, amount in lines:
+            svd = rnd(amount, 4)
+            self._bin(key)[0] += qty
+            _, g = self._move(key, date, svd, "receipt", doc)
+            inv[self.acct(key)] = inv.get(self.acct(key), F(0)) + g
+            exact += svd
+        ctr = -(exact if self.rev == 0 else rnd(exact, 2))     # rev0: the 4 dp amount; rev1: the document total at 2 dp
+        self.docs.append((ctr, exact))
+        self._entry(date, [(a, v) for a, v in inv.items()] + [(counter, ctr)], doc)
+        return "OK"
+
+    def issue(self, iid, key, qty, wkey, date):
+        if self._guard_date(date):
+            return self._guard_date(date)
+        b = self._bin(key)
+        exact = qty * b[1] / b[0]
+        svd = -b[1] if qty == b[0] else rnd(-exact, 4)
+        b[0] -= qty
+        _, g = self._move(key, date, svd, "issue", iid)
+        w = self._wip(wkey, -svd)
+        self.issues[iid] = {"key": key, "qty": qty, "value": -svd, "wkey": wkey, "rq": F(0), "rv": F(0)}
+        self._entry(date, [(self.acct(key), g), ("WIP", w)], iid)
+        return "OK"
+
+    def ret(self, iid, qty, date):
+        if self._guard_date(date):
+            return self._guard_date(date)
+        i = self.issues[iid]
+        if i["rq"] + qty > i["qty"]:
+            return "MFG_ISSUE_RETURN_EXCEEDS_ISSUE"            # 207 refuses this today (both revisions keep the guard)
+        if self.rev == 0:
+            value = rnd(i["value"] * qty / i["qty"], 4)        # rev0 (and 207 today): each return on its own
+        elif i["rq"] + qty == i["qty"]:
+            value = i["value"] - i["rv"]                       # the last return takes exactly what is left
+        else:
+            value = rnd(i["value"] * (i["rq"] + qty) / i["qty"], 4) - i["rv"]   # cumulative per original issue
+        i["rq"] += qty
+        i["rv"] += value
+        self._bin(i["key"])[0] += qty
+        _, g = self._move(i["key"], date, value, "return", iid)
+        w = self._wip(i["wkey"], -value)
+        self._entry(date, [(self.acct(i["key"]), g), ("WIP", w)], iid)
+        return "OK"
+
+    # -- history and cutover ------------------------------------------------------------------------------------------
+    def hist_p0_receipt(self, key, qty, amount, date):
+        b = self._bin(key)
+        b[0] += qty
+        b[1] = rnd(b[1] + amount, 4)
+        self._row(key, date, rnd(amount, 4), "receipt", hist=True)
+
+    def hist_p0_issue(self, key, qty, wkey, date):
+        b = self._bin(key)
+        exact = qty * b[1] / b[0]
+        b[0] -= qty
+        b[1] = rnd(b[1] - exact, 4)
+        self._row(key, date, rnd(-exact, 4), "issue", hist=True)
+        self.cm[wkey] = self.cm.get(wkey, F(0)) + rnd(exact, 6)        # 192/207 today: 6 dp into the WIP log
+
+    def do_cutover(self, date, hist_gl):
+        """hist_gl: {account: balance} of the journal before cutover (lines dated before the cutover date)."""
+        for acc, bal in hist_gl.items():
+            self.lines.append((0, date - 1, acc, bal, "history"))
+        out = {"alignment": {}}
+        for key, b in self.bins.items():
+            drift = b[1] - sum((r["svd"] for r in self.rows if r["key"] == key), F(0))
+            if drift:
+                r = self._row(key, date, drift, "rounding_alignment")      # new row; stock_value unchanged
+                r["gl"] = F(0)
+                out["alignment"][key] = drift
+        target = {}
+        for key, b in self.bins.items():
+            target[self.acct(key)] = target.get(self.acct(key), F(0)) + rnd(b[1], 2)
+        target["WIP"] = sum((rnd(v, 2) for v in self.cm.values()), F(0))
+        cur = self.balances(date - 1)
+        lines = [(acc, target[acc] - cur.get(acc, F(0))) for acc in target]
+        out["entry"] = self._entry(date, lines, "cutover")
+        out["opening"] = target
+        self.cutover = (date, self.seq)
+        self.round_c = (self.balances().get("ROUND", F(0)),
+                        -sum((rnd(b[1], 2) - b[1] for b in self.bins.values()), F(0))
+                        - sum((rnd(v, 2) - v for v in self.cm.values()), F(0)))
+        return out
+
+    # -- reading ------------------------------------------------------------------------------------------------------
+    def balances(self, asof=None):
+        bal = {}
+        for _, d, acc, amt, _ in self.lines:
+            if asof is None or d <= asof:
+                bal[acc] = bal.get(acc, F(0)) + amt
+        return bal
+
+    def all_lines_2dp(self):
+        return all(amt == rnd(amt, 2) for _, _, _, amt, _ in self.lines)
+
+    def entries_balanced(self):
+        tot = {}
+        for e, _, _, amt, _ in self.lines:
+            tot[e] = tot.get(e, F(0)) + amt
+        return all(v == 0 for e, v in tot.items() if e != 0)
+
+    def recon_now(self):
+        """Inventory accounts = Σ round2(bin) per account; WIP = Σ round2(cost_material); rounding = exact identity."""
+        bal = self.balances()
+        inv = {}
+        for key, b in self.bins.items():
+            inv[self.acct(key)] = inv.get(self.acct(key), F(0)) + rnd(b[1], 2)
+        diffs = {acc: bal.get(acc, F(0)) - v for acc, v in inv.items()}
+        diffs["WIP"] = bal.get("WIP", F(0)) - sum((rnd(v, 2) for v in self.cm.values()), F(0))
+        expected_round = (-sum((rnd(b[1], 2) - b[1] for b in self.bins.values()), F(0))
+                          - sum((rnd(v, 2) - v for v in self.cm.values()), F(0))
+                          - sum((c + x for c, x in self.docs), F(0)))
+        if self.cutover is None:
+            diffs["ROUND"] = bal.get("ROUND", F(0)) - expected_round
+        else:   # after cutover the identity runs from the cutover state (documents before it are history)
+            diffs["ROUND"] = (bal.get("ROUND", F(0)) - self.round_c[0]) - (expected_round - self.round_c[1])
+        return diffs, expected_round
+
+    def recon_asof_rev0(self, asof):
+        """rev0 formula applied at a date: Σ round2(Σ svd of rows dated <= asof) per bin."""
+        bal = self.balances(asof)
+        sub = {}
+        for key in self.bins:
+            s = sum((r["svd"] for r in self.rows if r["key"] == key and r["date"] <= asof), F(0))
+            sub[self.acct(key)] = sub.get(self.acct(key), F(0)) + rnd(s, 2)
+        return {acc: bal.get(acc, F(0)) - v for acc, v in sub.items()}
+
+    def recon_asof_rev1(self, asof):
+        """rev1: account at a date = opening at cutover + Σ gl_amount of post-cutover rows dated <= asof (ت6ج)."""
+        bal = self.balances(asof)
+        out = {}
+        cdate, cseq = self.cutover
+        for key in self.bins:
+            acc = self.acct(key)
+            post = sum((r["gl"] for r in self.rows if r["key"] == key and r["seq"] > cseq and r["date"] <= asof), F(0))
+            out[acc] = out.get(acc, F(0)) + post
+        res = {}
+        for acc, post in out.items():
+            opening = self.opening[acc] if asof >= cdate else None
+            res[acc] = None if opening is None else bal.get(acc, F(0)) - (opening + post)
+        return res
+
+
+def lines_of(led, source):
+    return [(acc, amt) for _, _, acc, amt, src in led.lines if src == source]
+
+
+def f2(x):
+    return f"{float(x):,.2f}"
+
+
+def f4(x):
+    return f"{float(x):,.4f}"
+
+
+# ---- P1-a: repeated partial returns ------------------------------------------------------------------------------------
+print("\n== 7. Review P1-a: three single-unit returns of a 3-unit issue (values 10.00 and 20.00), then a fourth return")
+for total in (F(10), F(20)):
+    res = {}
+    for rev in (0, 1):
+        led = P2Ledger(rev)
+        led.receipt_doc(1, "R", [("M", F(9), total * 3)])          # 9 units, so 3 units cost exactly `total`
+        v0 = led.bins["M"][1]
+        led.issue("I", "M", F(3), "MO1", 2)
+        rets = [led.ret("I", F(1), 3) for _ in range(3)]
+        fourth = led.ret("I", F(1), 3)
+        vals = [r["svd"] for r in led.rows if r["kind"] == "return"]
+        bal = led.balances()
+        res[rev] = (led.bins["M"][1] - v0, led.cm["MO1"], bal.get("WIP", F(0)), fourth, vals, bal.get("ROUND", F(0)))
+        tag = "before (rev0)" if rev == 0 else "after (rev1) "
+        print(f"  {f2(total)} {tag}: issue {f4(led.issues['I']['value'])}, returns {', '.join(f4(v) for v in vals)}; "
+              f"stock vs original {f4(res[rev][0])}; WIP log {f4(res[rev][1])}; WIP journal {f2(res[rev][2])}; "
+              f"4th return: {fourth}")
+    b, a = res[0], res[1]
+    check(f"P1-a {f2(total)} before: stock not restored and WIP log not zero (each return rounded on its own)",
+          b[0] != 0 and b[1] != 0, f"stock {f4(b[0])}, WIP {f4(b[1])}")
+    check(f"P1-a {f2(total)} after: stock back to its original value, WIP log 0.0000, WIP journal 0.00, rounding 0.00",
+          a[0] == 0 and a[1] == 0 and a[2] == 0 and a[5] == 0, f"returns {', '.join(f4(v) for v in a[4])}")
+    check(f"P1-a {f2(total)}: the fourth return is refused (MFG_ISSUE_RETURN_EXCEEDS_ISSUE)",
+          a[3] == "MFG_ISSUE_RETURN_EXCEEDS_ISSUE")
+
+# ---- P1-b: external documents ------------------------------------------------------------------------------------------
+print("\n== 8. Review P1-b: three independent receipts of 1.0049 on one bin; one three-line document")
+for rev in (0, 1):
+    led = P2Ledger(rev)
+    for n in range(3):
+        led.receipt_doc(1 + n, f"R{n + 1}", [("M", F(1), F("1.0049"))])
+    tag = "before (rev0)" if rev == 0 else "after (rev1) "
+    for n in range(3):
+        ls = lines_of(led, f"R{n + 1}")
+        print(f"  {tag} R{n + 1}: " + ", ".join(f"{a} {f4(v)}" for a, v in ls))
+    diffs, exp_r = led.recon_now()
+    bal = led.balances()
+    print(f"  {tag} inventory {f4(bal['INV'])} vs Σ round2(bin) {f2(rnd(led.bins['M'][1], 2))}; rounding account "
+          f"{f4(bal.get('ROUND', F(0)))}, expected by identity {f4(exp_r)}; rev0 cap 0.005 x keys = 0.0050")
+    if rev == 0:
+        check("P1-b before: counter lines carry 1.0049 (not 2 dp)", not led.all_lines_2dp())
+    else:
+        check("P1-b after: every line at 2 dp; inventory 1.00 / 1.01 / 1.00, counter 1.00 x3, rounding -0.01 on R2",
+              led.all_lines_2dp() and led.entries_balanced()
+              and [v for a, v in lines_of(led, "R2")] == [F("1.01"), F("-1.00"), F("-0.01")]
+              and bal["ROUND"] == F("-0.01"))
+        check("P1-b after: rounding account = its exact identity (-0.0100); the rev0 cap (0.005 x 1 key) would have raised "
+              "a false alarm", bal["ROUND"] == exp_r and abs(bal["ROUND"]) > F(1, 200))
+for rev in (0, 1):
+    led = P2Ledger(rev, inv_account=lambda k: "INV-PACK" if k == "Z" else "INV-RM")
+    led.receipt_doc(1, "GRN-3", [("X", F(1), F("1.0049")), ("Y", F(1), F("1.0049")), ("Z", F(1), F("1.0049"))])
+    ls = lines_of(led, "GRN-3")
+    tag = "before (rev0)" if rev == 0 else "after (rev1) "
+    print(f"  {tag} GRN-3: " + ", ".join(f"{a} {f4(v)}" for a, v in ls))
+    if rev == 1:
+        diffs, exp_r = led.recon_now()
+        check("P1-b multi-line after: INV-RM 2.00, INV-PACK 1.00, GRNI -3.01 (document total), rounding 0.01; "
+              "all 2 dp; reconciliation zero", led.all_lines_2dp() and dict(ls) == {"INV-RM": F(2), "INV-PACK": F(1),
+                                                                                    "GRNI": F("-3.01"), "ROUND": H}
+              and all(v == 0 for v in diffs.values()))
+
+# ---- P2: cutover, opening balance, backdated movements ------------------------------------------------------------------
+print("\n== 9. Review P2: cutover with an opening balance of 100,000, a later issue of 5,000, backdated movements")
+led = P2Ledger(1)
+NOV, DEC = 20261100, 20261200          # dates as integers: 20261128 < 20261201
+led.hist_p0_receipt("M", F(20000), F("100005.00"), 20261102)               # journalised then: Dr inventory 100,005.00
+led.hist_p0_issue("M", F(1), "MO-H", 20261120)                             # M192 today: no journal entry
+hist_snapshot = [dict(r) for r in led.rows]
+sub_hist = sum((r["svd"] for r in led.rows), F(0))
+print(f"  history: bin {f4(led.bins['M'][1])}, Σ svd {f4(sub_hist)}, WIP log MO-H {float(led.cm['MO-H']):.5f}; journal: inventory 100,005.00, WIP 0.00")
+pre = {"INV": F("100005.00") - sub_hist}
+print(f"  reconciliation BEFORE cutover (as of 30 Nov): inventory journal − Σ svd = {f4(pre['INV'])} "
+      f"= unjournalised issue {f4(-[r for r in led.rows if r['kind'] == 'issue'][0]['svd'])} "
+      f"(+ bin drift {f4(led.bins['M'][1] - sub_hist)} reported separately)")
+check("P2 before cutover: the whole difference is named (unjournalised issue), nothing hidden",
+      pre["INV"] == -[r for r in led.rows if r["kind"] == "issue"][0]["svd"])
+co = led.do_cutover(20261201, {"INV": F("100005.00")})
+led.opening = co["opening"]
+print(f"  cutover 1 Dec: alignment row {', '.join(f'{k} {f4(v)}' for k, v in co['alignment'].items())}; entry "
+      + ", ".join(f"{a} {f2(v)}" for a, v in co["entry"]) + f"; opening " + ", ".join(f"{a} {f2(v)}" for a, v in co["opening"].items()))
+check("P2 cutover: opening inventory 100,000.00 = Σ round2(bin), WIP 5.00 = Σ round2(cost_material), entry balanced",
+      co["opening"] == {"INV": F("100000.00"), "WIP": F("5.00")} and led.entries_balanced() and led.all_lines_2dp())
+qty5000 = F(99995, 100)
+print(f"  issue of {float(qty5000):.2f} units (≈ 5,000.00) dated 3 Dec:", led.issue("I1", "M", qty5000, "MO-1", 20261203),
+      f"→ SLE {f4(led.rows[-1]['svd'])}, journal " + ", ".join(f"{a} {f2(v)}" for a, v in lines_of(led, "I1")))
+led.receipt_doc(20261210, "R1", [("M", F(1), F("5.0052"))])
+led.issue("I2", "M", F(2, 10), "MO-1", 20261207)                          # entered after R1, dated before it
+early = led.issue("I3", "M", F(1), "MO-1", 20261128)
+rev0_asof = led.recon_asof_rev0(20261208)
+rev1_asof = led.recon_asof_rev1(20261208)
+diffs, _ = led.recon_now()
+print(f"  backdated I2 (entered after R1 of 10 Dec, dated 7 Dec): as of 8 Dec, rev0 formula Σ round2(Σ svd ≤ date) "
+      f"differs by {f4(rev0_asof['INV'])}; rev1 (opening + Σ gl_amount ≤ date) differs by {f4(rev1_asof['INV'])}")
+print(f"  movement dated 28 Nov (before cutover): {early}")
+check("P2 after cutover: reconciliation now is zero on inventory, WIP and the rounding identity",
+      all(v == 0 for v in diffs.values()) and set(diffs) == {"INV", "WIP", "ROUND"}, str({k: f4(v) for k, v in diffs.items()}))
+check("P2 backdated: rev0 as-of formula shows a false difference; rev1 (gl_amount per row) is exact",
+      rev0_asof["INV"] != 0 and rev1_asof["INV"] == 0, f"{f4(rev0_asof['INV'])} -> {f4(rev1_asof['INV'])}")
+check("P2: a movement dated before the cutover is refused and writes nothing",
+      early == "INVENTORY_DATE_BEFORE_CUTOVER" and "I3" not in led.issues)
+check("P2: historical rows unchanged (values, dates, order); only new rows were added",
+      [dict(r) for r in led.rows[:len(hist_snapshot)]] == hist_snapshot)
+
+# ---- rev1 stress: non-halala documents, multi-line documents, repeated returns -------------------------------------------
+print("\n== 10. Rev1 stress: 200 seeds, 4 dp document amounts, multi-line documents, repeated partial returns")
+worst_round = F(0)
+bad = []
+nret = 0
+for seed in range(1, 201):
+    rng = random.Random(seed)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
+    led = P2Ledger(1, inv_account=lambda k: "INV-B" if k[0] == "Z" else "INV-A")
+    keys = [(p, w) for p in "XYZ" for w in ("W1", "W2")]
+    qty = {k: F(0) for k in keys}
+    open_issues = []
+    for step in range(150):
+        r = rng.random()
+        k = rng.choice(keys)
+        if r < 0.3 or qty[k] == 0:
+            n = rng.randint(1, 3)
+            ls = []
+            for kk in rng.sample(keys, n):
+                q = F(rng.randint(1, 900))
+                ls.append((kk, q, F(rng.randint(1, 10 ** 7), 10 ** 4)))      # 4 dp document line amounts
+                qty[kk] += q
+            led.receipt_doc(step, f"D{step}", ls)
+        elif r < 0.75:
+            q = qty[k] if rng.random() < 0.1 else rnd(qty[k] * F(rng.randint(1, 60), 100), 6) or qty[k]
+            iid = f"I{step}"
+            led.issue(iid, k, q, (f"MO{rng.randrange(3)}", rng.choice((1, 2))), step)
+            open_issues.append(iid)
+            qty[k] -= q
+        elif open_issues:
+            iid = rng.choice(open_issues)
+            i = led.issues[iid]
+            left = i["qty"] - i["rq"]
+            q = left if rng.random() < 0.4 else rnd(left * F(rng.randint(1, 99), 100), 6) or left
+            if led.ret(iid, q, step) == "OK":
+                nret += 1
+                qty[i["key"]] += q
+        diffs, exp_r = led.recon_now()
+        if any(v != 0 for v in diffs.values()):
+            bad.append((seed, step))
+            break
+    if not led.entries_balanced() or not led.all_lines_2dp():
+        bad.append((seed, "lines"))
+    for iid, i in led.issues.items():
+        if i["rq"] == i["qty"] and i["rv"] != i["value"]:
+            bad.append((seed, iid, "fully returned issue not restored"))
+    worst_round = max(worst_round, abs(led.balances().get("ROUND", F(0))))
+print(f"  returns applied: {nret:,}; worst |rounding account| {f4(worst_round)} (moves with 4 dp documents; checked by identity)")
+check("rev1 stress: after every movement — inventory per account, WIP and the rounding identity all exactly zero; every line "
+      "2 dp; every entry balanced; every fully returned issue restored exactly", not bad, str(bad[:3]))
+
 print()
 if FAILS:
     print("FAILED:", FAILS)
     sys.exit(1)
-print("ALL CHECKS PASSED")
+print("ALL CHECKS PASSED (revision 1)")
