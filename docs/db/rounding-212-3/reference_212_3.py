@@ -1014,7 +1014,10 @@ class P2Ledger:
     def remap(self, key, new_account, date):
         """Change the warehouse's inventory account. rev4: only the mapping changes. rev5: the move is a dated event:
         a reclass entry of round2(bin) from the old account to the new one, carried by two zero-value SLE rows whose
-        gl_amount is the reclass, so history keeps its accounts and both reconciliations stay exact."""
+        gl_amount is the reclass, so history keeps its accounts and both reconciliations stay exact. Like every other
+        writer, a change dated before the cutover is refused with no effect (ت8هـ; Codex review of ce325b47)."""
+        if self.rev >= 5 and self._guard_date(date):
+            return self._guard_date(date)
         old = self.acct(key)
         if self.rev >= 5 and new_account != old:
             v = rnd(self._bin(key)[1], 2)
@@ -1028,6 +1031,7 @@ class P2Ledger:
         else:
             self.map_override[key] = new_account
             self.linked.add(new_account)
+        return "OK"
 
     def close_year(self, date, account="ROUND", equity="RETAINED_EARNINGS"):
         """Year-end closing of a P&L account into retained earnings; the entry is flagged so the identity can set it apart."""
@@ -1694,6 +1698,13 @@ for rev in (4, 5):
     led = P2Ledger(rev, inv_account=lambda k: "INV-A", linked={"INV-A"}, ever_linked={"INV-A", "INV-B"})
     led.do_cutover(20261201, {})
     led.receipt_doc(20261203, "R40", [("M", F(4), F("40.00"))])
+    if rev == 5:
+        before_early = snapshot(led)
+        early = led.remap("M", "INV-B", 20261120)               # dated before the cutover of 1 Dec
+        print(f"  {'after (rev5) '}: a change dated 20 Nov (before cutover): {early}; state unchanged: "
+              f"{before_early == snapshot(led) and not led.map_override}")
+        check("A26 after: a mapping change dated before the cutover is refused INVENTORY_DATE_BEFORE_CUTOVER with no "
+              "effect", early == "INVENTORY_DATE_BEFORE_CUTOVER" and before_early == snapshot(led) and not led.map_override)
     pre_change = led.recon_asof_rev1(20261205)
     led.remap("M", "INV-B", 20261210)
     asof_before = led.recon_asof_rev1(20261205)
