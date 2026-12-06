@@ -170,7 +170,7 @@ open ──(إقفال مبدئي)──▶ preliminary_closed ──(إقفال
 - `wardah_internal.post_registered_period_end_entry(p_registry regclass, p_event_id uuid)`، `SECURITY DEFINER`، بلا أي منح لـ`PUBLIC` أو `anon` أو `authenticated` أو
   `service_role`؛ تستدعيه دوال الإقفال فقط. `rpc_create_journal_entry` **لا تتغير**، فلا يتسع سطحها لأحد.
 - **مصدر القيد هو الحدث:** يقرأ الأسطر من صف الحدث، ويشترط أن الحدث من **المعاملة الحالية** (`xid8` = `pg_current_xact_id()`)، وأن السجل من قائمة مغلقة: سجل هذا المحرك،
-  وسجل التقريب في M214 (`rounding_year_events_214`). حدث من معاملة سابقة يُرفض (`YEAR_CLOSE_EVENT_NOT_IN_TRANSACTION`، الحاسبة E3).
+  وسجل التقريب في M214 (`rounding_year_events_214`). **M214 تنشئ هذا الكاتب** (#349 §4.4 (9))، ويضيف هذا المحرك سجله إلى القائمة باستبدال ببصمة عند ترقيمه. حدث من معاملة سابقة يُرفض (`PERIOD_END_EVENT_NOT_IN_TRANSACTION`، الحاسبة E3).
 - **فحص الفترة:** الفترة التي تحوي آخر يوم في السنة يجب أن تكون معرّفة (`ACCOUNTING_PERIOD_UNDEFINED`، لا fail-open)؛ `open` أو `closed` مقبولة؛ `permanently_closed` **مرفوضة
   دائمًا** (`PERIOD_CLOSED`، الحاسبة E6). لا يستدعي `assert_period_open`، ولا يغيّرها.
 - **كل ضوابط القيود الأخرى محفوظة، بالأجسام نفسها لا بنسخ منها:** حارس المؤسسة، سطران على الأقل، التوازن، رفض الصفر، الحسابات نشطة وتقبل الترحيل وفي المؤسسة نفسها،

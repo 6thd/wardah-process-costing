@@ -208,7 +208,7 @@ class Org:
         if not event["lines"]:
             return None
         if event not in registry or event["tx"] != self.cur_tx or self.cur_tx is None:
-            raise Refused("YEAR_CLOSE_EVENT_NOT_IN_TRANSACTION")
+            raise Refused("PERIOD_END_EVENT_NOT_IN_TRANSACTION")
         _, fe = self.fy_bounds(event["fy"])
         st = self.period_status(fe)
         if st is None:
@@ -721,7 +721,7 @@ def scenario_e() -> None:
                    "E1 the closing entry through rpc_create_journal_entry: its assert_period_open runs before the trigger")
     ev = org.preliminary_close(2027, "acc1", "ctl1")
     check(len(ev["entry_ids"]) == 1 and org.entries[-1]["tx"] == ev["tx"], "GREEN E2 the registered poster writes it in the event's own transaction")
-    expect_refused(org, lambda: org.atomic(org.post_registered, org.events, ev, "YEAR_CLOSE"), "YEAR_CLOSE_EVENT_NOT_IN_TRANSACTION",
+    expect_refused(org, lambda: org.atomic(org.post_registered, org.events, ev, "YEAR_CLOSE"), "PERIOD_END_EVENT_NOT_IN_TRANSACTION",
                    "E3 replaying the event from a later transaction")
 
     def register_and_post(lines):
