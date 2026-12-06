@@ -211,7 +211,7 @@ class Ledger:
 
     def transfer(self, key_from, key_to, qty, mode="value"):
         """Warehouse transfer. mode='value' passes the recorded amount; mode='rate' passes the 4 dp outgoing rate."""
-        svd, exact = self.outgoing(key_from, qty)
+        svd, _ = self.outgoing(key_from, qty)
         self._post_inv(key_from, svd, counter="transit")
         if mode == "value":
             self.receipt(key_to, qty, value=-svd, counter="transit")
@@ -276,7 +276,7 @@ def exact_issue_costs(stream):
             b[0] += qty
             b[1] += qty * rate
         elif ev[0] == "issue":
-            _, iid, key, qty, wkey = ev
+            _, _, key, qty, _ = ev
             b = L[key]
             c = qty * b[1] / b[0]
             b[0] -= qty
@@ -660,6 +660,8 @@ class P2Ledger:
         self.docs = []          # (counter signed line, exact signed inventory value) per document and counter account
         self.cutover = None     # (date, seq)
         self.seq = 0
+        self.opening = {}       # account -> opening balance at cutover
+        self.round_c = (F(0), F(0))   # rounding account and its identity at cutover
 
     # -- helpers ------------------------------------------------------------------------------------------------------
     def _bin(self, key):
@@ -786,6 +788,7 @@ class P2Ledger:
         lines = [(acc, target[acc] - cur.get(acc, F(0))) for acc in target]
         out["entry"] = self._entry(date, lines, "cutover")
         out["opening"] = target
+        self.opening = target
         self.cutover = (date, self.seq)
         self.round_c = (self.balances().get("ROUND", F(0)),
                         -sum((rnd(b[1], 2) - b[1] for b in self.bins.values()), F(0))
@@ -941,9 +944,8 @@ print(f"  reconciliation BEFORE cutover (as of 30 Nov): inventory journal − Σ
 check("P2 before cutover: the whole difference is named (unjournalised issue), nothing hidden",
       pre["INV"] == -[r for r in led.rows if r["kind"] == "issue"][0]["svd"])
 co = led.do_cutover(20261201, {"INV": F("100005.00")})
-led.opening = co["opening"]
 print(f"  cutover 1 Dec: alignment row {', '.join(f'{k} {f4(v)}' for k, v in co['alignment'].items())}; entry "
-      + ", ".join(f"{a} {f2(v)}" for a, v in co["entry"]) + f"; opening " + ", ".join(f"{a} {f2(v)}" for a, v in co["opening"].items()))
+      + ", ".join(f"{a} {f2(v)}" for a, v in co["entry"]) + "; opening " + ", ".join(f"{a} {f2(v)}" for a, v in co["opening"].items()))
 check("P2 cutover: opening inventory 100,000.00 = Σ round2(bin), WIP 5.00 = Σ round2(cost_material), entry balanced",
       co["opening"] == {"INV": F("100000.00"), "WIP": F("5.00")} and led.entries_balanced() and led.all_lines_2dp())
 qty5000 = F(99995, 100)
@@ -974,7 +976,7 @@ bad = []
 nret = 0
 for seed in range(1, 201):
     rng = random.Random(seed)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
-    led = P2Ledger(1, inv_account=lambda k: "INV-B" if k[0] == "Z" else "INV-A")
+    pled = P2Ledger(1, inv_account=lambda k: "INV-B" if k[0] == "Z" else "INV-A")
     keys = [(p, w) for p in "XYZ" for w in ("W1", "W2")]
     qty = {k: F(0) for k in keys}
     open_issues = []
@@ -988,31 +990,31 @@ for seed in range(1, 201):
                 q = F(rng.randint(1, 900))
                 ls.append((kk, q, F(rng.randint(1, 10 ** 7), 10 ** 4)))      # 4 dp document line amounts
                 qty[kk] += q
-            led.receipt_doc(step, f"D{step}", ls)
+            pled.receipt_doc(step, f"D{step}", ls)
         elif r < 0.75:
             q = qty[k] if rng.random() < 0.1 else rnd(qty[k] * F(rng.randint(1, 60), 100), 6) or qty[k]
             iid = f"I{step}"
-            led.issue(iid, k, q, (f"MO{rng.randrange(3)}", rng.choice((1, 2))), step)
+            pled.issue(iid, k, q, (f"MO{rng.randrange(3)}", rng.choice((1, 2))), step)
             open_issues.append(iid)
             qty[k] -= q
         elif open_issues:
             iid = rng.choice(open_issues)
-            i = led.issues[iid]
+            i = pled.issues[iid]
             left = i["qty"] - i["rq"]
             q = left if rng.random() < 0.4 else rnd(left * F(rng.randint(1, 99), 100), 6) or left
-            if led.ret(iid, q, step) == "OK":
+            if pled.ret(iid, q, step) == "OK":
                 nret += 1
                 qty[i["key"]] += q
-        diffs, exp_r = led.recon_now()
+        diffs, exp_r = pled.recon_now()
         if any(v != 0 for v in diffs.values()):
             bad.append((seed, step))
             break
-    if not led.entries_balanced() or not led.all_lines_2dp():
+    if not pled.entries_balanced() or not pled.all_lines_2dp():
         bad.append((seed, "lines"))
-    for iid, i in led.issues.items():
+    for iid, i in pled.issues.items():
         if i["rq"] == i["qty"] and i["rv"] != i["value"]:
             bad.append((seed, iid, "fully returned issue not restored"))
-    worst_round = max(worst_round, abs(led.balances().get("ROUND", F(0))))
+    worst_round = max(worst_round, abs(pled.balances().get("ROUND", F(0))))
 print(f"  returns applied: {nret:,}; worst |rounding account| {f4(worst_round)} (moves with 4 dp documents; checked by identity)")
 check("rev1 stress: after every movement — inventory per account, WIP and the rounding identity all exactly zero; every line "
       "2 dp; every entry balanced; every fully returned issue restored exactly", not bad, str(bad[:3]))
