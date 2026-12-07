@@ -213,6 +213,61 @@ def fingerprint(calc):
     return (calc["id"], calc["res"]["to"] if calc["res"] else 0, calc["res"]["units"]["completed"] if calc["res"] else 0)
 
 
+def _post_gates(org, c, actor):
+    """Design §4.1, in order, before any write. Each condition is (refused?, code)."""
+    mo = org.mos[c["mo"]]
+    settles_effect = any(e["status"] == "open" and e["calc"] == c["id"] for e in org.late_effects)
+    gates = [
+        (lambda: not org.has(actor, "manufacturing.costing.post", explicit_only=True), "MFG_COSTING_POST_DENIED"),
+        (lambda: actor == c["saved_by"], "MFG_COSTING_POST_SELF_DENIED"),
+        (lambda: not org.cutover, "MFG_POSTING_REQUIRES_INVENTORY_CUTOVER"),
+        (lambda: c["state"] == "posted", "STAGE_COST_ALREADY_POSTED"),
+        (lambda: c["state"] != "approved", "STAGE_COST_NOT_APPROVED"),
+        (lambda: c["inputs_changed"], "STAGE_COST_SOURCE_INPUTS_CHANGED"),
+        (lambda: any(org.calcs[s]["state"] != "posted" for s in c["sources"]), "MFG_POSTING_SOURCE_NOT_POSTED"),
+        (lambda: mo["status"] == "done" and not settles_effect, "MFG_ORDER_ALREADY_DONE"),
+        (lambda: c["variance"] and not (c["variance_classified"] and c["variance_approved"]),
+         "STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED"),
+    ]
+    for refused_if, code in gates:
+        if refused_if():
+            raise Refusal(code)
+    res = c["res"]
+    blockers = mapping_readiness(org.map, needs_abnormal=bool(res and res["abnormal"] > 0), needs_variance=bool(c["variance"]))
+    if blockers:
+        raise Refusal(blockers[0])
+
+
+def _non_inventory_lines(org, c):
+    """§4.2: labor and overhead absorption, the approved period variance, the abnormal loss. Material was posted at the issue (214);
+    the transfer to the next stage writes nothing (K4)."""
+    lines = []
+    for comp, cents in added(c["spec"], "conversion").items():
+        dr, cr = org.map["LABOR_APPLIED" if comp == "labor" else "OH_APPLIED"][None]
+        lines += [(dr, cents), (cr, -cents)]
+    if c["variance"]:
+        dr, cr = org.map["MFG_PERIOD_VARIANCE"][None]
+        v = sum(c["variance"].values())
+        lines += [(dr, v), (cr, -v)]
+    if c["res"] and c["res"]["abnormal"]:
+        dr, cr = org.map["ABNORMAL_SCRAP"][None]
+        lines += [(dr, c["res"]["abnormal"]), (cr, -c["res"]["abnormal"])]
+    return lines
+
+
+def _stage_costs_row(c):
+    """K8: incremental summary; transferred-in in its own column, never in the incremental cost."""
+    res, spec = c["res"], c["spec"]
+    row = {"mo": c["mo"], "stage": c["stage"], "month": c["month"], "calc": c["id"]}
+    if res:
+        return {**row, "incremental": sum(added(spec, "material").values()) + sum(added(spec, "conversion").values()),
+                "transferred_in": sum(added(spec, "transferred_in").values()), "beginning_wip": bwip_total(spec),
+                "to": res["to"], "abnormal": res["abnormal"], "ewip": res["ewip"], "accounted": res["accounted"]}
+    v = sum(c["variance"].values())
+    return {**row, "incremental": v, "transferred_in": 0, "beginning_wip": 0, "to": 0, "abnormal": 0, "ewip": 0, "accounted": v,
+            "variance": v}
+
+
 def post_calc(org, cid, actor, today, key, payload=None, idempotency=True):
     """Design §4.2: one transaction. Returns {'entries': [...], 'receipt': ...}. payload overrides the fingerprint (to test conflicts)."""
     c = org.calcs[cid]
@@ -221,73 +276,24 @@ def post_calc(org, cid, actor, today, key, payload=None, idempotency=True):
         if org.idem[key][0] != fp:
             raise Refusal("MFG_POSTING_IDEMPOTENCY_CONFLICT")
         return org.idem[key][1]
-    if not org.has(actor, "manufacturing.costing.post", explicit_only=True):
-        raise Refusal("MFG_COSTING_POST_DENIED")
-    if actor == c["saved_by"]:
-        raise Refusal("MFG_COSTING_POST_SELF_DENIED")
-    if not org.cutover:
-        raise Refusal("MFG_POSTING_REQUIRES_INVENTORY_CUTOVER")
-    if c["state"] == "posted":
-        raise Refusal("STAGE_COST_ALREADY_POSTED")
-    if c["state"] != "approved":
-        raise Refusal("STAGE_COST_NOT_APPROVED")
-    if c["inputs_changed"]:
-        raise Refusal("STAGE_COST_SOURCE_INPUTS_CHANGED")
-    for s in c["sources"]:
-        if org.calcs[s]["state"] != "posted":
-            raise Refusal("MFG_POSTING_SOURCE_NOT_POSTED")
-    mo = org.mos[c["mo"]]
-    if mo["status"] == "done" and not any(e["status"] == "open" and e["calc"] == cid for e in org.late_effects):
-        raise Refusal("MFG_ORDER_ALREADY_DONE")
-    if c["variance"] and not (c["variance_classified"] and c["variance_approved"]):
-        raise Refusal("STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED")
-    res, spec = c["res"], c["spec"]
-    needs_abn = bool(res and res["abnormal"] > 0)
-    blockers = mapping_readiness(org.map, needs_abnormal=needs_abn, needs_variance=bool(c["variance"]))
-    if blockers:
-        raise Refusal(blockers[0])
+    _post_gates(org, c, actor)
+    mo, res = org.mos[c["mo"]], c["res"]
     date_ni = org.non_inventory_date(c["month"])
     last = c["stage"] == mo["stages"][-1]
-    receipt_now = last and mo["policy"] == "on_period_costing" and res and res["to"] > 0
+    has_output = bool(res and last and res["to"] > 0)
+    receipt_now = has_output and mo["policy"] == "on_period_costing"
     if receipt_now:
         org.assert_open(today)          # the receipt is dated by its SLE (K2), checked before any write
-    # ---- writes (all or nothing: the checks above ran first)
-    lines = []
-    conv_added = added(spec, "conversion")
-    for comp, cents in conv_added.items():
-        ev = "LABOR_APPLIED" if comp == "labor" else "OH_APPLIED"
-        dr, cr = org.map[ev][None]
-        lines += [(dr, cents), (cr, -cents)]
-    if c["variance"]:
-        dr, cr = org.map["MFG_PERIOD_VARIANCE"][None]
-        v = sum(c["variance"].values())
-        lines += [(dr, v), (cr, -v)]
-    if res and res["abnormal"]:
-        dr, cr = org.map["ABNORMAL_SCRAP"][None]
-        lines += [(dr, res["abnormal"]), (cr, -res["abnormal"])]
-    entries = []
-    je = org.post(f"mfg-post-215:{cid}", date_ni, lines)
-    if je:
-        entries.append(je)
+    # ---- writes (all or nothing: every check above ran first)
+    je = org.post(f"mfg-post-215:{cid}", date_ni, _non_inventory_lines(org, c))
+    entries = [je] if je else []
     receipt = None
-    if res and last and res["to"] > 0:
-        units = res["layer"]["units"]
-        if receipt_now:
-            receipt = fg_receipt(org, c["mo"], units, res["to"], today, f"mfg-fg-215:{cid}")
-            entries.append(receipt["entry"])
-        else:
-            mo["awaiting"].append((cid, units, res["to"]))
-    # stage_costs: incremental summary written by this path only (K8)
-    if res:
-        org.stage_costs.append({"mo": c["mo"], "stage": c["stage"], "month": c["month"], "calc": cid,
-                                "incremental": sum(added(spec, "material").values()) + sum(conv_added.values()),
-                                "transferred_in": sum(added(spec, "transferred_in").values()), "beginning_wip": bwip_total(spec),
-                                "to": res["to"], "abnormal": res["abnormal"], "ewip": res["ewip"],
-                                "accounted": res["accounted"]})
-    else:
-        org.stage_costs.append({"mo": c["mo"], "stage": c["stage"], "month": c["month"], "calc": cid,
-                                "incremental": sum(c["variance"].values()), "transferred_in": 0, "beginning_wip": 0, "to": 0,
-                                "abnormal": 0, "ewip": 0, "accounted": sum(c["variance"].values()), "variance": sum(c["variance"].values())})
+    if receipt_now:
+        receipt = fg_receipt(org, c["mo"], res["layer"]["units"], res["to"], today, f"mfg-fg-215:{cid}")
+        entries.append(receipt["entry"])
+    elif has_output:
+        mo["awaiting"].append((cid, res["layer"]["units"], res["to"]))
+    org.stage_costs.append(_stage_costs_row(c))
     for e in org.late_effects:
         if e["calc"] == cid and e["status"] == "open":
             e["status"], e["settlement_ref"] = "settled", je
@@ -338,20 +344,19 @@ def complete_mo(org, mo_id, actor, today, key):
     mo = org.mos[mo_id]
     if key in org.idem:
         return org.idem[key][1]
-    if not org.has(actor, "manufacturing.orders.complete", explicit_only=False):
-        raise Refusal("MFG_ORDER_COMPLETE_DENIED")
-    if mo["status"] == "done":
-        raise Refusal("MFG_ORDER_ALREADY_DONE")
-    if mo["policy"] == "on_completion" and mo["awaiting"] and not org.has(actor, "manufacturing.costing.post", explicit_only=True):
-        raise Refusal("MFG_COSTING_POST_DENIED")
-    if any(c["mo"] == mo_id and c["state"] != "posted" for c in org.calcs.values()):
-        raise Refusal("MFG_COMPLETE_UNPOSTED_CALCULATION")
-    if any(c["res"]["ewip"] > 0 for c in latest_posted(org, mo_id).values()):
-        raise Refusal("MFG_COMPLETE_WIP_REMAINS")
-    if held_layers(org, mo_id) > 0:
-        raise Refusal("MFG_COMPLETE_TRANSFER_PENDING")
-    if any(e["mo"] == mo_id and e["status"] == "open" for e in org.late_effects):
-        raise Refusal("MFG_CLOSED_ORDER_EFFECTS_OPEN")
+    gates = [
+        (lambda: not org.has(actor, "manufacturing.orders.complete", explicit_only=False), "MFG_ORDER_COMPLETE_DENIED"),
+        (lambda: mo["status"] == "done", "MFG_ORDER_ALREADY_DONE"),
+        (lambda: mo["policy"] == "on_completion" and mo["awaiting"]
+         and not org.has(actor, "manufacturing.costing.post", explicit_only=True), "MFG_COSTING_POST_DENIED"),
+        (lambda: any(c["mo"] == mo_id and c["state"] != "posted" for c in org.calcs.values()), "MFG_COMPLETE_UNPOSTED_CALCULATION"),
+        (lambda: any(c["res"]["ewip"] > 0 for c in latest_posted(org, mo_id).values()), "MFG_COMPLETE_WIP_REMAINS"),
+        (lambda: held_layers(org, mo_id) > 0, "MFG_COMPLETE_TRANSFER_PENDING"),
+        (lambda: any(e["mo"] == mo_id and e["status"] == "open" for e in org.late_effects), "MFG_CLOSED_ORDER_EFFECTS_OPEN"),
+    ]
+    for refused_if, code in gates:
+        if refused_if():
+            raise Refusal(code)
     receipt = None
     if mo["awaiting"]:
         units = sum(u for _, u, _ in mo["awaiting"])
