@@ -202,6 +202,32 @@ jobs:
             dropdb green_x
           done
 
+      - name: Codex review on 7faf6fc1 — RED (concurrent remap on stale state; return over a pre-214 partial return)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 7faf6fc1abaf6cccf756b05f3a3270949371298a
+          git show 7faf6fc1abaf6cccf756b05f3a3270949371298a:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_7faf6fc1.sql
+          createdb -T wardah_213 red_7faf
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_7faf -f /tmp/214_at_7faf6fc1.sql
+          if PGDATABASE=red_7faf PG213=wardah_213 MIG214=/tmp/214_at_7faf6fc1.sql \
+               bash scripts/ci/fresh-db/acceptance_214_codex_review.sh > /tmp/red_codex.out 2>&1; then
+            cat /tmp/red_codex.out; echo "Codex review checks unexpectedly passed on 7faf6fc1"; exit 1
+          fi
+          cat /tmp/red_codex.out
+          grep -qx 'CODEX214_REVIEW_FAIL (5 checks)' /tmp/red_codex.out
+          grep -E '^FAIL K1 .*events=2' /tmp/red_codex.out
+          grep -E '^FAIL K2 .*events=2' /tmp/red_codex.out
+          grep -E '^FAIL K3a .*INVALID_STOCK_IN_VALUE' /tmp/red_codex.out
+          dropdb red_7faf
+
+      - name: Codex review — GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_214 PG213=wardah_213 bash scripts/ci/fresh-db/acceptance_214_codex_review.sh | tee /tmp/codex214.out
+          tail -n 1 /tmp/codex214.out | grep -qx 'CODEX214_REVIEW_OK'
+
       - name: Real sessions — warehouse insert vs cutover (both orders), Y10, Y11
         shell: bash
         run: |

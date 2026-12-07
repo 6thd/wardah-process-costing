@@ -1024,11 +1024,13 @@ SELECT pg_temp.m214_edit('public.rpc_return_material_issue_207(uuid,uuid,numeric
     E'  PERFORM wardah_internal.inventory_gl_writer_begin_214(p_org_id, wardah_internal.org_local_date_212(p_org_id, now()));\n' ||
     E'  SELECT order_number INTO v_order_number FROM public.manufacturing_orders\n  WHERE id = v_c.mo_id AND org_id = p_org_id FOR UPDATE;\n',
     E'  -- 214 (t3): cumulative per original issue under the WIP and key locks above; the completing return takes the\n' ||
-    E'  -- remainder exactly.\n' ||
+    E'  -- remainder. The value of this return is rounded to 4 places (= its SLE svd): a partial return recorded before\n' ||
+    E'  -- 214 holds value x qty / quantity at six places, and the unrounded delta against it could fall just below zero\n' ||
+    E'  -- (Codex review of 7faf6fc1); history is never rewritten.\n' ||
     E'  SELECT COALESCE(sum(value), 0) INTO v_prior_value FROM wardah_internal.mfg_issue_movements_207\n' ||
     E'  WHERE material_consumption_id = p_consumption_id AND kind = ''return'';\n' ||
-    E'  v_value := CASE WHEN v_returned + v_qty = v_manual.stock_quantity THEN v_manual.value\n' ||
-    E'                  ELSE round(v_manual.value * (v_returned + v_qty) / v_manual.stock_quantity, 4) END - v_prior_value;\n',
+    E'  v_value := round(CASE WHEN v_returned + v_qty = v_manual.stock_quantity THEN v_manual.value\n' ||
+    E'                  ELSE round(v_manual.value * (v_returned + v_qty) / v_manual.stock_quantity, 4) END - v_prior_value, 4);\n',
     E'  v_stock := public.wardah_apply_stock_incoming_value_214(p_org_id, v_c.product_id, v_c.warehouse_id, v_qty,\n' ||
     E'               v_value, ''Material Return''',
     E'  -- 214 (§4.3): one P2 entry for the return (none before the cutover).\n' ||
@@ -1899,6 +1901,16 @@ BEGIN
     INTO v_bins, v_products FROM public.bins b WHERE b.org_id = p_org_id AND b.warehouse_id = p_warehouse_id;
     PERFORM public.wardah_lock_products_for_stock_write(p_org_id, v_products);
     PERFORM 1 FROM public.warehouses w WHERE w.id = p_warehouse_id FOR UPDATE;
+    -- Codex review of 7faf6fc1: the account, the last remap and the last movement were read before this lock; a
+    -- concurrent remap (or movement) of the same warehouse that committed meanwhile changes them. Re-read under the lock
+    -- and refuse rather than record a stale old account or overwrite a later-dated remap.
+    IF (SELECT w.inventory_account_id FROM public.warehouses w WHERE w.id = p_warehouse_id) IS DISTINCT FROM v_old
+       OR wardah_internal.warehouse_last_remap_date_214(p_warehouse_id) IS DISTINCT FROM v_last
+       OR (SELECT max(s.posting_date) FROM public.stock_ledger_entries s
+           WHERE s.org_id = p_org_id AND s.warehouse_id = p_warehouse_id
+             AND s.voucher_type IS DISTINCT FROM 'Warehouse Account Remap') IS DISTINCT FROM v_move THEN
+      RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'INVENTORY_REMAP_CONCURRENT_CHANGE';
+    END IF;
     SELECT COALESCE(array_agg(b.id ORDER BY b.id), '{}'::uuid[]) INTO v_bins2
     FROM public.bins b WHERE b.org_id = p_org_id AND b.warehouse_id = p_warehouse_id;
     IF v_bins2 IS DISTINCT FROM v_bins THEN
@@ -1938,6 +1950,16 @@ BEGIN
   ELSE
     -- s3: before the cutover the event is recorded with both accounts and audited; no SLE row and no entry.
     PERFORM 1 FROM public.warehouses w WHERE w.id = p_warehouse_id FOR UPDATE;
+    -- Codex review of 7faf6fc1: the account, the last remap and the last movement were read before this lock; a
+    -- concurrent remap (or movement) of the same warehouse that committed meanwhile changes them. Re-read under the lock
+    -- and refuse rather than record a stale old account or overwrite a later-dated remap.
+    IF (SELECT w.inventory_account_id FROM public.warehouses w WHERE w.id = p_warehouse_id) IS DISTINCT FROM v_old
+       OR wardah_internal.warehouse_last_remap_date_214(p_warehouse_id) IS DISTINCT FROM v_last
+       OR (SELECT max(s.posting_date) FROM public.stock_ledger_entries s
+           WHERE s.org_id = p_org_id AND s.warehouse_id = p_warehouse_id
+             AND s.voucher_type IS DISTINCT FROM 'Warehouse Account Remap') IS DISTINCT FROM v_move THEN
+      RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'INVENTORY_REMAP_CONCURRENT_CHANGE';
+    END IF;
     INSERT INTO wardah_internal.inventory_gl_txn_markers_214(kind, org_id) VALUES ('remap', p_org_id) ON CONFLICT DO NOTHING;
   END IF;
 
