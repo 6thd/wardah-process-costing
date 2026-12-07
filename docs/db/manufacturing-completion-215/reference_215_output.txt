@@ -229,8 +229,30 @@ PASS T on_completion: a stock row carrying another receipt's reference: refused 
 PASS T on_completion: a stock row carrying another receipt's reference: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'posted'}, 2, {'MO-A': 'done', 'MO-B': 'in_progress'})
 PASS T on_completion: without the check every money identity still holds (GL FG = bin value = 100.00): ('100.00', '100.0000')
 RED  T on_completion: without the check the stock holds 99 units at the value of 100 (1.0101 a unit instead of 1.00): rejected=99 design=100
+PASS U1 on_period_costing: GREEN 80 then 20: every document's approved units read from its source calculations: [(['U-P1'], Fraction(80, 1), Fraction(80, 1), Fraction(80, 1)), (['U-P2'], Fraction(20, 1), Fraction(20, 1), Fraction(20, 1))]
+PASS U1 on_period_costing: GREEN order done with 100 units at 100.00: ('done', Fraction(100, 1), 10000)
+PASS U1 on_period_costing: first receipt 79 against approved 80 (its source calculation), although the totals could match later: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS U1 on_period_costing: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'approved', 'U-P2': 'approved'}, 0, {'MO-U': 'in_progress'})
+PASS U1 on_period_costing: with approved units taken from the document the totals match at completion (100 = 100 = 100): ('done', Fraction(100, 1), Fraction(100, 1))
+RED  U1 on_period_costing: ... and November's receipt carried 79 units at the cost of 80 (80.00, 1.0127 a unit): rejected=(Fraction(79, 1), 8000) design=(Fraction(80, 1), 8000)
+PASS U2 on_period_costing: a second SLE row for the same document (+1 unit at 0.00): refused MFG_FG_RECEIPT_SLE_NOT_UNIQUE
+PASS U2 on_period_costing: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'approved', 'U-P2': 'approved'}, 0, {'MO-U': 'in_progress'})
+PASS U2 on_period_costing: second layer: without the one-row rule, only the document's own pending row is consumed, the extra row's stays: refused INVENTORY_GL_POSTING_MISSING
+PASS U2 on_period_costing: second layer: full rollback: (2, 0, 0, {}, {'U-P1': 'approved', 'U-P2': 'approved'}, 0, {'MO-U': 'in_progress'})
+PASS U2 on_period_costing: with pending.clear() every money identity holds (GL FG = bin value): 80.00
+RED  U2 on_period_costing: ... and the bin holds 81 units for 80 produced: rejected=81 design=80
+PASS U1 on_completion: GREEN 80 then 20: every document's approved units read from its source calculations: [(['U-P1', 'U-P2'], Fraction(100, 1), Fraction(100, 1), Fraction(100, 1))]
+PASS U1 on_completion: GREEN order done with 100 units at 100.00: ('done', Fraction(100, 1), 10000)
+PASS U1 on_completion: the single receipt 99 against approved 100 (80 + 20 read from both source calculations): refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS U1 on_completion: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'posted', 'U-P2': 'posted'}, 2, {'MO-U': 'in_progress'})
+PASS U2 on_completion: a second SLE row for the same document (+1 unit at 0.00): refused MFG_FG_RECEIPT_SLE_NOT_UNIQUE
+PASS U2 on_completion: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'posted', 'U-P2': 'posted'}, 2, {'MO-U': 'in_progress'})
+PASS U2 on_completion: second layer: without the one-row rule, only the document's own pending row is consumed, the extra row's stays: refused INVENTORY_GL_POSTING_MISSING
+PASS U2 on_completion: second layer: full rollback: (2, 0, 0, {}, {'U-P1': 'posted', 'U-P2': 'posted'}, 2, {'MO-U': 'in_progress'})
+PASS U2 on_completion: with pending.clear() every money identity holds (GL FG = bin value): 100.00
+RED  U2 on_completion: ... and the bin holds 101 units for 100 produced: rejected=101 design=100
 PASS P1 receipt of a halala value into a 4-dp bin: gl_amount = value exactly (10,000 random bins), so no rounding line: 0
 PASS P2 500 random two-stage orders: FG + WIP + abnormal = inputs; GL WIP = engine WIP; incremental Σ = inputs: 0
 PASS P2 the cumulative sum double counts in every one of them: True
 PASS P2 the per-stage WIP check ran at the end of every posting and completion: True
-ALL PASS (235 checks)
+ALL PASS (257 checks)
