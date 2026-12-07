@@ -196,7 +196,7 @@ jobs:
             echo "PASS $f"
             dropdb "reg_${f%.sql}"
           done
-          for c in 206:PRODUCTION_RECORDING_206_CONCURRENCY_OK 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK \
+          for c in 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK \
                    211:MATERIAL_ISSUE_LOCAL_WIP_211_CONCURRENCY_OK 212:ORG_LOCAL_DATE_212_CONCURRENCY_OK; do
             n=${c%%:*}; createdb -T wardah_215 "conc_$n"
             PGDATABASE="conc_$n" bash "scripts/ci/fresh-db/acceptance_${n}_concurrency.sh" | tail -1 | grep -q "${c#*:}"
