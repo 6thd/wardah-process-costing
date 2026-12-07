@@ -311,6 +311,8 @@ def _post_gates(org, c):
         (lambda: org.wip_pin is not None and "no_wip_pin" not in org.faults and org.map["MATERIAL_ISSUE"][None][0] != org.wip_pin,
          "MFG_WIP_ACCOUNT_CHANGED"),
         (lambda: bool(org.pending), "MFG_POSTING_FOREIGN_PENDING"),
+        (lambda: "allow_zero_value_output" not in org.faults and bool(c["res"]) and c["res"]["layer"]["units"] > 0
+         and c["res"]["to"] == 0, "MFG_OUTPUT_ZERO_VALUE_UNSUPPORTED"),
     ]
     for refused_if, code in gates:
         if refused_if():
@@ -406,7 +408,8 @@ def post_calc(org, cid, actor, today, key, payload=None, idempotency=True):
     mo, res = org.mos[c["mo"]], c["res"]
     date_ni = org.non_inventory_date(c["month"])
     last = c["stage"] == mo["stages"][-1]
-    has_output = bool(res and last and res["to"] > 0)
+    # review 2 (P1-2): output exists by its UNITS, never by its value ("output_by_value" is the first draft, RED)
+    has_output = bool(res and last and (res["to"] > 0 if "output_by_value" in org.faults else res["layer"]["units"] > 0))
     receipt_now = has_output and mo["policy"] == "on_period_costing"
     if receipt_now:
         org.assert_open(today)          # the receipt is dated by its SLE (K2), checked before any write
@@ -556,7 +559,7 @@ def complete_mo(org, mo_id, actor, today, key, idempotency=True):
         (lambda: mo["status"] == "done", "MFG_ORDER_ALREADY_DONE"),
         (lambda: needs_post and not org.has(actor, "manufacturing.costing.post", explicit_only=True), "MFG_COSTING_POST_DENIED"),
         (lambda: any(c["mo"] == mo_id and c["state"] != "posted" for c in org.calcs.values()), "MFG_COMPLETE_UNPOSTED_CALCULATION"),
-        (lambda: any(c["res"]["ewip"] > 0 for c in latest_posted(org, mo_id).values()), "MFG_COMPLETE_WIP_REMAINS"),
+        (lambda: any(_ewip_units_remain(org, c) for c in latest_posted(org, mo_id).values()), "MFG_COMPLETE_WIP_REMAINS"),
         (lambda: held_layers(org, mo_id) > 0, "MFG_COMPLETE_TRANSFER_PENDING"),
         (lambda: bool(org.pending), "MFG_POSTING_FOREIGN_PENDING"),
     ]
@@ -575,6 +578,7 @@ def complete_mo(org, mo_id, actor, today, key, idempotency=True):
             receipt = fg_receipt(org, mo_id, last, units, cents, today, f"mfg-fg-215:complete:{mo_id}")
         if mo["received_qty"] == 0:
             raise Refusal("MFG_COMPLETE_NOTHING_RECEIVED")
+        _completion_identities(org, mo_id)
         mo["status"] = "done"     # last write of the transaction (contract §22.3 item 12)
         mo["completed_quantity"] = mo["received_qty"]
         mo["total_cost"] = mo["received_cents"]
@@ -587,6 +591,30 @@ def complete_mo(org, mo_id, actor, today, key, idempotency=True):
             org.idem[key] = {"fp": None, "result": out}
         return out
     return atomic(org, write)
+
+
+def _ewip_units_remain(org, c):
+    """review 2 (P1-1): ending WIP is judged by its UNITS; 'legacy_wip_gate' is the first draft (value > 0), RED."""
+    if "legacy_wip_gate" in org.faults:
+        return c["res"]["ewip"] > 0
+    return c["res"]["units"]["ewip"] > 0
+
+
+def _completion_identities(org, mo_id):
+    """review 2: after the receipt, before `done`. Value and quantity are checked apart, stage by stage:
+    value  - every stage holds 0.00 in the engine's view (material issued after the last calculation, ending WIP value, output not
+             taken, output awaiting receipt);
+    units  - Σ completed units of the last stage's posted calculations = Σ units of the FG receipts (independent of money)."""
+    mo = org.mos[mo_id]
+    if "legacy_wip_gate" not in org.faults:
+        for s, cents in stage_engine(org, mo_id).items():
+            if cents != 0:
+                raise Refusal(f"MFG_COMPLETE_WIP_VALUE_REMAINS: stage {s} {sar(cents)}")
+    if "no_fg_unit_identity" not in org.faults:
+        made = sum(c["res"]["layer"]["units"] for c in org.calcs.values()
+                   if c["mo"] == mo_id and c["stage"] == mo["stages"][-1] and c["state"] == "posted" and c["res"])
+        if made != mo["received_qty"]:
+            raise Refusal(f"MFG_COMPLETE_FG_UNITS_MISMATCH: completed {made} received {mo['received_qty']}")
 
 
 def late_effects_readiness(org):
@@ -1206,6 +1234,99 @@ post_calc(o, "L-DEC", "u-poster", "2027-01-05", "l")
 check("N5 cost only (s4 as approved): settled as a period variance; FG and WIP unchanged",
       (o.late_effects[0]["status"], sar(o.balance(VAR)), sar(o.balance(FG)), o.balance(WIP), late_effects_readiness(o)),
       ("settled", "120.00", "1,620.00", 0, []))
+
+# ================================================================== R — review 2 (P1): units and value checked apart, on both receipt policies
+POLICIES = ("on_period_costing", "on_completion")
+
+
+def single_stage_order(policy, sp, faults=(), material=None):
+    o = Org()
+    grant_default(o)
+    o.faults |= set(faults)
+    new_mo(o, "MO-R", [1], policy, product="FG-R")
+    o.issue_material("MO-R", 1, material if material is not None else sum(added(sp, "material").values()), "2026-11-02")
+    add_calc(o, "R-P1", "MO-R", 1, "2026-11", sp)
+    post_calc(o, "R-P1", "u-poster", "2026-12-01", "r1")
+    return o
+
+
+wip0 = spec(1, {"received": 101, "completed": 100, "ewip": 1}, {"material": "100"}, {"labor": "10"}, conv_pct=0, mat_pct=0)
+wip_round = spec(1, {"received": 101, "completed": 100, "ewip": 1}, {"material": "1"}, {}, conv_pct=0, mat_pct=1)
+for pol in POLICIES:
+    for label, sp in (("1 WIP unit at 0% completion", wip0), ("1 WIP unit whose value rounds to 0.00", wip_round)):
+        o = single_stage_order(pol, sp)
+        res = o.calcs["R-P1"]["res"]
+        check(f"R1 {pol}: {label}: WIP units / value", (res["units"]["ewip"], sar(res["ewip"])), (F(1), "0.00"))
+        n = (len(o.gl), len(o.sle))
+        refused(f"R1 {pol}: {label}: completion refused", lambda: complete_mo(o, "MO-R", "u-poster", "2026-12-02", "c"), "MFG_COMPLETE_WIP_REMAINS")
+        check(f"R1 {pol}: {label}: no partial effect", (o.mos["MO-R"]["status"], len(o.gl), len(o.sle)), ("in_progress",) + n)
+        bad = single_stage_order(pol, sp, faults=["legacy_wip_gate"])
+        complete_mo(bad, "MO-R", "u-poster", "2026-12-02", "c")
+        red(f"R1 {pol}: {label}: first draft (WIP judged by value) closes the order with a unit still in WIP",
+            (bad.mos["MO-R"]["status"], bad.calcs["R-P1"]["res"]["units"]["ewip"]), ("in_progress", F(1)))
+    o = single_stage_order(pol, spec(1, {"received": 100, "completed": 100}, {"material": "100"}, {"labor": "10"}))
+    o.issue_material("MO-R", 1, 5000, "2026-12-03")         # material issued after the last calculation: value, no units
+    refused(f"R1 {pol}: value without units (50.00 issued after the last calculation)",
+            lambda: complete_mo(o, "MO-R", "u-poster", "2026-12-04", "c"), "MFG_COMPLETE_WIP_VALUE_REMAINS")
+    check(f"R1 {pol}: ... no partial effect", (o.mos["MO-R"]["status"], len(o.sle), sar(o.balance(WIP))),
+          ("in_progress", 1 if pol == "on_period_costing" else 0, "50.00" if pol == "on_period_costing" else "160.00"))
+
+for pol in POLICIES:
+    o = Org()
+    grant_default(o)
+    new_mo(o, "MO-T", [1, 2], pol, product="FG-T")
+    o.issue_material("MO-T", 1, 10000, "2026-11-02")
+    add_calc(o, "T-S1", "MO-T", 1, "2026-11", spec(1, {"received": 101, "completed": 100, "ewip": 1}, {"material": "100"}, {"labor": "10"},
+                                                    conv_pct=0, mat_pct=0))
+    t_ti, _ = draw(o, "T-S1", 100, "T-S2")
+    add_calc(o, "T-S2", "MO-T", 2, "2026-11", spec(2, {"received": 100, "completed": 100}, None, {"labor": "20"}, ti=t_ti), sources=["T-S1"])
+    post_calc(o, "T-S1", "u-poster", "2026-12-01", "t1")
+    post_calc(o, "T-S2", "u-poster", "2026-12-01", "t2")
+    check(f"R1 {pol}: two stages, last stage clean, stage 1 holds 1 u at 0.00 (units, value by stage)",
+          ({s: c["res"]["units"]["ewip"] for s, c in latest_posted(o, "MO-T").items()}, stage_engine(o, "MO-T")[1]),
+          ({1: F(1), 2: F(0)}, 0))
+    refused(f"R1 {pol}: two stages: completion refused on stage 1's unit", lambda: complete_mo(o, "MO-T", "u-poster", "2026-12-02", "c"),
+            "MFG_COMPLETE_WIP_REMAINS")
+
+
+def two_period_zero_second(policy, faults=()):
+    o = Org()
+    grant_default(o)
+    o.faults |= set(faults)
+    new_mo(o, "MO-Z", [1], policy, product="FG-Z")
+    o.issue_material("MO-Z", 1, 10000, "2026-11-02")
+    add_calc(o, "Z-P1", "MO-Z", 1, "2026-11", spec(1, {"received": 100, "completed": 100}, {"material": "100"}, {}))
+    add_calc(o, "Z-P2", "MO-Z", 1, "2026-12", spec(1, {"received": 100, "completed": 100}, {}, {}), sources=["Z-P1"])
+    post_calc(o, "Z-P1", "u-poster", "2026-12-01", "z1")
+    return o
+
+
+for pol in POLICIES:
+    o = two_period_zero_second(pol)
+    check(f"R2 {pol}: period 2 = 100 u at 0.00", (o.calcs["Z-P2"]["res"]["layer"]["units"], o.calcs["Z-P2"]["res"]["to"]), (F(100), 0))
+    n = (len(o.gl), len(o.sle), len(o.mos["MO-Z"]["awaiting"]), len(o.stage_costs))
+    refused(f"R2 {pol}: posting a positive-quantity zero-value output", lambda: post_calc(o, "Z-P2", "u-poster", "2027-01-04", "z2"),
+            "MFG_OUTPUT_ZERO_VALUE_UNSUPPORTED")
+    check(f"R2 {pol}: no partial effect (entries, SLE, awaiting, stage_costs, state)",
+          (len(o.gl), len(o.sle), len(o.mos["MO-Z"]["awaiting"]), len(o.stage_costs), o.calcs["Z-P2"]["state"]), n + ("approved",))
+    refused(f"R2 {pol}: completion meanwhile", lambda: complete_mo(o, "MO-Z", "u-poster", "2027-01-04", "zc"), "MFG_COMPLETE_UNPOSTED_CALCULATION")
+    o = two_period_zero_second(pol, faults=["allow_zero_value_output", "output_by_value"])
+    post_calc(o, "Z-P2", "u-poster", "2027-01-04", "z2")
+    refused(f"R2 {pol}: general unit identity alone (output judged by value, zero-value gate off)",
+            lambda: complete_mo(o, "MO-Z", "u-poster", "2027-01-04", "zc"), "MFG_COMPLETE_FG_UNITS_MISMATCH")
+    check(f"R2 {pol}: ... order not done, nothing received for the 100 u", (o.mos["MO-Z"]["status"], o.mos["MO-Z"]["received_qty"]),
+          ("in_progress", F(100) if pol == "on_period_costing" else F(0)))
+    bad = two_period_zero_second(pol, faults=["allow_zero_value_output", "output_by_value", "no_fg_unit_identity"])
+    post_calc(bad, "Z-P2", "u-poster", "2027-01-04", "z2")
+    complete_mo(bad, "MO-Z", "u-poster", "2027-01-04", "zc")
+    red(f"R2 {pol}: first draft completes with 100 u and loses the other 100",
+        (bad.mos["MO-Z"]["status"], bad.mos["MO-Z"]["completed_quantity"], 200 - int(bad.mos["MO-Z"]["completed_quantity"])),
+        ("in_progress", None, 0))
+o = scenario_w()
+post_calc(o, "W-S1-NOV", "u-poster", "2026-12-08", "a")
+post_calc(o, "W-S2-NOV", "u-poster", "2026-12-08", "b")
+check("R3 the owner's example: last-stage completed units = FG receipt units", (o.calcs["W-S2-NOV"]["res"]["layer"]["units"], o.mos["MO-W"]["received_qty"]),
+      (F(500), F(500)))
 
 # ================================================================== P — properties
 rng = random.Random(215)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
