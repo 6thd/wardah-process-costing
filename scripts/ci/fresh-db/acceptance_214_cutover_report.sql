@@ -172,7 +172,8 @@ WHERE NOT EXISTS (SELECT 1 FROM t214c_results x WHERE x.n = k.n);
 SAVEPOINT r5;
 ALTER TABLE public.bins DISABLE TRIGGER USER;
 ALTER TABLE public.stock_ledger_entries DISABLE TRIGGER USER;
--- The old writer's rounding: the bin and its last row both hold 6.6668 (Σ svd 6.6667): reproduced by the replay.
+-- The bin and its last row both set to 6.6668 (Σ svd 6.6667) out of band: the old writer's arithmetic replays 6.6667, so
+-- this is not proven (owner review of 4ac37173, P1; a real old-writer drift is D2 in acceptance_214_cutover_review.sh).
 UPDATE public.stock_ledger_entries SET stock_value = 6.6668 WHERE id = (SELECT id FROM public.stock_ledger_entries
   WHERE org_id = '52140214-0000-0000-0000-0000000000a1' AND product_id = '52140214-0000-0000-0000-0000000002f1' ORDER BY entry_seq DESC NULLS LAST, created_at DESC, id DESC LIMIT 1);
 UPDATE public.bins SET stock_value = 6.6668 WHERE org_id = '52140214-0000-0000-0000-0000000000a1' AND product_id = '52140214-0000-0000-0000-0000000002f1';
@@ -181,12 +182,13 @@ UPDATE public.bins SET stock_value = 8.0050 WHERE org_id = '52140214-0000-0000-0
 ALTER TABLE public.bins ENABLE TRIGGER USER;
 ALTER TABLE public.stock_ledger_entries ENABLE TRIGGER USER;
 SELECT set_config('f.r5', pg_temp.report(current_setting('f.d')::date)::text, false);
-SELECT pg_temp.ok((SELECT b->>'status' = 'explained_by_old_writer' AND (b->>'drift')::numeric = 0.0001
+SELECT pg_temp.ok((SELECT b->>'status' = 'CUTOVER_BIN_DRIFT_UNEXPLAINED' AND (b->>'drift')::numeric = 0.0001
+                          AND (b->>'replay')::numeric = 6.6667
                    FROM jsonb_array_elements(current_setting('f.r5')::jsonb->'bins_drift') b WHERE b->>'product_id' = '52140214-0000-0000-0000-0000000002f1')
                   AND (SELECT b->>'status' = 'CUTOVER_BIN_DRIFT_UNEXPLAINED' AND (b->>'drift')::numeric = 7.0000
                        FROM jsonb_array_elements(current_setting('f.r5')::jsonb->'bins_drift') b WHERE b->>'product_id' = '52140214-0000-0000-0000-0000000002f2')
                   AND pg_temp.blocks(current_setting('f.r5')::jsonb, 'CUTOVER_BIN_DRIFT_UNEXPLAINED'),
-                  'R5 drift 0.0001 reproduced by the replay = explained; drift 7.0000 not reproduced = CUTOVER_BIN_DRIFT_UNEXPLAINED',
+                  'R5 stored 6.6668 not produced by the replay (6.6667) and drift 7.0000 with no row: both CUTOVER_BIN_DRIFT_UNEXPLAINED',
                   current_setting('f.r5')::jsonb->>'bins_drift');
 -- The results recorded inside the savepoint are kept across its rollback (psql variable).
 SELECT json_agg(t)::text AS keep FROM t214c_results t \gset

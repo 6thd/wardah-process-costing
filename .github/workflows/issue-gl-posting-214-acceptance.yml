@@ -256,6 +256,30 @@ jobs:
           grep -E '^FAIL K6 .*none\|postgres' /tmp/red_codex3.out
           dropdb red_306f
 
+      - name: Owner review of 4ac37173 — RED (old-writer replay not computed; warehouse with no account missing)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 4ac37173c8ad4020e5fc0764f83703f01d1e99fd
+          git show 4ac37173c8ad4020e5fc0764f83703f01d1e99fd:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_4ac37173.sql
+          if PG213=wardah_213 MIG214=/tmp/214_at_4ac37173.sql \
+               bash scripts/ci/fresh-db/acceptance_214_cutover_review.sh > /tmp/red_cr.out 2>&1; then
+            cat /tmp/red_cr.out; echo "cutover review checks unexpectedly passed on 4ac37173"; exit 1
+          fi
+          cat /tmp/red_cr.out
+          grep -qx 'CUTOVER214_REVIEW_FAIL (3 checks)' /tmp/red_cr.out
+          grep -E '^FAIL D1 .*explained_by_old_writer\|100\.0001' /tmp/red_cr.out
+          grep -E '^PASS D2 ' /tmp/red_cr.out
+          grep -E '^FAIL W1 .*not listed' /tmp/red_cr.out
+          grep -E '^FAIL W2 ' /tmp/red_cr.out
+
+      - name: Owner review of 4ac37173 — GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PG213=wardah_213 bash scripts/ci/fresh-db/acceptance_214_cutover_review.sh | tee /tmp/cr214.out
+          tail -n 1 /tmp/cr214.out | grep -qx 'CUTOVER214_REVIEW_OK'
+
       - name: Codex review — GREEN
         shell: bash
         run: |

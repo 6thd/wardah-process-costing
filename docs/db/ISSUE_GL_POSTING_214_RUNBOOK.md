@@ -22,8 +22,11 @@
 7. **تقاعد** `rpc_complete_manufacturing_order` (`0A000 LEGACY_COMPLETION_RETIRED_214`).
 8. **المطابقة الصفرية** P2 داخل `rpc_subledger_gl_reconciliation` للمؤسسات بعد الانتقال.
 
-**ليس في هذه الزيادة:** RPC تقرير الانتقال وتنفيذه. في 214 لا تصل أي مؤسسة إلى `p2` عبر RPC (س2: `CUTOVER_WRITERS_NOT_CONVERTED` حتى ت10-ب)؛
-الاختبارات تدخل `p2` بتجهيز صفوف الانتقال في قاعدة الاختبار.
+9. **تقرير الانتقال** `rpc_inventory_gl_cutover_report_214` (قراءة فقط) و**RPC تنفيذه** `rpc_execute_inventory_gl_cutover_214`
+   الذي يرفض دائمًا في 214 (§10).
+
+**ليس في هذه الزيادة:** جسم الانتقال الكاتب (الافتتاحيات وقيد الانتقال). في 214 لا تصل أي مؤسسة إلى `p2` عبر RPC (س2:
+`CUTOVER_WRITERS_NOT_CONVERTED` حتى ت10-ب)؛ الاختبارات تدخل `p2` بتجهيز صفوف الانتقال في قاعدة الاختبار.
 
 ## 2) التغيرات الفعلية قبل الانتقال (المراجعة الإضافية، البند 6)
 
@@ -62,7 +65,7 @@
 ## 4) البصمات بعد 214
 
 `scripts/ci/fresh-db/acceptance_214_fingerprints.sql` يطبع `التوقيع md5(prosrc)` لكل دالة تنشئها 214 أو تستبدلها أو تثبتها دون تغيير، ويقارنها CI
-بـ`acceptance_214_fingerprints.expected` (65 سطرًا بعد مراجعات Codex؛ تغيّرت في مراجعتي Codex بصمات `rpc_remap_warehouse_inventory_account_214` و`rpc_return_material_issue_207` و`inventory_gl_cutover_report_core_214`، وأُضيفت `inventory_gl_cutover_rows_214`، §11). أي `CREATE OR REPLACE` لاحق على أي منها يبدأ من هذا الملف. قبل 214 تُثبَّت 18 بصمة في الـpreflight
+بـ`acceptance_214_fingerprints.expected` (66 سطرًا بعد مراجعة المالك على `4ac37173`، §12؛ تغيّرت في مراجعتي Codex بصمات `rpc_remap_warehouse_inventory_account_214` و`rpc_return_material_issue_207` و`inventory_gl_cutover_report_core_214`، وأُضيفت `inventory_gl_cutover_rows_214`، §11). أي `CREATE OR REPLACE` لاحق على أي منها يبدأ من هذا الملف. قبل 214 تُثبَّت 18 بصمة في الـpreflight
 (منها الجديدة `rpc_transition_production_entry_206` `4ae34482…`).
 
 ## 5) الرموز الجديدة بعد التصميم
@@ -74,6 +77,7 @@
 `CUTOVER_EXECUTION_NOT_IN_214`، `CUTOVER_PARAMETERS_REQUIRED`، وبنود تقرير الانتقال `CUTOVER_ALREADY_EXECUTED`، `CUTOVER_WRITERS_NOT_CONVERTED`،
 `CUTOVER_DATE_NOT_OPEN_PERIOD_START`، `CUTOVER_EARLIER_PERIOD_OPEN`، `MATERIAL_ISSUE_MAPPING_MISSING`، `CUTOVER_WAREHOUSE_ACCOUNT_SOURCES_DIVERGE`،
 `CUTOVER_UNEXPLAINED_DIFFERENCE`، `CUTOVER_BIN_DRIFT_UNEXPLAINED`، `CUTOVER_WIP_UNEXPLAINED`، `CUTOVER_OPENING_MISSING`.
+مراجعة المالك على `4ac37173` (§12): `CUTOVER_WAREHOUSE_ACCOUNT_MISSING`.
 
 ## 6) المراجعة المستقلة الإضافية (2026-12-06): أين عولجت
 
@@ -204,3 +208,16 @@ RED كلها على جسم 214 عند `0519c0b7` (خطوة CI «Owner reviews 20
 | **الجولة الثالثة (على `306fdf01`، P1 أمني):** تقرير الانتقال (`SECURITY DEFINER`) كان يجهّز صفوفه في `pg_temp.t214_rows` بـ`CREATE TEMP TABLE IF NOT EXISTS` ثم `TRUNCATE`. فعضو يحمل `reports.financial.read` ويملك جلسة SQL يستطيع إنشاء الجدول مسبقًا بمحفّز `BEFORE TRUNCATE` من صنعه، فيُنفَّذ كوده بصلاحيات مالك الدالة | لا جدول مؤقت: الصفوف من دالة داخلية `wardah_internal.inventory_gl_cutover_rows_214` (SQL، `STABLE`، مسحوبة من كل الأدوار) تُستدعى في CTE `MATERIALIZED` في الاستعلامين. لا شيء مما أنشأه المستدعي في `pg_temp` يُقرأ أو يُكتب. لا جدول مؤقت آخر في دوال 214 | K6: المستخدم a8 (يحمل `reports.financial.read`) ينشئ `pg_temp.t214_rows` بمحفّز يسجّل `current_user`، ثم يقرأ التقرير: لم يعمل شيء من كوده، والتقرير يجيب. **RED على `306fdf01`:** المحفّز عمل بهوية `postgres` |
 
 الحزم الأخرى كلها GREEN على الجسم الجديد (القبول الرئيسي، الحسابات الجديدة، القابلة للترحيل، تقرير الانتقال، إقفال التقريب، الصرف الآلي، التزامن، الجلسات، استثناءات الانحدار).
+
+## 12) مراجعة المالك المستقلة على `4ac37173`: أين عولجت
+
+قُبل الإصلاح الأمني الأخير. ملاحظتان قبل الدمج، RED على جسم `4ac37173` (خطوة CI «Owner review of 4ac37173 — RED»)، وGREEN على
+الجسم الحالي: `scripts/ci/fresh-db/acceptance_214_cutover_review.sh` (4 فحوص؛ RED 3 من 4، وD2 ضابط إيجابي ينجح في الاثنين).
+التاريخ يُكتب بكتّاب ما قبل 214 على قاعدة حتى 213، ثم تُطبَّق 214، كما في ترقية حقيقية.
+
+| الملاحظة | المعالجة | الاختبار |
+|---|---|---|
+| P1 (ت8-ج): «إعادة تشغيل الكاتب القديم» كانت آخر `stock_value` مخزَّن، فقيمة مخزَّنة لا تنتجها المعادلة تُعدّ مثبتة | `wardah_internal.inventory_gl_bin_replay_214` تعيد حساب معادلة كتّاب ما قبل 214 على صفوف الـbin بترتيب الإدخال (212)، ولا تقرأ `stock_value` لأي صف ولا للـbin: الصادر (كمية سالبة) تكلفته = الكمية × القيمة ÷ الكمية قبل الصف، والقيمة = `round(greatest(القيمة − التكلفة, 0), 4)`؛ وكل صف آخر القيمة = `round(القيمة + svd, 4)`. المتوسط المرجّح فقط؛ FIFO/LIFO لا تُثبت هنا (OPEN-ت-1). «مفسَّر» فقط إذا تساوت إعادة الحساب والـbin وآخر صف، وبقي الانجراف ≤ 0.0001 لكل صف؛ وإلا `CUTOVER_BIN_DRIFT_UNEXPLAINED` مانع. التقرير يعرض `replay` و`last_row_stock_value` | D1: استلام 100 @ 1 (100.0000) ثم آخر صف والـbin = 100.0001 خارج النظام: إعادة الحساب 100.0000، غير مفسَّر ومانع. **RED:** «مفسَّر» بإعادة تشغيل = 100.0001. D2: انجراف حقيقي من الكتّاب القدامى بلا أي تعديل (استلام 200 @ 5.00005 ثم صرف 1 على نصف تعادل): الـbin 995.0100 وΣ svd 995.0099 وإعادة الحساب 995.0100، مفسَّر. R5 في `acceptance_214_cutover_report.sql` كان يقبل القيمة المعدّلة يدويًا 6.6668 مفسَّرة؛ صار يتوقع الرفض |
+| P2: مستودع بلا حساب مخزون في المصدرين معًا يختفي رصيده من التقرير (bins بلا حساب في الاتحاد) | قائمة `warehouses_without_account` (الكمية والقيمة وعدد الـbins)، ومانع `CUTOVER_WAREHOUSE_ACCOUNT_MISSING` إذا حمل أي bin كمية أو قيمة؛ المستودع الفارغ يُعرض «empty» ولا يمنع وحده (§8 من التصميم، البند 2) | W1: 100 @ 250 = 25,000.00 في مستودع بلا حساب: يُعرض بقيمته ويمنع. W2 (قاعدة مستقلة): مستودع فارغ بلا حساب يُعرض «empty» ولا يمنع. **RED:** غير معروضين ولا مانع |
+| التعليقات القديمة | تعليق «Volatile لأنه يجهّز جدولًا مؤقتًا» على دالة التقرير، وسطر §1 «ليس في هذه الزيادة: RPC تقرير الانتقال» صُحّحا | — |
+

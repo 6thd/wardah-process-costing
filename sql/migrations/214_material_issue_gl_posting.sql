@@ -2255,7 +2255,51 @@ WHERE s.org_id = p_org AND (NOT p_has_cutover OR s.entry_seq IS NULL OR s.entry_
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_cutover_rows_214(uuid,boolean,bigint) FROM PUBLIC, anon, authenticated, service_role;
 
--- Volatile only because it stages the historical rows in a transaction-local temporary table; it writes no table.
+-- ت8-ج (owner review of 4ac37173, P1): the old writer's arithmetic replayed over the bin's recorded rows, in entry order
+-- (rows without entry_seq first, by posting_datetime and id, as in 212). Weighted Average, as the pre-214 writers:
+--   outgoing (actual_qty < 0): cogs = qty x value / quantity before the row (0 when the quantity is not positive);
+--                              value = round(greatest(value - cogs, 0), 4)
+--   any other row (receipt, return, remap, value-only):  value = round(value + stock_value_difference, 4)
+-- The replay never reads a row's or the bin's stock_value, so a stored value the arithmetic does not produce is not
+-- "proven". A product not on Weighted Average returns NULL (FIFO/LIFO, OPEN-ت-1: never proven here).
+CREATE FUNCTION wardah_internal.inventory_gl_bin_replay_214(p_org uuid, p_warehouse uuid, p_product uuid,
+  p_has_cutover boolean, p_cutover_seq bigint)
+RETURNS numeric
+LANGUAGE plpgsql
+STABLE
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_q numeric := 0;
+  v_v numeric := 0;
+  v_cogs numeric;
+  v_r record;
+BEGIN
+  IF COALESCE((SELECT p.valuation_method FROM public.products p WHERE p.id = p_product), 'Weighted Average')
+       <> 'Weighted Average' THEN
+    RETURN NULL;
+  END IF;
+  FOR v_r IN
+    SELECT COALESCE(s.actual_qty, 0) AS qty, COALESCE(s.stock_value_difference, 0) AS svd
+    FROM public.stock_ledger_entries s
+    WHERE s.org_id = p_org AND s.warehouse_id = p_warehouse AND s.product_id = p_product
+      AND (NOT p_has_cutover OR s.entry_seq IS NULL OR s.entry_seq <= p_cutover_seq)
+    ORDER BY s.entry_seq IS NOT NULL, s.entry_seq, s.posting_datetime, s.id
+  LOOP
+    IF v_r.qty < 0 THEN
+      v_cogs := CASE WHEN v_q > 0 THEN (-v_r.qty) * v_v / v_q ELSE 0 END;
+      v_v := round(GREATEST(v_v - v_cogs, 0), 4);
+    ELSE
+      v_v := round(v_v + v_r.svd, 4);
+    END IF;
+    v_q := v_q + v_r.qty;
+  END LOOP;
+  RETURN v_v;
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_bin_replay_214(uuid,uuid,uuid,boolean,bigint) FROM PUBLIC, anon, authenticated, service_role;
+
+-- Read only: it writes no table (the historical rows come from inventory_gl_cutover_rows_214, not a temporary table).
 CREATE FUNCTION wardah_internal.inventory_gl_cutover_report_core_214(p_org uuid, p_cutover_date date)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -2276,6 +2320,7 @@ DECLARE
   v_wip_keys jsonb;
   v_wip jsonb;
   v_missing jsonb;
+  v_no_account jsonb;
 BEGIN
   SELECT * INTO v_cut FROM wardah_internal.inventory_gl_cutover_214 WHERE org_id = p_org;
   IF v_mode = 'p2' THEN
@@ -2309,6 +2354,24 @@ BEGIN
     AND (w.inventory_account_id IS NOT NULL OR m.stock_account IS NOT NULL);
   IF jsonb_array_length(v_sources) > 0 THEN
     v_blocking := v_blocking || 'CUTOVER_WAREHOUSE_ACCOUNT_SOURCES_DIVERGE'::text;
+  END IF;
+  -- Owner review of 4ac37173 (P2; design §8 item 2): a warehouse with no inventory account in either source. Its bins
+  -- belong to no account of the union, so their value must not vanish from the report: listed with its quantity and
+  -- value, and blocking (CUTOVER_WAREHOUSE_ACCOUNT_MISSING) when any bin holds a quantity or a value; an empty one is
+  -- listed only.
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('warehouse_id', x.id, 'code', x.code, 'bins', x.n,
+           'quantity', x.q, 'stock_value', x.v,
+           'status', CASE WHEN x.nonzero THEN 'CUTOVER_WAREHOUSE_ACCOUNT_MISSING' ELSE 'empty' END) ORDER BY x.code, x.id), '[]'::jsonb)
+  INTO v_no_account
+  FROM (SELECT w.id, w.code, count(b.id) AS n, COALESCE(sum(b.actual_qty), 0) AS q, COALESCE(sum(b.stock_value), 0) AS v,
+               COALESCE(bool_or(COALESCE(b.actual_qty, 0) <> 0 OR COALESCE(b.stock_value, 0) <> 0), false) AS nonzero
+        FROM public.warehouses w
+        LEFT JOIN public.warehouse_gl_mapping m ON m.warehouse_id = w.id
+        LEFT JOIN public.bins b ON b.warehouse_id = w.id AND b.org_id = p_org
+        WHERE w.org_id = p_org AND w.inventory_account_id IS NULL AND m.stock_account IS NULL
+        GROUP BY w.id, w.code) x;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_no_account) a WHERE a->>'status' = 'CUTOVER_WAREHOUSE_ACCOUNT_MISSING') THEN
+    v_blocking := v_blocking || 'CUTOVER_WAREHOUSE_ACCOUNT_MISSING'::text;
   END IF;
 
   -- Historical rows: wardah_internal.inventory_gl_cutover_rows_214 (no session temporary table; Codex review of 306fdf01).
@@ -2361,20 +2424,26 @@ BEGIN
   SELECT COALESCE(jsonb_agg(a->'code'), '[]'::jsonb) INTO v_missing
   FROM jsonb_array_elements(v_accounts) a WHERE a->>'status' = 'CUTOVER_OPENING_MISSING';
 
-  -- ت8-ج: each drifting bin, with the replay of the old writer (its last row's stock_value).
+  -- ت8-ج: each drifting bin, with the replay of the old writer's arithmetic (inventory_gl_bin_replay_214; owner review
+  -- of 4ac37173, P1: never the last row's stored stock_value). Explained only when the replay, the bin and the last row
+  -- agree and the drift stays within 0.0001 per row; otherwise CUTOVER_BIN_DRIFT_UNEXPLAINED.
   WITH hrows AS MATERIALIZED (SELECT * FROM wardah_internal.inventory_gl_cutover_rows_214(p_org, v_cut.org_id IS NOT NULL, v_cut.cutover_seq))
   SELECT COALESCE(jsonb_agg(jsonb_build_object('bin_id', d.id, 'warehouse_id', d.warehouse_id, 'product_id', d.product_id,
            'stock_value', d.v, 'sum_svd', d.s, 'drift', d.v - d.s, 'rows', d.n, 'replay', d.replay,
-           'status', CASE WHEN d.replay = d.v AND abs(d.v - d.s) <= 0.0001 * d.n THEN 'explained_by_old_writer'
+           'last_row_stock_value', d.last_sv,
+           'status', CASE WHEN d.replay = d.v AND d.last_sv = d.v AND abs(d.v - d.s) <= 0.0001 * d.n
+                            THEN 'explained_by_old_writer'
                           ELSE 'CUTOVER_BIN_DRIFT_UNEXPLAINED' END) ORDER BY d.id), '[]'::jsonb)
   INTO v_bins
   FROM (SELECT b.id, b.warehouse_id, b.product_id, COALESCE(b.stock_value, 0) AS v,
                COALESCE((SELECT sum(r.svd) FROM hrows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id), 0) AS s,
                (SELECT count(*) FROM hrows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id) AS n,
+               wardah_internal.inventory_gl_bin_replay_214(p_org, b.warehouse_id, b.product_id,
+                 v_cut.org_id IS NOT NULL, v_cut.cutover_seq) AS replay,
                (SELECT s.stock_value FROM public.stock_ledger_entries s
                 WHERE s.org_id = p_org AND s.warehouse_id = b.warehouse_id AND s.product_id = b.product_id
                   AND (v_cut.org_id IS NULL OR s.entry_seq IS NULL OR s.entry_seq <= v_cut.cutover_seq)
-                ORDER BY s.entry_seq DESC NULLS LAST, s.created_at DESC, s.id DESC LIMIT 1) AS replay
+                ORDER BY s.entry_seq IS NOT NULL DESC, s.entry_seq DESC, s.posting_datetime DESC, s.id DESC LIMIT 1) AS last_sv
         FROM public.bins b WHERE b.org_id = p_org) d
   WHERE d.v <> d.s;
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_bins) b WHERE b->>'status' = 'CUTOVER_BIN_DRIFT_UNEXPLAINED') THEN
@@ -2411,6 +2480,7 @@ BEGIN
     'executed', CASE WHEN v_mode = 'p2' THEN jsonb_build_object('cutover_date', v_cut.cutover_date, 'cutover_seq', v_cut.cutover_seq) END,
     'ready', cardinality(v_blocking) = 0, 'blocking', to_jsonb(v_blocking),
     'unconverted_writers', v_writers, 'warehouse_sources_diverging', v_sources,
+    'warehouses_without_account', v_no_account,
     'accounts', v_accounts, 'bins_drift', v_bins, 'wip', v_wip, 'wip_keys_unexplained', v_wip_keys,
     'accounts_missing_opening', v_missing);
 END
