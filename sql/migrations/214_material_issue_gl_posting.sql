@@ -2227,6 +2227,34 @@ AS $fn$
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_unconverted_writers_214() FROM PUBLIC, anon, authenticated, service_role;
 
+-- The historical rows of the cutover report and the account in force when each was posted (dated remap events; never
+-- today's link). Codex review of 306fdf01 (P1): a set-returning function, not a session temporary table, so nothing the
+-- caller created in pg_temp (a table with its own triggers, a view) runs inside the SECURITY DEFINER report.
+CREATE FUNCTION wardah_internal.inventory_gl_cutover_rows_214(p_org uuid, p_has_cutover boolean, p_cutover_seq bigint)
+RETURNS TABLE (id uuid, warehouse_id uuid, product_id uuid, svd numeric, issue boolean, acc uuid)
+LANGUAGE sql
+STABLE
+SET search_path = ''
+AS $fn$
+SELECT s.id, s.warehouse_id, s.product_id, COALESCE(s.stock_value_difference, 0),
+       s.voucher_type IN ('Material Consumption', 'Material Return'),
+       COALESCE(s.gl_account_id,
+         -- an event dated the row's own day is in force for the row only if the row is above its movement-sequence
+         -- boundary (Codex review of c44b0309: not created_at, which is the transaction start); a row without
+         -- entry_seq predates 212 and so every remap
+         (SELECT e.new_account_id FROM wardah_internal.warehouse_account_events_214 e
+          WHERE e.warehouse_id = s.warehouse_id
+            AND (e.event_date < s.posting_date
+                 OR (e.event_date = s.posting_date AND s.entry_seq IS NOT NULL AND s.entry_seq > e.boundary_seq))
+          ORDER BY e.event_date DESC, e.event_seq DESC LIMIT 1),
+         (SELECT e.old_account_id FROM wardah_internal.warehouse_account_events_214 e
+          WHERE e.warehouse_id = s.warehouse_id ORDER BY e.event_date, e.event_seq LIMIT 1),
+         w.inventory_account_id)
+FROM public.stock_ledger_entries s JOIN public.warehouses w ON w.id = s.warehouse_id
+WHERE s.org_id = p_org AND (NOT p_has_cutover OR s.entry_seq IS NULL OR s.entry_seq <= p_cutover_seq);
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_cutover_rows_214(uuid,boolean,bigint) FROM PUBLIC, anon, authenticated, service_role;
+
 -- Volatile only because it stages the historical rows in a transaction-local temporary table; it writes no table.
 CREATE FUNCTION wardah_internal.inventory_gl_cutover_report_core_214(p_org uuid, p_cutover_date date)
 RETURNS jsonb
@@ -2283,29 +2311,11 @@ BEGIN
     v_blocking := v_blocking || 'CUTOVER_WAREHOUSE_ACCOUNT_SOURCES_DIVERGE'::text;
   END IF;
 
-  -- Historical rows and the account in force when each was posted (dated remap events; never today's link).
-  CREATE TEMP TABLE IF NOT EXISTS pg_temp.t214_rows (id uuid, warehouse_id uuid, product_id uuid, svd numeric,
-    issue boolean, acc uuid) ON COMMIT DROP;
-  TRUNCATE pg_temp.t214_rows;
-  INSERT INTO pg_temp.t214_rows
-  SELECT s.id, s.warehouse_id, s.product_id, COALESCE(s.stock_value_difference, 0),
-         s.voucher_type IN ('Material Consumption', 'Material Return'),
-         COALESCE(s.gl_account_id,
-           -- an event dated the row's own day is in force for the row only if the row is above its movement-sequence
-           -- boundary (Codex review of c44b0309: not created_at, which is the transaction start); a row without
-           -- entry_seq predates 212 and so every remap
-           (SELECT e.new_account_id FROM wardah_internal.warehouse_account_events_214 e
-            WHERE e.warehouse_id = s.warehouse_id
-              AND (e.event_date < s.posting_date
-                   OR (e.event_date = s.posting_date AND s.entry_seq IS NOT NULL AND s.entry_seq > e.boundary_seq))
-            ORDER BY e.event_date DESC, e.event_seq DESC LIMIT 1),
-           (SELECT e.old_account_id FROM wardah_internal.warehouse_account_events_214 e
-            WHERE e.warehouse_id = s.warehouse_id ORDER BY e.event_date, e.event_seq LIMIT 1),
-           w.inventory_account_id)
-  FROM public.stock_ledger_entries s JOIN public.warehouses w ON w.id = s.warehouse_id
-  WHERE s.org_id = p_org AND (v_cut.org_id IS NULL OR s.entry_seq IS NULL OR s.entry_seq <= v_cut.cutover_seq);
+  -- Historical rows: wardah_internal.inventory_gl_cutover_rows_214 (no session temporary table; Codex review of 306fdf01).
 
-  WITH accts AS (
+  WITH hrows AS MATERIALIZED (
+    SELECT * FROM wardah_internal.inventory_gl_cutover_rows_214(p_org, v_cut.org_id IS NOT NULL, v_cut.cutover_seq)
+  ), accts AS (
     SELECT u AS account_id FROM wardah_internal.inventory_gl_union_accounts_214(p_org) u
   ), bins AS (
     SELECT w.inventory_account_id AS acc, b.warehouse_id, b.product_id, COALESCE(b.stock_value, 0) AS v
@@ -2317,10 +2327,10 @@ BEGIN
                   AND (v_cut.org_id IS NULL OR g.entry_date < v_cut.cutover_date)), 0) AS ledger,
       COALESCE((SELECT sum(round(b.v, 2)) FROM bins b WHERE b.acc = a.account_id), 0) AS opening,
       COALESCE((SELECT sum(b.v) FROM bins b WHERE b.acc = a.account_id), 0) AS bins_value,
-      COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r JOIN bins b ON b.warehouse_id = r.warehouse_id AND b.product_id = r.product_id
+      COALESCE((SELECT sum(r.svd) FROM hrows r JOIN bins b ON b.warehouse_id = r.warehouse_id AND b.product_id = r.product_id
                 WHERE b.acc = a.account_id), 0) AS svd_current,
-      COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r WHERE r.acc = a.account_id), 0) AS svd_in_force,
-      COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r WHERE r.acc = a.account_id AND r.issue), 0) AS issues,
+      COALESCE((SELECT sum(r.svd) FROM hrows r WHERE r.acc = a.account_id), 0) AS svd_in_force,
+      COALESCE((SELECT sum(r.svd) FROM hrows r WHERE r.acc = a.account_id AND r.issue), 0) AS issues,
       COALESCE((SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
                 WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = a.account_id
                   AND g.idempotency_key LIKE 'MATERIAL\_ISSUE:%'), 0) AS legacy,
@@ -2352,14 +2362,15 @@ BEGIN
   FROM jsonb_array_elements(v_accounts) a WHERE a->>'status' = 'CUTOVER_OPENING_MISSING';
 
   -- ت8-ج: each drifting bin, with the replay of the old writer (its last row's stock_value).
+  WITH hrows AS MATERIALIZED (SELECT * FROM wardah_internal.inventory_gl_cutover_rows_214(p_org, v_cut.org_id IS NOT NULL, v_cut.cutover_seq))
   SELECT COALESCE(jsonb_agg(jsonb_build_object('bin_id', d.id, 'warehouse_id', d.warehouse_id, 'product_id', d.product_id,
            'stock_value', d.v, 'sum_svd', d.s, 'drift', d.v - d.s, 'rows', d.n, 'replay', d.replay,
            'status', CASE WHEN d.replay = d.v AND abs(d.v - d.s) <= 0.0001 * d.n THEN 'explained_by_old_writer'
                           ELSE 'CUTOVER_BIN_DRIFT_UNEXPLAINED' END) ORDER BY d.id), '[]'::jsonb)
   INTO v_bins
   FROM (SELECT b.id, b.warehouse_id, b.product_id, COALESCE(b.stock_value, 0) AS v,
-               COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id), 0) AS s,
-               (SELECT count(*) FROM pg_temp.t214_rows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id) AS n,
+               COALESCE((SELECT sum(r.svd) FROM hrows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id), 0) AS s,
+               (SELECT count(*) FROM hrows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id) AS n,
                (SELECT s.stock_value FROM public.stock_ledger_entries s
                 WHERE s.org_id = p_org AND s.warehouse_id = b.warehouse_id AND s.product_id = b.product_id
                   AND (v_cut.org_id IS NULL OR s.entry_seq IS NULL OR s.entry_seq <= v_cut.cutover_seq)

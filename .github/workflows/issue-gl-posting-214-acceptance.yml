@@ -202,7 +202,7 @@ jobs:
             dropdb green_x
           done
 
-      - name: Codex review on 7faf6fc1 — RED (concurrent remap on stale state; return over a pre-214 partial return; same-day order)
+      - name: Codex review on 7faf6fc1 — RED (concurrent remap on stale state; return over a pre-214 partial return; same-day order; caller temp table)
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -215,13 +215,13 @@ jobs:
             cat /tmp/red_codex.out; echo "Codex review checks unexpectedly passed on 7faf6fc1"; exit 1
           fi
           cat /tmp/red_codex.out
-          grep -qx 'CODEX214_REVIEW_FAIL (7 checks)' /tmp/red_codex.out
+          grep -qx 'CODEX214_REVIEW_FAIL (8 checks)' /tmp/red_codex.out
           grep -E '^FAIL K1 .*events=2' /tmp/red_codex.out
           grep -E '^FAIL K2 .*events=2' /tmp/red_codex.out
           grep -E '^FAIL K3a .*INVALID_STOCK_IN_VALUE' /tmp/red_codex.out
           dropdb red_7faf
 
-      - name: Codex review on c44b0309 — RED (movement on the remap's own day ordered by created_at)
+      - name: Codex review on c44b0309 — RED (movement on the remap's own day ordered by created_at; caller temp table)
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -234,10 +234,27 @@ jobs:
             cat /tmp/red_codex2.out; echo "Codex review checks unexpectedly passed on c44b0309"; exit 1
           fi
           cat /tmp/red_codex2.out
-          grep -qx 'CODEX214_REVIEW_FAIL (2 checks)' /tmp/red_codex2.out
+          grep -qx 'CODEX214_REVIEW_FAIL (3 checks)' /tmp/red_codex2.out
           grep -E '^FAIL K4 .*-10\.0000\|10\.0000' /tmp/red_codex2.out
           grep -E '^FAIL K5 .*-10\.0000\|10\.0000' /tmp/red_codex2.out
           dropdb red_c44b
+
+      - name: Codex review on 306fdf01 — RED (caller-owned pg_temp table used by the SECURITY DEFINER cutover report)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 306fdf014e8647ba5fb7b9d4ce829d88553b6447
+          git show 306fdf014e8647ba5fb7b9d4ce829d88553b6447:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_306fdf01.sql
+          createdb -T wardah_213 red_306f
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_306f -f /tmp/214_at_306fdf01.sql
+          if PGDATABASE=red_306f PG213=wardah_213 MIG214=/tmp/214_at_306fdf01.sql \
+               bash scripts/ci/fresh-db/acceptance_214_codex_review.sh > /tmp/red_codex3.out 2>&1; then
+            cat /tmp/red_codex3.out; echo "Codex review checks unexpectedly passed on 306fdf01"; exit 1
+          fi
+          cat /tmp/red_codex3.out
+          grep -qx 'CODEX214_REVIEW_FAIL (1 checks)' /tmp/red_codex3.out
+          grep -E '^FAIL K6 .*none\|postgres' /tmp/red_codex3.out
+          dropdb red_306f
 
       - name: Codex review — GREEN
         shell: bash

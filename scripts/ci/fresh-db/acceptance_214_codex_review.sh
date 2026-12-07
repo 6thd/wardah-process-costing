@@ -17,6 +17,11 @@
 #      receives into WB today (earlier created_at, inserted after the remap).
 #   In both the receipt is in force under 1399, where its bin is: remap_transfer on 1399 and 1320 is 0. Now the event
 #   records a movement-sequence boundary (boundary_seq) and the report compares entry_seq with it.
+#   Codex review of 306fdf01 (P1): the SECURITY DEFINER cutover report staged its rows in pg_temp.t214_rows with
+#   CREATE TEMP TABLE IF NOT EXISTS + TRUNCATE, so a member could pre-create that table with an invoker trigger and run
+#   code as the function owner.
+#   K6 a member with reports.financial.read (a8) pre-creates pg_temp.t214_rows with a BEFORE TRUNCATE trigger that logs
+#      current_user, then reads the report: nothing of the caller's runs (no log row), and the report still answers.
 # Usage: PGDATABASE=<db through 214> PG213=<db through 213> [MIG214=<214 file to apply for K3>] bash acceptance_214_codex_review.sh
 #   Prints PASS/FAIL per check and CODEX214_REVIEW_OK at the end; exits 1 if any check failed (CI expects that on 7faf6fc1).
 set -Eeuo pipefail
@@ -164,6 +169,28 @@ if [ "$t" = "0|0" ] || [ "$t" = "0.0000|0.0000" ] || [ "$t" = "0|0.0000" ] || [ 
   ok "K5 receipt whose transaction began before a committed remap, inserted after it: in force under 1399 (remap_transfer 1320|1399 = $t; created_at earlier, entry_seq above the boundary: $order)"
 else
   ko "K5 receipt inserted after a committed remap attributed to the old account by its earlier created_at (remap_transfer 1320|1399 = $t)"
+fi
+dropdb "$DB"
+
+# K6: caller-owned temporary objects are never used by the report (Codex review of 306fdf01).
+U8=52140214-0000-0000-0000-000000000a08
+DB="${SRC}_cx6"; fixtures K6 "$DB"
+{ member "$U8" k6
+  cat <<'SQL'
+CREATE TEMP TABLE k6_log (who text);
+CREATE TEMP TABLE t214_rows (id uuid, warehouse_id uuid, product_id uuid, svd numeric, issue boolean, acc uuid);
+CREATE FUNCTION pg_temp.k6_trap() RETURNS trigger LANGUAGE plpgsql AS $t$
+BEGIN INSERT INTO pg_temp.k6_log VALUES (current_user); RETURN NULL; END $t$;
+CREATE TRIGGER k6_trap BEFORE TRUNCATE ON pg_temp.t214_rows FOR EACH STATEMENT EXECUTE FUNCTION pg_temp.k6_trap();
+SQL
+  printf "SELECT (public.rpc_inventory_gl_cutover_report_214('%s', NULL)->>'mode') AS mode \\\\gset\n" "$G"
+  printf "SELECT :'mode' || '|' || COALESCE((SELECT string_agg(who, ',') FROM pg_temp.k6_log), 'none');\nROLLBACK;\n"
+} | psql -X -q -At -v ON_ERROR_STOP=1 -d "$DB" > "$OUT/K6.s" 2>&1 || true
+r=$(tail -1 "$OUT/K6.s")
+if [ "$r" = "none|none" ]; then
+  ok "K6 a caller-owned pg_temp.t214_rows with a TRUNCATE trigger is never touched by the report: no caller code ran ($r)"
+else
+  ko "K6 caller code ran inside the SECURITY DEFINER report, or the report failed (mode|trigger ran as: $r)"
 fi
 dropdb "$DB"
 
