@@ -12,6 +12,8 @@ WHERE p.oid::regprocedure::text IN (
   'wardah_internal.mfg_backflush_on_approve_207(uuid,uuid)',
   'public.rpc_return_material_issue_207(uuid,uuid,numeric,text,uuid)',
   'public.rpc_transition_production_entry_206(uuid,text,uuid,text,text)',
+  'wardah_internal.inventory_gl_account_historical_214(uuid,uuid)',
+  'wardah_internal.warehouse_new_account_opening_guard_214()',
   'wardah_internal.mfg_issue_capture_manual_207()',
   'wardah_internal.mfg_issue_wip_add_207(uuid,numeric)',
   'public.rpc_set_gl_event_mapping(uuid,text,text,text,text,text,boolean)',

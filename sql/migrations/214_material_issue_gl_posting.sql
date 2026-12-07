@@ -1556,6 +1556,74 @@ REVOKE ALL ON FUNCTION public.rpc_reopen_rounding_year_214(uuid,integer,text) FR
 GRANT EXECUTE ON FUNCTION public.rpc_reopen_rounding_year_214(uuid,integer,text) TO authenticated;
 
 -- ---------------------------------------------------------------------------
+-- 9b. ت8-و (paper §8 (و)): an inventory account without an opening row is "historical" when it had, before the
+--     cutover, a posted journal line dated before the cutover date, or it was the inventory account in force at the
+--     cutover of a warehouse that existed then (or that has a movement from before the cutover), or it was named by a
+--     remap event dated before the cutover. Otherwise it was created after the cutover and its opening is zero by
+--     definition, whatever happens on it later (movements, remaps to and from it). The account in force at the
+--     cutover is read from the dated remap events, never from today's mapping. Review 2026-12-07, P1.
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION wardah_internal.inventory_gl_account_historical_214(p_org uuid, p_account uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  WITH cut AS (SELECT c.cutover_date, COALESCE(c.cutover_seq, 0) AS cutover_seq, c.created_at
+               FROM wardah_internal.inventory_gl_cutover_214 c WHERE c.org_id = p_org)
+  SELECT EXISTS (SELECT 1 FROM cut)
+     AND p_account IS NOT NULL
+     AND (EXISTS (SELECT 1 FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id, cut
+                  WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = p_account
+                    AND g.entry_date < cut.cutover_date)
+          OR EXISTS (SELECT 1 FROM wardah_internal.warehouse_account_events_214 e, cut
+                     WHERE e.org_id = p_org AND e.event_date < cut.cutover_date
+                       AND p_account IN (e.old_account_id, e.new_account_id))
+          OR EXISTS (SELECT 1 FROM public.warehouses w, cut
+                     WHERE w.org_id = p_org
+                       AND (w.created_at <= cut.created_at
+                            OR EXISTS (SELECT 1 FROM public.stock_ledger_entries s
+                                       WHERE s.org_id = p_org AND s.warehouse_id = w.id
+                                         AND (s.entry_seq IS NULL OR s.entry_seq <= cut.cutover_seq)))
+                       AND p_account = CASE
+                         WHEN EXISTS (SELECT 1 FROM wardah_internal.warehouse_account_events_214 e
+                                      WHERE e.warehouse_id = w.id AND e.event_date < cut.cutover_date)
+                           THEN (SELECT e.new_account_id FROM wardah_internal.warehouse_account_events_214 e
+                                 WHERE e.warehouse_id = w.id AND e.event_date < cut.cutover_date
+                                 ORDER BY e.event_date DESC, e.event_seq DESC LIMIT 1)
+                         WHEN EXISTS (SELECT 1 FROM wardah_internal.warehouse_account_events_214 e
+                                      WHERE e.warehouse_id = w.id)
+                           THEN (SELECT e.old_account_id FROM wardah_internal.warehouse_account_events_214 e
+                                 WHERE e.warehouse_id = w.id ORDER BY e.event_date, e.event_seq LIMIT 1)
+                         ELSE w.inventory_account_id END))
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_account_historical_214(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
+
+-- A warehouse created after the cutover may not be linked to a historical account whose opening is missing (ت8-و),
+-- the same refusal as the remap RPC. Before the cutover (mode none) nothing changes.
+CREATE FUNCTION wardah_internal.warehouse_new_account_opening_guard_214()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+BEGIN
+  IF NEW.inventory_account_id IS NOT NULL
+     AND EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_cutover_214 c WHERE c.org_id = NEW.org_id)
+     AND NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_openings_214 o
+                     WHERE o.org_id = NEW.org_id AND o.account_id = NEW.inventory_account_id)
+     AND wardah_internal.inventory_gl_account_historical_214(NEW.org_id, NEW.inventory_account_id) THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'CUTOVER_OPENING_MISSING: ' || NEW.inventory_account_id::text;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.warehouse_new_account_opening_guard_214() FROM PUBLIC, anon, authenticated, service_role;
+CREATE TRIGGER zz_warehouse_new_account_opening_guard_214 BEFORE INSERT ON public.warehouses
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.warehouse_new_account_opening_guard_214();
+
+-- ---------------------------------------------------------------------------
 -- 10. Warehouse inventory account remap (§4.6): explicit grant before and after the cutover (s4); mandatory reason;
 --     checks before any write; after the cutover two zero-value SLE rows per bin and one reclass entry; the two
 --     sources written together under the transaction marker.
@@ -1630,11 +1698,9 @@ BEGIN
   IF v_mode = 'p2'
      AND NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_openings_214 o
                      WHERE o.org_id = p_org_id AND o.account_id = p_new_account_id)
-     AND (EXISTS (SELECT 1 FROM wardah_internal.warehouse_account_events_214 e
-                  WHERE e.org_id = p_org_id AND p_new_account_id IN (e.old_account_id, e.new_account_id))
-          OR EXISTS (SELECT 1 FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
-                     WHERE l.org_id = p_org_id AND l.account_id = p_new_account_id AND g.status = 'posted'
-                       AND g.entry_date < v_cut.cutover_date)) THEN
+     -- ت8-و (review 2026-12-07, P1): historical by the evidence at the cutover only; an account created after the
+     -- cutover stays new (opening zero) after remaps to and from it.
+     AND wardah_internal.inventory_gl_account_historical_214(p_org_id, p_new_account_id) THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'CUTOVER_OPENING_MISSING: ' || p_new_account_id::text;
   END IF;
 
@@ -1820,6 +1886,7 @@ BEGIN
     SELECT a.account_id,
            (SELECT o.opening FROM wardah_internal.inventory_gl_openings_214 o
             WHERE o.org_id = p_org AND o.account_id = a.account_id) AS opening,
+           wardah_internal.inventory_gl_account_historical_214(p_org, a.account_id) AS historical,
            COALESCE((SELECT sum(s.gl_amount) FROM public.stock_ledger_entries s
                      WHERE s.org_id = p_org AND s.gl_account_id = a.account_id
                        AND s.entry_seq > COALESCE(v_cut.cutover_seq, 0) AND s.posting_date <= p_as_of), 0) AS movements,
@@ -1831,12 +1898,18 @@ BEGIN
   SELECT COALESCE(jsonb_agg(jsonb_build_object(
            'account_id', c.account_id,
            'code', (SELECT ga.code FROM public.gl_accounts ga WHERE ga.id = c.account_id),
-           'opening', c.opening, 'subledger', COALESCE(c.opening, 0) + c.movements, 'gl', c.ledger,
-           'difference', c.ledger - (COALESCE(c.opening, 0) + c.movements),
-           'status', CASE WHEN c.opening IS NULL AND (c.movements <> 0 OR c.ledger <> 0) THEN 'CUTOVER_OPENING_MISSING'
+           -- ت8-و: no opening row -> created after the cutover: opening zero, reconciled on its movements; or
+           -- historical: CUTOVER_OPENING_MISSING whatever its balance (never read as zero).
+           'opening', CASE WHEN c.opening IS NULL AND c.historical THEN NULL ELSE COALESCE(c.opening, 0) END,
+           'opening_basis', CASE WHEN c.opening IS NOT NULL THEN 'cutover'
+                                 WHEN c.historical THEN 'missing' ELSE 'created_after_cutover' END,
+           'subledger', COALESCE(c.opening, 0) + c.movements, 'gl', c.ledger,
+           'difference', CASE WHEN c.opening IS NULL AND c.historical THEN NULL
+                              ELSE c.ledger - (COALESCE(c.opening, 0) + c.movements) END,
+           'status', CASE WHEN c.opening IS NULL AND c.historical THEN 'CUTOVER_OPENING_MISSING'
                           WHEN c.ledger = COALESCE(c.opening, 0) + c.movements THEN 'balanced' ELSE 'unbalanced' END)
            ORDER BY c.account_id), '[]'::jsonb),
-         COALESCE(bool_and((c.opening IS NOT NULL OR (c.movements = 0 AND c.ledger = 0))
+         COALESCE(bool_and(NOT (c.opening IS NULL AND c.historical)
                            AND c.ledger = COALESCE(c.opening, 0) + c.movements), true)
   INTO v_accounts, v_all
   FROM calc c;
@@ -1941,6 +2014,7 @@ $postflight$;
 REVOKE ALL ON FUNCTION
   public.wardah_apply_stock_incoming_value_214(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid),
   wardah_internal.append_only_guard_214(),
+  wardah_internal.inventory_gl_account_historical_214(uuid,uuid),
   wardah_internal.inventory_gl_assert_period_214(uuid,date),
   wardah_internal.inventory_gl_control_account_guard_214(),
   wardah_internal.inventory_gl_event_account_214(uuid,text),
@@ -1970,5 +2044,6 @@ REVOKE ALL ON FUNCTION
   wardah_internal.seed_inventory_gl_gate_214(),
   wardah_internal.sle_gl_fields_immutable_214(),
   wardah_internal.warehouse_account_source_guard_214(),
-  wardah_internal.warehouse_last_remap_date_214(uuid)
+  wardah_internal.warehouse_last_remap_date_214(uuid),
+  wardah_internal.warehouse_new_account_opening_guard_214()
   FROM PUBLIC, anon, authenticated, service_role;

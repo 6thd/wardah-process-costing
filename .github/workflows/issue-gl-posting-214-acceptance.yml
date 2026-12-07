@@ -4,7 +4,8 @@ name: Issue GL Posting 214 Acceptance
 # material issue GL posting under P2 behind a per-organization gate, the rounding-account year close with the shared
 # registered period-end poster, the explicit-grant warehouse account remap, the legacy completion retired, the P2
 # reconciliation, and (review of 2026-12-06) the control-account guard, gate-first lock order, FIFO/LIFO queue cost
-# and unexplained negative value. The cutover RPC is not part of this increment (s2: no organization reaches p2 in 214).
+# and unexplained negative value; (review of 2026-12-07) accounts created after the cutover (t8-f) with RED on 13e110d1, and
+# the automatic issue with its entry end to end. The cutover RPC is not part of this increment (s2: no organization reaches p2 in 214).
 # RED on 213 (acceptance refused), GREEN after 214; re-apply refused; post-214 fingerprints; real-session lock order
 # with a negative control; the earlier suites stay green (with the documented exceptions of runbook §7).
 # See sql/migrations/214_material_issue_gl_posting.sql and docs/db/ISSUE_GL_POSTING_214_RUNBOOK.md.
@@ -124,6 +125,31 @@ jobs:
           ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_214 -f acceptance_214_material_issue_gl_posting.sql ) 2>&1 | tee /tmp/acc214.out
           grep -q 'GL214 ACCEPTANCE: ALL PASS' /tmp/acc214.out
           ! grep -q 'GL214_FAIL' /tmp/acc214.out
+
+      - name: Review 2026-12-07 P1 (t8-f) — RED on the 214 body of 13e110d1, GREEN now
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 13e110d168f4e43d00613b59d18ff3538b526c15
+          git show 13e110d168f4e43d00613b59d18ff3538b526c15:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_13e110d1.sql
+          createdb -T wardah_213 red_p1
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_p1 -f /tmp/214_at_13e110d1.sql
+          if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d red_p1 -f acceptance_214_new_accounts.sql ) > /tmp/red_p1.out 2>&1; then
+            echo "new-account acceptance unexpectedly passed on 13e110d1"; exit 1
+          fi
+          grep -E 'GL214_NEW_ACCOUNTS_FAIL \(13 of 29 checks\)' /tmp/red_p1.out
+          grep -E 'FAIL (N0c|N1c|N3c|N5a|N6c|H2|H4) ' /tmp/red_p1.out
+          createdb -T wardah_214 acc_p1
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_p1 -f acceptance_214_new_accounts.sql ) 2>&1 | tee /tmp/acc_p1.out
+          grep -q 'GL214_NEW_ACCOUNTS: ALL PASS (29 checks)' /tmp/acc_p1.out
+
+      - name: Review 2026-12-07 item 2 — automatic issue with its entry (corrections, reversal, duplicates, rollback)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_214 acc_bf
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_bf -f acceptance_214_backflush_gl.sql ) 2>&1 | tee /tmp/acc_bf.out
+          grep -q 'GL214 BACKFLUSH GL: ALL PASS' /tmp/acc_bf.out
 
       - name: Run Migration 214 concurrency (real sessions; gate first; control accounts across transactions)
         shell: bash
