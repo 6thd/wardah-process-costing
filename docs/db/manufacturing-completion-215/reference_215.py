@@ -1,6 +1,11 @@
 """Reference model for the M215 design (docs/db/MANUFACTURING_COMPLETION_215_DESIGN.md): posting approved M209 stage calculations,
 finished-goods receipt (on_completion / on_period_costing), the single path to `done`, stage_costs as an incremental summary.
 
+Review 2026-12-07 (owner's five notes before any SQL): N1 the WIP reconciliation stage by stage after every single posting; N2 an
+idempotency key bound to its organization, operation, order or calculation and user, checked after authority; N3 the contract with the
+M214 control-account guard (registry, pending sources, WIP identity, WIP account pin); N4 every path to or out of `done` closed;
+N5 late quantities on done orders kept apart from late cost (s4 approved for cost only).
+
 Run: python3 -I docs/db/manufacturing-completion-215/reference_215.py   ->   last line "ALL PASS (<n> checks)"
 Every number in the design document is asserted here. Each RED check reproduces a wrong behaviour (legacy or rejected option) and must
 show that the wrong result differs from the GREEN one; a RED check that stops differing fails the run.
@@ -8,6 +13,7 @@ show that the wrong result differs from the GREEN one; a RED check that stops di
 No database. Stage results come from docs/db/stage-costing-260/reference_calculator.py (the calculator M209 is parity-matched to,
 8,030 cases, 0 differences), imported unchanged. Money is integer halalas; stock values are 4-decimal Decimals (212/214 scale).
 """
+import copy
 import os
 import random
 import sys
@@ -76,6 +82,8 @@ def next_month(m):
 
 # ------------------------------------------------------------------ the org: accounts, mappings, periods, grants
 WIP, RM, PK, FG, LAB, OH, ABN, VAR = "1340", "1311", "1312", "1350", "2102", "5140", "5952", "5960"
+SOURCES_214 = frozenset({"material_issue", "warehouse_remap", "inventory_cutover"})   # 214 CHECK, exact
+SOURCES_215 = frozenset({"mfg_stage_posting", "mfg_fg_receipt"})                       # added by 215 (design §4.14)
 
 
 def default_mappings():
@@ -122,6 +130,14 @@ class Org:
         self.mos = {}
         self.late_effects = []
         self.pending_draws = {}
+        # review 2026-12-07 (owner notes 1 and 3): the per-stage WIP subledger and the 214 integration
+        self.stage_ledger = []            # (mo, stage, kind, cents, date): 214 material by stage + every 215 WIP line by stage
+        self.draw_cents = {}              # (source calc, receiving calc) -> transferred cents (recognised when the receiver posts)
+        self.wip_pin = None               # the WIP control account of the first 215 posting (never changes afterwards)
+        self.registry_sources = SOURCES_214 | SOURCES_215   # inventory_gl_system_entries_214.source CHECK after 215 widens it
+        self.pending = []                 # inventory_gl_pending_214 rows of the current transaction (sle ids)
+        self.faults = set()               # fault injection for RED cases
+        self.org_id = "ORG-A"
 
     # 210/214 accounting period helpers (design §4.4)
     def status(self, month):
@@ -147,15 +163,27 @@ class Org:
                 return month_end(m) if first else f"{m}-01"
             m, first = next_month(m), False
 
-    def post(self, key, date, lines):
+    def control_accounts(self):
+        """214 inventory_gl_is_control_account_214: warehouse inventory accounts and the WIP account (MATERIAL_ISSUE debit)."""
+        return {FG, self.map.get("MATERIAL_ISSUE", {}).get(None, (None,))[0]} - {None}
+
+    def post(self, key, date, lines, source=None):
+        """source = the inventory_gl_system_entries_214 row the internal poster writes in the same transaction (None = manual)."""
         lines = [(a, c) for a, c in lines if c != 0]
         assert sum(c for _, c in lines) == 0, f"unbalanced {key}"
         if not lines:
             return None
         self.assert_open(date)
-        e = {"id": f"JE{len(self.gl) + 1}", "key": key, "date": date, "lines": lines}
+        if source is not None and source not in self.registry_sources:
+            raise Refusal(f"CHECK_VIOLATION inventory_gl_system_entries_214.source = {source}")
+        if source is None and any(a in self.control_accounts() for a, _ in lines):
+            raise Refusal("INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY")   # the 214 deferred guard at COMMIT
+        e = {"id": f"JE{len(self.gl) + 1}", "key": key, "date": date, "lines": lines, "source": source}
         self.gl.append(e)
         return e["id"]
+
+    def manual_entry(self, key, date, lines):
+        return self.post(key, date, lines, source=None)
 
     def balance(self, acct, upto=None):
         return sum(c for e in self.gl if upto is None or e["date"] <= upto for a, c in e["lines"] if a == acct)
@@ -174,12 +202,14 @@ class Org:
         gl_amount = int((r2(b[1]) - r2(before)) * 100)
         self.sle.append({"product": product, "wh": wh, "qty": qty, "svd": (D(value_cents) / 100).quantize(D("0.0001")), "gl_amount": gl_amount, "date": date,
                          "voucher": voucher})
+        self.pending.append(len(self.sle) - 1)      # 214 trigger: a pending 'sle' row the transaction must post before COMMIT
         return gl_amount
 
     def issue_material(self, mo, stage, cents, date, credit=RM):
         """M214: Dr WIP / Cr inventory at the issue, in the issue's own transaction (already decided, K3)."""
-        self.post(f"mfg-issue-214:{mo}:{stage}:{date}:{cents}", date, [(WIP, cents), (credit, -cents)])
+        self.post(f"mfg-issue-214:{mo}:{stage}:{date}:{cents}", date, [(WIP, cents), (credit, -cents)], source="material_issue")
         self.mos[mo]["material_gl"] += cents
+        self.stage_ledger.append((mo, stage, "material", cents, date))
 
 
 # ------------------------------------------------------------------ manufacturing order and calculations
@@ -213,21 +243,74 @@ def fingerprint(calc):
     return (calc["id"], calc["res"]["to"] if calc["res"] else 0, calc["res"]["units"]["completed"] if calc["res"] else 0)
 
 
-def _post_gates(org, c, actor):
-    """Design §4.1, in order, before any write. Each condition is (refused?, code)."""
-    mo = org.mos[c["mo"]]
-    settles_effect = any(e["status"] == "open" and e["calc"] == c["id"] for e in org.late_effects)
+# ------------------------------------------------------------------ idempotency (owner note 2, design §4.13)
+def idem_replay(org, key, op, target, actor, fp):
+    """Runs AFTER the caller's own authority was checked, never before. The record binds the key to (org, operation, target,
+    actor) and to the keys the first call needed; a replay re-checks those keys now. Returns the stored result or None."""
+    rec = org.idem.get(key)
+    if rec is None:
+        return None
+    if (rec["op"], rec["target"], rec["actor"]) != (op, target, actor):
+        raise Refusal("MFG_IDEMPOTENCY_KEY_REUSED")
+    for perm, explicit in rec["required"]:
+        if not org.has(actor, perm, explicit_only=explicit):
+            raise Refusal("MFG_COSTING_POST_DENIED" if perm == "manufacturing.costing.post" else "MFG_ORDER_COMPLETE_DENIED")
+    if rec["fp"] != fp:
+        raise Refusal("MFG_POSTING_IDEMPOTENCY_CONFLICT")
+    return rec["result"]
+
+
+def idem_record(org, key, op, target, actor, fp, required, result):
+    org.idem[key] = {"op": op, "target": target, "actor": actor, "fp": fp, "required": tuple(required), "result": result}
+
+
+def legacy_replay(org, key, fp):
+    """RED: the first draft — the key alone, looked up before any authority check."""
+    if key in org.idem:
+        rec = org.idem[key]
+        if fp is not None and rec["fp"] != fp:
+            raise Refusal("MFG_POSTING_IDEMPOTENCY_CONFLICT")
+        return rec["result"]
+    return None
+
+
+# ------------------------------------------------------------------ posting (design §4.1, §4.2)
+def linked_effects(org, cid):
+    return [e for e in org.late_effects if e["calc"] == cid and e["status"] == "open"]
+
+
+def _actor_gates(org, c, actor):
+    if not org.has(actor, "manufacturing.costing.post", explicit_only=True):
+        raise Refusal("MFG_COSTING_POST_DENIED")
+    if actor == c["saved_by"]:
+        raise Refusal("MFG_COSTING_POST_SELF_DENIED")
+
+
+def _done_order_gate(org, c):
+    """Owner note 5: on a done order only a variance-only calculation (no units) whose every open effect is a COST effect is
+    posted; any quantity (a late record, move or count, or units in the calculation) is refused and stays open, separately."""
+    if org.mos[c["mo"]]["status"] != "done":
+        return None
+    effects = linked_effects(org, c["id"])
+    if any(e["kind"] == "quantity" for e in effects) or c["res"] is not None or c.get("late_units"):
+        return "MFG_LATE_QUANTITY_ON_DONE_ORDER"
+    return None if effects else "MFG_ORDER_ALREADY_DONE"
+
+
+def _post_gates(org, c):
+    """Design §4.1 after the actor gates, in order, before any write. Each condition is (refused?, code)."""
     gates = [
-        (lambda: not org.has(actor, "manufacturing.costing.post", explicit_only=True), "MFG_COSTING_POST_DENIED"),
-        (lambda: actor == c["saved_by"], "MFG_COSTING_POST_SELF_DENIED"),
         (lambda: not org.cutover, "MFG_POSTING_REQUIRES_INVENTORY_CUTOVER"),
         (lambda: c["state"] == "posted", "STAGE_COST_ALREADY_POSTED"),
         (lambda: c["state"] != "approved", "STAGE_COST_NOT_APPROVED"),
         (lambda: c["inputs_changed"], "STAGE_COST_SOURCE_INPUTS_CHANGED"),
         (lambda: any(org.calcs[s]["state"] != "posted" for s in c["sources"]), "MFG_POSTING_SOURCE_NOT_POSTED"),
-        (lambda: mo["status"] == "done" and not settles_effect, "MFG_ORDER_ALREADY_DONE"),
+        (lambda: "quantity_as_variance" not in org.faults and _done_order_gate(org, c) is not None, _done_order_gate(org, c)),
         (lambda: c["variance"] and not (c["variance_classified"] and c["variance_approved"]),
          "STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED"),
+        (lambda: org.wip_pin is not None and "no_wip_pin" not in org.faults and org.map["MATERIAL_ISSUE"][None][0] != org.wip_pin,
+         "MFG_WIP_ACCOUNT_CHANGED"),
+        (lambda: bool(org.pending), "MFG_POSTING_FOREIGN_PENDING"),
     ]
     for refused_if, code in gates:
         if refused_if():
@@ -239,20 +322,27 @@ def _post_gates(org, c, actor):
 
 
 def _non_inventory_lines(org, c):
-    """§4.2: labor and overhead absorption, the approved period variance, the abnormal loss. Material was posted at the issue (214);
-    the transfer to the next stage writes nothing (K4)."""
-    lines = []
+    """§4.2: labor and overhead absorption, the approved period variance, the abnormal loss; with the stage of every WIP line
+    (§4.10a). Material was posted at the issue (214); the transfer to the next stage writes no journal line (K4) but two stage rows."""
+    lines, rows, st = [], [], c["stage"]
+    tag = st + 1 if "labor_to_next_stage" in org.faults else st     # RED: a WIP line carrying the wrong stage
     for comp, cents in added(c["spec"], "conversion").items():
         dr, cr = org.map["LABOR_APPLIED" if comp == "labor" else "OH_APPLIED"][None]
         lines += [(dr, cents), (cr, -cents)]
+        rows.append((tag if comp == "labor" else st, "labor" if comp == "labor" else "overhead", cents))
     if c["variance"]:
         dr, cr = org.map["MFG_PERIOD_VARIANCE"][None]
         v = sum(c["variance"].values())
         lines += [(dr, v), (cr, -v)]
+        rows.append((st, "period_variance", -v))
     if c["res"] and c["res"]["abnormal"]:
         dr, cr = org.map["ABNORMAL_SCRAP"][None]
         lines += [(dr, c["res"]["abnormal"]), (cr, -c["res"]["abnormal"])]
-    return lines
+        rows.append((st, "abnormal", -c["res"]["abnormal"]))
+    for (src, recv), cents in org.draw_cents.items():
+        if recv == c["id"]:
+            rows += [(org.calcs[src]["stage"], "transfer_out", -cents), (st, "transfer_in", cents)]
+    return lines, rows
 
 
 def _stage_costs_row(c):
@@ -268,15 +358,51 @@ def _stage_costs_row(c):
             "variance": v}
 
 
+def atomic(org, write):
+    """One transaction: on any refusal after the first write, nothing stays (the model of ROLLBACK)."""
+    snap = copy.deepcopy(org.__dict__)
+    try:
+        return write()
+    except Refusal:
+        org.__dict__.clear()
+        org.__dict__.update(snap)
+        raise
+
+
+COMMIT_CHECKS = 0
+
+
+def commit_checks(org, mo_id):
+    """Last statements of every 215 transaction (§4.10a, §4.14): the stage subledger of the order equals the engine stage by stage,
+    the WIP control equals the subledger of every order, and no 214 pending source is left (INVENTORY_GL_POSTING_MISSING at COMMIT)."""
+    global COMMIT_CHECKS
+    COMMIT_CHECKS += 1
+    if "no_stage_recon" not in org.faults:
+        sub, eng = stage_subledger(org, mo_id), stage_engine(org, mo_id)
+        for s in sorted(set(sub) | set(eng)):
+            if sub.get(s, 0) != eng.get(s, 0):
+                raise Refusal(f"MFG_WIP_STAGE_RECON_MISMATCH: stage {s} subledger {sub.get(s, 0)} engine {eng.get(s, 0)}")
+        if org.balance(org.map["MATERIAL_ISSUE"][None][0]) != sum(c for *_, c, _ in org.stage_ledger):
+            raise Refusal("MFG_WIP_RECON_UNEXPLAINED")
+    if org.pending:
+        raise Refusal("INVENTORY_GL_POSTING_MISSING")
+
+
 def post_calc(org, cid, actor, today, key, payload=None, idempotency=True):
-    """Design §4.2: one transaction. Returns {'entries': [...], 'receipt': ...}. payload overrides the fingerprint (to test conflicts)."""
+    """Design §4.2: one transaction. Returns {'entries': [...], 'receipt': ...}. payload overrides the fingerprint (to test conflicts).
+    idempotency: True = design (§4.13); 'legacy' = the key alone before authority (RED); False = no record (RED)."""
     c = org.calcs[cid]
     fp = payload or fingerprint(c)
-    if idempotency and key in org.idem:
-        if org.idem[key][0] != fp:
-            raise Refusal("MFG_POSTING_IDEMPOTENCY_CONFLICT")
-        return org.idem[key][1]
-    _post_gates(org, c, actor)
+    if idempotency == "legacy":
+        hit = legacy_replay(org, key, fp)
+        if hit is not None:
+            return hit
+    _actor_gates(org, c, actor)
+    if idempotency is True:
+        hit = idem_replay(org, key, "post", cid, actor, fp)
+        if hit is not None:
+            return hit
+    _post_gates(org, c)
     mo, res = org.mos[c["mo"]], c["res"]
     date_ni = org.non_inventory_date(c["month"])
     last = c["stage"] == mo["stages"][-1]
@@ -284,30 +410,50 @@ def post_calc(org, cid, actor, today, key, payload=None, idempotency=True):
     receipt_now = has_output and mo["policy"] == "on_period_costing"
     if receipt_now:
         org.assert_open(today)          # the receipt is dated by its SLE (K2), checked before any write
-    # ---- writes (all or nothing: every check above ran first)
-    je = org.post(f"mfg-post-215:{cid}", date_ni, _non_inventory_lines(org, c))
-    entries = [je] if je else []
-    receipt = None
-    if receipt_now:
-        receipt = fg_receipt(org, c["mo"], res["layer"]["units"], res["to"], today, f"mfg-fg-215:{cid}")
-        entries.append(receipt["entry"])
-    elif has_output:
-        mo["awaiting"].append((cid, res["layer"]["units"], res["to"]))
-    org.stage_costs.append(_stage_costs_row(c))
-    for e in org.late_effects:
-        if e["calc"] == cid and e["status"] == "open":
+
+    def write():
+        lines, rows = _non_inventory_lines(org, c)
+        je = org.post(f"mfg-post-215:{cid}", date_ni, lines, source="mfg_stage_posting")
+        org.stage_ledger.extend((c["mo"], st, kind, cents, date_ni) for st, kind, cents in rows)
+        entries = [je] if je else []
+        receipt = None
+        if receipt_now:
+            receipt = fg_receipt(org, c["mo"], c["stage"], res["layer"]["units"], res["to"], today, f"mfg-fg-215:{cid}")
+            entries.append(receipt["entry"])
+        elif has_output:
+            mo["awaiting"].append((cid, res["layer"]["units"], res["to"]))
+        org.stage_costs.append(_stage_costs_row(c))
+        for e in linked_effects(org, cid):
             e["status"], e["settlement_ref"] = "settled", je
-    c["state"] = "posted"
-    out = {"entries": entries, "receipt": receipt}
-    org.idem[key] = (fp, out)
-    return out
+        c["state"] = "posted"
+        if org.wip_pin is None:
+            org.wip_pin = org.map["MATERIAL_ISSUE"][None][0]
+        commit_checks(org, c["mo"])
+        out = {"entries": entries, "receipt": receipt}
+        if idempotency is True:
+            idem_record(org, key, "post", cid, actor, fp, [("manufacturing.costing.post", True)], out)
+        elif idempotency == "legacy":
+            org.idem[key] = {"fp": fp, "result": out}
+        return out
+    return atomic(org, write)
 
 
-def fg_receipt(org, mo_id, units, cents, today, key):
+def fg_receipt(org, mo_id, stage, units, cents, today, key, poster="215"):
+    """§4.3, §4.14: the 214 incoming writer (its trigger fills gl_amount and queues a pending 'sle' row), then the 215 poster consumes
+    that row: Dr the warehouse account by gl_amount, Cr WIP by the cents, registered as 'mfg_fg_receipt'. poster='214_p2' is the RED:
+    214's material-issue poster builds its lines from pending SLE and cost_material deltas only, so the WIP credit is missing and its
+    rounding line takes the whole receipt."""
     mo = org.mos[mo_id]
     gl_amount = org.receive(mo["product"], mo["wh"], units, cents, today, key)
-    _, cr = org.map["FG_RECEIPT"][None]
-    je = org.post(key, today, [(FG, gl_amount), (cr, -cents), *([("ROUNDING", cents - gl_amount)] if cents != gl_amount else [])])
+    if poster == "214_p2":
+        je = org.post(key, today, [(FG, gl_amount), ("ROUNDING", -gl_amount)], source="material_issue")
+    else:
+        if gl_amount != cents:
+            raise Refusal("MFG_POSTING_ROUNDING_UNEXPECTED")
+        _, cr = org.map["FG_RECEIPT"][None]
+        je = org.post(key, today, [(FG, gl_amount), (cr, -cents)], source="mfg_fg_receipt")
+    org.pending.clear()
+    org.stage_ledger.append((mo_id, stage, "fg_receipt", -cents, today))
     mo["received_qty"] += units
     mo["received_cents"] += cents
     mo["receipts"].append((key, units, cents))
@@ -325,69 +471,132 @@ def latest_posted(org, mo_id):
 
 
 def held_layers(org, mo_id):
-    """completed output of a non-last stage not yet drawn by a transfer (stays in WIP)."""
+    """completed units of a non-last stage not yet taken by a POSTED receiving calculation (they stay in WIP)."""
     mo = org.mos[mo_id]
-    drawn = {}
-    for c in org.calcs.values():
-        if c["mo"] == mo_id:
-            for s, u in c.get("draws", {}).items():
-                drawn[s] = drawn.get(s, 0) + u
     held = 0
     for c in org.calcs.values():
         if c["mo"] == mo_id and c["res"] and c["stage"] != mo["stages"][-1] and c["state"] == "posted":
-            held += c["res"]["layer"]["units"] - drawn.get(c["id"], 0)
+            taken = sum(r["draws"].get(c["id"], 0) for r in org.calcs.values() if r["state"] == "posted")
+            held += c["res"]["layer"]["units"] - taken
     return held
 
 
-def complete_mo(org, mo_id, actor, today, key):
-    """Design §4.3: the single path to `done`."""
+# ------------------------------------------------------------------ the per-stage WIP reconciliation (owner note 1, design §4.10a)
+def stage_subledger(org, mo_id):
+    """Σ by stage of the rows written with the WIP lines: 214 material (cost_material of the stage's logs) and every 215 line."""
+    out = {s: 0 for s in org.mos[mo_id]["stages"]}
+    for m, s, _, cents, _ in org.stage_ledger:
+        if m == mo_id:
+            out[s] = out.get(s, 0) + cents
+    return out
+
+
+def _stage_unposted_material(org, mo_id, s, posted):
+    issued = sum(cents for m, st, k, cents, _ in org.stage_ledger if m == mo_id and st == s and k == "material")
+    return issued - sum(sum(added(c["spec"], "material").values()) for c in posted)
+
+
+def _stage_held(org, posted):
+    """completed output of the stage's posted calculations not yet taken by a POSTED receiving calculation"""
+    held = 0
+    for c in posted:
+        taken = sum(v for (src, recv), v in org.draw_cents.items() if src == c["id"] and org.calcs.get(recv, {}).get("state") == "posted")
+        held += c["res"]["to"] - taken
+    return held
+
+
+def stage_engine(org, mo_id):
+    """What the engine (209 calculations + 214 material) says each stage holds: material not yet in a posted calculation, the ending
+    WIP of the stage's latest posted calculation, its completed output not yet taken by a posted receiving calculation, and (last stage,
+    on_completion) the output awaiting receipt."""
     mo = org.mos[mo_id]
-    if key in org.idem:
-        return org.idem[key][1]
+    out = {}
+    for s in mo["stages"]:
+        posted = [c for c in org.calcs.values() if c["mo"] == mo_id and c["stage"] == s and c["state"] == "posted" and c["res"]]
+        lp = max(posted, key=lambda c: c["month"], default=None)
+        held = _stage_held(org, posted) if s != mo["stages"][-1] else 0
+        awaiting = sum(cc for cid, _, cc in mo["awaiting"] if org.calcs[cid]["stage"] == s)
+        out[s] = _stage_unposted_material(org, mo_id, s, posted) + (lp["res"]["ewip"] if lp else 0) + held + awaiting
+    return out
+
+
+def wip_engine_at_draw(org, mo_id):
+    """RED (the first draft's formula): the transfer is taken out of the source stage when it is drawn (at the receiving calculation's
+    approval), not when the receiving calculation is posted."""
+    lp = latest_posted(org, mo_id)
+    held = sum(c["res"]["to"] - c.get("drawn_cents", 0) for c in org.calcs.values()
+               if c["mo"] == mo_id and c["res"] and c["state"] == "posted" and c["stage"] != org.mos[mo_id]["stages"][-1])
+    posted_material = sum(sum(added(c["spec"], "material").values()) for c in org.calcs.values()
+                          if c["mo"] == mo_id and c["state"] == "posted" and c["res"])
+    awaiting = sum(c for _, _, c in org.mos[mo_id]["awaiting"])
+    return sum(c["res"]["ewip"] for c in lp.values()) + held + awaiting + org.mos[mo_id]["material_gl"] - posted_material
+
+
+def recon_214_wip(org):
+    """RED: 214's zero-tolerance WIP identity (inventory_gl_recon_p2_214): GL WIP = Σ round(cost_material). True only while nothing
+    but material reaches WIP; 215 replaces this section by the stage subledger (§4.14 item 6)."""
+    return org.balance(WIP) - sum(cents for _, _, kind, cents, _ in org.stage_ledger if kind == "material")
+
+
+def complete_mo(org, mo_id, actor, today, key, idempotency=True):
+    """Design §4.7: the single path to `done`. idempotency='legacy' is the first draft (RED)."""
+    mo = org.mos[mo_id]
+    if idempotency == "legacy":
+        hit = legacy_replay(org, key, None)
+        if hit is not None:
+            return hit
+    if not org.has(actor, "manufacturing.orders.complete", explicit_only=False):
+        raise Refusal("MFG_ORDER_COMPLETE_DENIED")
+    if idempotency is True:
+        hit = idem_replay(org, key, "complete", mo_id, actor, "complete")
+        if hit is not None:
+            return hit
+    needs_post = mo["policy"] == "on_completion" and bool(mo["awaiting"])
     gates = [
-        (lambda: not org.has(actor, "manufacturing.orders.complete", explicit_only=False), "MFG_ORDER_COMPLETE_DENIED"),
         (lambda: mo["status"] == "done", "MFG_ORDER_ALREADY_DONE"),
-        (lambda: mo["policy"] == "on_completion" and mo["awaiting"]
-         and not org.has(actor, "manufacturing.costing.post", explicit_only=True), "MFG_COSTING_POST_DENIED"),
+        (lambda: needs_post and not org.has(actor, "manufacturing.costing.post", explicit_only=True), "MFG_COSTING_POST_DENIED"),
         (lambda: any(c["mo"] == mo_id and c["state"] != "posted" for c in org.calcs.values()), "MFG_COMPLETE_UNPOSTED_CALCULATION"),
         (lambda: any(c["res"]["ewip"] > 0 for c in latest_posted(org, mo_id).values()), "MFG_COMPLETE_WIP_REMAINS"),
         (lambda: held_layers(org, mo_id) > 0, "MFG_COMPLETE_TRANSFER_PENDING"),
-        (lambda: any(e["mo"] == mo_id and e["status"] == "open" for e in org.late_effects), "MFG_CLOSED_ORDER_EFFECTS_OPEN"),
+        (lambda: bool(org.pending), "MFG_POSTING_FOREIGN_PENDING"),
     ]
     for refused_if, code in gates:
         if refused_if():
             raise Refusal(code)
-    receipt = None
-    if mo["awaiting"]:
-        units = sum(u for _, u, _ in mo["awaiting"])
-        cents = sum(c for _, _, c in mo["awaiting"])
-        org.assert_open(today)
-        receipt = fg_receipt(org, mo_id, units, cents, today, f"mfg-fg-215:complete:{mo_id}")
-        mo["awaiting"] = []
-    if mo["received_qty"] == 0:
-        raise Refusal("MFG_COMPLETE_NOTHING_RECEIVED")
-    mo["status"] = "done"     # last write of the transaction (contract §22.3 item 12)
-    mo["completed_quantity"] = mo["received_qty"]
-    mo["total_cost"] = mo["received_cents"]
-    out = {"receipt": receipt, "status": "done"}
-    org.idem[key] = ("complete", out)
+
+    def write():
+        receipt = None
+        if mo["awaiting"]:
+            units = sum(u for _, u, _ in mo["awaiting"])
+            cents = sum(c for _, _, c in mo["awaiting"])
+            org.assert_open(today)
+            last = mo["stages"][-1]
+            mo["awaiting"] = []
+            receipt = fg_receipt(org, mo_id, last, units, cents, today, f"mfg-fg-215:complete:{mo_id}")
+        if mo["received_qty"] == 0:
+            raise Refusal("MFG_COMPLETE_NOTHING_RECEIVED")
+        mo["status"] = "done"     # last write of the transaction (contract §22.3 item 12)
+        mo["completed_quantity"] = mo["received_qty"]
+        mo["total_cost"] = mo["received_cents"]
+        commit_checks(org, mo_id)
+        out = {"receipt": receipt, "status": "done", "mo": mo_id}
+        required = [("manufacturing.orders.complete", False)] + ([("manufacturing.costing.post", True)] if needs_post else [])
+        if idempotency is True:
+            idem_record(org, key, "complete", mo_id, actor, "complete", required, out)
+        elif idempotency == "legacy":
+            org.idem[key] = {"fp": None, "result": out}
+        return out
+    return atomic(org, write)
+
+
+def late_effects_readiness(org):
+    """§4.9 / §8: open effects on done orders, cost and quantity reported apart (owner note 5)."""
+    out = []
+    if any(e["status"] == "open" and e["kind"] == "cost" for e in org.late_effects):
+        out.append("MFG_CLOSED_ORDER_EFFECTS_OPEN")
+    if any(e["status"] == "open" and e["kind"] == "quantity" for e in org.late_effects):
+        out.append("MFG_LATE_QUANTITY_ON_DONE_ORDER_OPEN")
     return out
-
-
-def wip_engine(org, mo_id):
-    """engine side of the WIP control for one MO: Σ latest ending WIP per stage + held layers value + awaiting receipt + unposted material"""
-    lp = latest_posted(org, mo_id)
-    ewip = sum(c["res"]["ewip"] for c in lp.values())
-    awaiting = sum(c for _, _, c in org.mos[mo_id]["awaiting"])
-    held = 0
-    for c in org.calcs.values():
-        if c["mo"] == mo_id and c["res"] and c["state"] == "posted" and c["stage"] != org.mos[mo_id]["stages"][-1]:
-            held += c["res"]["to"] - c.get("drawn_cents", 0)
-    posted_material = sum(sum(added(c["spec"], "material").values()) for c in org.calcs.values()
-                          if c["mo"] == mo_id and c["state"] == "posted" and c["res"])
-    unposted_material = org.mos[mo_id]["material_gl"] - posted_material
-    return ewip + awaiting + held + unposted_material
-
 
 def grant_default(org):
     org.grants = {"u-poster": {"manufacturing.costing.post", "manufacturing.orders.complete"},
@@ -416,6 +625,7 @@ def draw(org, source_cid, units, receiving_cid=None):
     src["drawn_cents"] = src.get("drawn_cents", 0) + lines[0]["total"]
     if receiving_cid:
         org.pending_draws.setdefault(receiving_cid, {})[source_cid] = units
+        org.draw_cents[(source_cid, receiving_cid)] = org.draw_cents.get((source_cid, receiving_cid), 0) + lines[0]["total"]
     return rc.ti_from_lines(lines), lines[0]["total"]
 
 
@@ -483,6 +693,9 @@ org_r = scenario_w()
 post_calc(org_r, "W-S1-NOV", "u-poster", "2026-12-08", "k-w1")
 post_calc(org_r, "W-S2-NOV", "u-poster", "2026-12-08", "k-w2")
 org_r.calcs["W-S2-NOV"]["state"] = "approved"      # a writer that does not record that it posted
+refused("W5 a duplicate posting is also caught by the per-stage WIP check (second layer)",
+        lambda: post_calc(org_r, "W-S2-NOV", "u-poster", "2026-12-09", "k-w2-retry", idempotency=False), "MFG_WIP_STAGE_RECON_MISMATCH")
+org_r.faults.add("no_stage_recon")
 post_calc(org_r, "W-S2-NOV", "u-poster", "2026-12-09", "k-w2-retry", idempotency=False)
 red("W5 retry without an idempotency record: FG SLE rows", len(org_r.sle), 1)
 red("W5 retry without an idempotency record: FG value", str(org_r.bins[("CUP-1", "W-FG")][1]), "11800.0000")
@@ -611,7 +824,7 @@ red("C1 legacy 186 completion total (Σ material only)", sar(100000 + 9000), sar
 # M6: late labor on the done order (213 routes it to December, stage 2); D4 period variance; settled by the posting
 org.periods["2026-12"] = "open"
 add_calc(org, "C1-S2-DEC", "MO-C1", 2, "2026-12", None, sources=["C1-S2"], variance={"conversion": 12000})
-org.late_effects.append({"mo": "MO-C1", "calc": "C1-S2-DEC", "status": "open", "settlement_ref": None})
+org.late_effects.append({"mo": "MO-C1", "calc": "C1-S2-DEC", "kind": "cost", "status": "open", "settlement_ref": None})
 refused("C1-L variance not approved", lambda: post_calc(org, "C1-S2-DEC", "u-poster", "2027-01-05", "l1"),
         "STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED")
 org.calcs["C1-S2-DEC"]["variance_classified"] = org.calcs["C1-S2-DEC"]["variance_approved"] = True
@@ -660,6 +873,340 @@ check("C2 on_completion: one receipt 100 u / 1,300.00 at completion", (len(org2.
       (1, F(100), "1300.0000"))
 check("C2 both policies end at the same FG value and WIP 0", (org.balance(FG), org.balance(WIP)), (org2.balance(FG), org2.balance(WIP)))
 
+# ================================================================== N1 — owner note 1: WIP reconciled stage by stage after every single posting
+def stage_pair(org, mo_id):
+    sub, eng = stage_subledger(org, mo_id), stage_engine(org, mo_id)
+    return {s: (sar(sub[s]), sar(eng[s])) for s in sorted(sub)}
+
+
+org = scenario_w()
+check("N1 before any posting: stage 1 / stage 2 (subledger, engine) = material only", stage_pair(org, "MO-W"),
+      {1: ("6,200.00", "6,200.00"), 2: ("3,800.00", "3,800.00")})
+post_calc(org, "W-S1-NOV", "u-poster", "2026-12-08", "n1a")
+check("N1 after roll only: stage 1 holds WIP 1,400.00 + transferred-not-yet-received 7,500.00", stage_pair(org, "MO-W"),
+      {1: ("8,900.00", "8,900.00"), 2: ("3,800.00", "3,800.00")})
+check("N1 after roll only: GL WIP = Σ stages", sar(org.balance(WIP)), "12,700.00")
+red("N1 after roll only: transfer taken out at the draw (first draft) vs GL WIP", sar(wip_engine_at_draw(org, "MO-W")), sar(org.balance(WIP)))
+post_calc(org, "W-S2-NOV", "u-poster", "2026-12-08", "n1b")
+check("N1 after forming: stage 1 = ending WIP, stage 2 = 0 (FG received)", stage_pair(org, "MO-W"),
+      {1: ("1,400.00", "1,400.00"), 2: ("0.00", "0.00")})
+org.issue_material("MO-W", 2, 76000, "2026-12-05")
+s1d = spec(1, {"bwip": 100, "completed": 100}, {}, {"labor": "80", "OH": "20"}, conv_pct=80,
+           bwip={"material": ewip_comps(org, "W-S1-NOV", "material"), "conversion": ewip_comps(org, "W-S1-NOV", "conversion")})
+add_calc(org, "W-S1-DEC", "MO-W", 1, "2026-12", s1d, sources=["W-S1-NOV"])
+ti_d, _ = draw(org, "W-S1-DEC", 100, "W-S2-DEC")
+add_calc(org, "W-S2-DEC", "MO-W", 2, "2026-12", spec(2, {"received": 100, "completed": 100}, {"material": "760"},
+                                                      {"labor": "60", "OH": "40"}, ti=ti_d, mat_pct=0), sources=["W-S1-DEC", "W-S2-NOV"])
+post_calc(org, "W-S1-DEC", "u-poster", "2027-01-06", "n1c")
+check("N1 after roll December only", stage_pair(org, "MO-W"), {1: ("1,500.00", "1,500.00"), 2: ("760.00", "760.00")})
+post_calc(org, "W-S2-DEC", "u-poster", "2027-01-06", "n1d")
+check("N1 after forming December: both stages 0", stage_pair(org, "MO-W"), {1: ("0.00", "0.00"), 2: ("0.00", "0.00")})
+org = scenario_c2("on_period_costing")
+check("N1 single-stage order after P1: stage = ending WIP 230.00", stage_pair(org, "MO-C2"), {1: ("230.00", "230.00")})
+org = scenario_w()
+org.faults.add("labor_to_next_stage")
+refused("N1 a WIP line on the wrong stage: the posting is refused", lambda: post_calc(org, "W-S1-NOV", "u-poster", "2026-12-08", "f"),
+        "MFG_WIP_STAGE_RECON_MISMATCH")
+check("N1 refused posting left no trace (entries, state, stage rows)", (len(org.gl), org.calcs["W-S1-NOV"]["state"], len(org.stage_ledger)),
+      (2, "approved", 2))
+org.faults.add("no_stage_recon")
+post_calc(org, "W-S1-NOV", "u-poster", "2026-12-08", "f")
+diff = {s: stage_subledger(org, "MO-W")[s] - stage_engine(org, "MO-W")[s] for s in (1, 2)}
+red("N1 total-only reconciliation hides the wrong stage (total difference vs stage differences)",
+    sar(org.balance(WIP) - sum(stage_engine(org, "MO-W").values())), f"{sar(diff[1])} / {sar(diff[2])}")
+check("N1 the hidden stage differences", (sar(diff[1]), sar(diff[2])), ("-1,700.00", "1,700.00"))
+
+# ================================================================== N2 — owner note 2: a key is bound to its order, operation and user
+org = scenario_w()
+grant_default(org)
+org.grants["u-poster2"] = {"manufacturing.costing.post"}
+p = post_calc(org, "W-S1-NOV", "u-poster", "2026-12-08", "k1")
+check("N2 the key record binds operation, target and actor", (org.idem["k1"]["op"], org.idem["k1"]["target"], org.idem["k1"]["actor"]),
+      ("post", "W-S1-NOV", "u-poster"))
+check("N2 same key, same caller: replay", post_calc(org, "W-S1-NOV", "u-poster", "2026-12-09", "k1") == p, True)
+refused("N2 replay by a member without the key", lambda: post_calc(org, "W-S1-NOV", "u-nobody", "2026-12-09", "k1"), "MFG_COSTING_POST_DENIED")
+refused("N2 replay by another authorized poster", lambda: post_calc(org, "W-S1-NOV", "u-poster2", "2026-12-09", "k1"),
+        "MFG_IDEMPOTENCY_KEY_REUSED")
+refused("N2 same key on another calculation", lambda: post_calc(org, "W-S2-NOV", "u-poster", "2026-12-09", "k1"), "MFG_IDEMPOTENCY_KEY_REUSED")
+refused("N2 a posting key reused for a completion", lambda: complete_mo(org, "MO-W", "u-poster", "2026-12-09", "k1"),
+        "MFG_IDEMPOTENCY_KEY_REUSED")
+org.grants["u-poster"] = {"manufacturing.orders.complete"}
+refused("N2 replay after the grant is revoked", lambda: post_calc(org, "W-S1-NOV", "u-poster", "2026-12-09", "k1"), "MFG_COSTING_POST_DENIED")
+check("N2 refused calls reserved no key, wrote nothing", (sorted(org.idem), len(org.gl), len(org.sle)), (["k1"], 3, 0))
+org_b = scenario_w()
+org_b.org_id = "ORG-B"
+check("N2 the same key text in another organization is its own key", bool(post_calc(org_b, "W-S1-NOV", "u-poster", "2026-12-08", "k1")["entries"]),
+      True)
+org_l = scenario_w()
+post_calc(org_l, "W-S1-NOV", "u-poster", "2026-12-08", "k1", idempotency="legacy")
+red("N2 first draft (key looked up before authority): a member without the key gets the result",
+    "result returned" if post_calc(org_l, "W-S1-NOV", "u-nobody", "2026-12-09", "k1", idempotency="legacy") else "refused",
+    "MFG_COSTING_POST_DENIED")
+
+
+def two_ready_orders():
+    o = Org()
+    grant_default(o)
+    for m in ("MO-A", "MO-B"):
+        new_mo(o, m, [1], "on_period_costing", product=f"FG-{m}")
+        o.issue_material(m, 1, 50000, "2026-11-02")
+        add_calc(o, f"{m}-P1", m, 1, "2026-11", spec(1, {"received": 10, "completed": 10}, {"material": "500"}, {"labor": "50"}))
+        post_calc(o, f"{m}-P1", "u-poster", "2026-12-01", f"post-{m}")
+    return o
+
+
+o = two_ready_orders()
+complete_mo(o, "MO-A", "u-completer", "2026-12-02", "kc")
+refused("N2 completion key of MO-A reused for MO-B", lambda: complete_mo(o, "MO-B", "u-completer", "2026-12-02", "kc"),
+        "MFG_IDEMPOTENCY_KEY_REUSED")
+check("N2 MO-B untouched", o.mos["MO-B"]["status"], "in_progress")
+o = two_ready_orders()
+complete_mo(o, "MO-A", "u-completer", "2026-12-02", "kc", idempotency="legacy")
+wrong = complete_mo(o, "MO-B", "u-completer", "2026-12-02", "kc", idempotency="legacy")
+red("N2 first draft: MO-B's completion silently returns MO-A's result", (wrong["mo"], o.mos["MO-B"]["status"]),
+    ("refused MFG_IDEMPOTENCY_KEY_REUSED", "in_progress"))
+org = Org()
+grant_default(org)
+new_mo(org, "MO-Q", [1], "on_completion", product="FG-Q")
+org.issue_material("MO-Q", 1, 50000, "2026-11-02")
+add_calc(org, "Q-P1", "MO-Q", 1, "2026-11", spec(1, {"received": 10, "completed": 10}, {"material": "500"}, {"labor": "50"}))
+post_calc(org, "Q-P1", "u-poster", "2026-12-01", "q1")
+complete_mo(org, "MO-Q", "u-poster", "2026-12-02", "qc")
+org.grants["u-poster"] = {"manufacturing.orders.complete"}
+refused("N2 completion replay re-checks the explicit costing.post its receipt needed", lambda: complete_mo(org, "MO-Q", "u-poster", "2026-12-03", "qc"),
+        "MFG_COSTING_POST_DENIED")
+
+# ================================================================== N3 — owner note 3: the contract with the M214 control-account guard
+org = scenario_w()
+post_calc(org, "W-S1-NOV", "u-poster", "2026-12-08", "a")
+post_calc(org, "W-S2-NOV", "u-poster", "2026-12-08", "b")
+check("N3 every entry on a control account is registered, 215 ones with a 215 source", sorted({e["source"] for e in org.gl}),
+      ["material_issue", "mfg_fg_receipt", "mfg_stage_posting"])
+check("N3 no 214 pending source left at COMMIT", org.pending, [])
+check("N3 215 WIP identity: GL WIP = Σ stage subledger", sar(org.balance(WIP) - sum(c for *_, c, _ in org.stage_ledger)), "0.00")
+red("N3 214's WIP identity (GL WIP = Σ cost_material) once 215 has posted", sar(recon_214_wip(org)), "0.00")
+check("N3 the 214 identity's gap = what 215 added to and took from WIP", sar(recon_214_wip(org)), "-8,600.00")
+refused("N3 manual entry on the WIP control (any user, also an org admin)",
+        lambda: org.manual_entry("m1", "2026-12-10", [(WIP, 10000), (LAB, -10000)]), "INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY")
+refused("N3 manual entry on the FG warehouse account", lambda: org.manual_entry("m2", "2026-12-10", [(FG, -10000), (ABN, 10000)]),
+        "INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY")
+o = scenario_w()
+o.registry_sources = SOURCES_214
+refused("N3 214 registry CHECK not widened: the posting fails", lambda: post_calc(o, "W-S1-NOV", "u-poster", "2026-12-08", "a"),
+        "CHECK_VIOLATION")
+check("N3 ... and leaves no trace", (len(o.gl), o.calcs["W-S1-NOV"]["state"]), (2, "approved"))
+o = scenario_w()
+o.pending.append(0)        # an SLE of another writer in this transaction, not yet posted by its own poster
+refused("N3 posting inside a transaction that holds another writer's pending SLE", lambda: post_calc(o, "W-S1-NOV", "u-poster", "2026-12-08", "a"),
+        "MFG_POSTING_FOREIGN_PENDING")
+o = scenario_w()
+post_calc(o, "W-S1-NOV", "u-poster", "2026-12-08", "a")
+fg_receipt(o, "MO-W", 2, F(500), 1180000, "2026-12-08", "x", poster="214_p2")
+red("N3 FG receipt through 214's material-issue poster: rounding line", sar(abs(o.balance("ROUNDING"))), "0.00")
+def attempt(fn):
+    try:
+        fn()
+        return "accepted"
+    except Refusal as e:
+        return str(e)
+
+
+o, o1 = Org(), Org()
+o.map = seed77
+red("N3 seed 77: a manual entry on the packing WIP 134500 escapes the 214 guard (single WIP control: refused)",
+    attempt(lambda: o.manual_entry("m3", "2026-12-10", [("134500", 10000), (LAB, -10000)])),
+    attempt(lambda: o1.manual_entry("m3", "2026-12-10", [(WIP, 10000), (LAB, -10000)])))
+o = scenario_w()
+post_calc(o, "W-S1-NOV", "u-poster", "2026-12-08", "a")
+o.map = {ev: {wc: tuple("1345" if a == WIP else a for a in pair) for wc, pair in rows.items()} for ev, rows in o.map.items()}
+refused("N3 WIP control account changed after the first 215 posting", lambda: post_calc(o, "W-S2-NOV", "u-poster", "2026-12-08", "b"),
+        "MFG_WIP_ACCOUNT_CHANGED")
+o.faults |= {"no_wip_pin", "no_stage_recon"}
+post_calc(o, "W-S2-NOV", "u-poster", "2026-12-08", "b")
+red("N3 without the pin: GL on the new WIP account vs the order's WIP", sar(o.balance("1345")), sar(sum(c for *_, c, _ in o.stage_ledger)))
+
+
+# ================================================================== N4 — owner note 4: every path to (and out of) `done` is closed
+COMPLETION_COLS = ("completed_quantity", "total_cost", "unit_cost", "completed_date", "scrap_quantity")
+
+
+def norm_status(s):
+    s = s.strip().lower().replace("-", "_")
+    return "done" if s in ("done", "completed") else s
+
+
+class MoTable:
+    """manufacturing_orders with the 215 guard (design §4.7.1) or the naive guard of the first draft (BEFORE UPDATE OF status, literal
+    'done', ENABLE (skipped in replica), GUC marker)."""
+
+    def __init__(self, design=True):
+        self.design, self.rows, self.markers, self.completions = design, {}, set(), set()
+        self.guc, self.replica, self.xact, self.disabled = None, False, 100, False
+        for i, st in (("MO-1", "in_progress"), ("MO-2", "done"), ("MO-3", "in_progress")):
+            self.rows[i] = {"id": i, "status": st, **{k: None for k in COMPLETION_COLS}}
+        self.completions.add((1, "MO-2"))       # MO-2 was completed by 215 in an earlier transaction
+
+    def guard(self, op, old, new):
+        if self.disabled:
+            return
+        (self._design_guard if self.design else self._naive_guard)(op, old, new)
+
+    def _naive_guard(self, op, old, new):
+        if self.replica or op != "UPDATE" or old["status"] == new["status"]:
+            return
+        if new["status"] == "done" and self.guc != new["id"]:
+            raise Refusal("MFG_DONE_REQUIRES_COMPLETION_215")
+
+    def _design_guard(self, op, old, new):
+        """ENABLE ALWAYS (fires in replica too); INSERT, UPDATE, DELETE and TRUNCATE; status compared normalized; the marker is a row
+        bound to (transaction, order) that only rpc_complete_manufacturing_order_215 writes; a GUC is never read."""
+        if op == "TRUNCATE" or (op == "DELETE" and norm_status(old["status"]) == "done"):
+            raise Refusal("MFG_DONE_ORDER_IMMUTABLE")
+        if op == "DELETE":
+            return
+        if op == "UPDATE" and norm_status(old["status"]) == "done":
+            if norm_status(new["status"]) != "done" or any(new[k] != old[k] for k in COMPLETION_COLS):
+                raise Refusal("MFG_DONE_ORDER_IMMUTABLE")
+            return
+        changes = norm_status(new["status"]) == "done" or any(new.get(k) != (old or {}).get(k) for k in COMPLETION_COLS)
+        if changes and (self.xact, new["id"]) not in self.markers:
+            raise Refusal("MFG_DONE_REQUIRES_COMPLETION_215")
+
+    def commit(self, touched):
+        """design only: the deferred constraint check — a row done at COMMIT and changed in this transaction needs this transaction's
+        completion row (catches a BEFORE trigger that rewrote the status after the guard ran)."""
+        if self.design and not self.disabled:
+            for i in touched:
+                r = self.rows.get(i)
+                if r and norm_status(r["status"]) == "done" and (self.xact, i) not in self.completions:
+                    raise Refusal("MFG_DONE_REQUIRES_COMPLETION_215")
+
+    def write(self, op, mo_id=None, later_rewrite=None, **new):
+        snap = copy.deepcopy(self.rows)
+        try:
+            if op == "TRUNCATE":
+                self.guard(op, None, None)
+                self.rows = {}
+                return "allowed"
+            old = self.rows.get(mo_id)
+            if op == "DELETE":
+                self.guard(op, old, None)
+                del self.rows[mo_id]
+                return "allowed"
+            row = {**(old or {"id": mo_id, **{k: None for k in COMPLETION_COLS}}), **new}
+            self.guard(op, old, row)
+            if later_rewrite:
+                row["status"] = later_rewrite          # a BEFORE trigger that fires after the guard
+            self.rows[mo_id] = row
+            self.commit([mo_id])
+            return "allowed"
+        except Refusal as e:
+            self.rows = snap
+            return str(e)
+
+
+def path_results(design):
+    def fresh(**kw):
+        t = MoTable(design)
+        for k, v in kw.items():
+            setattr(t, k, v)
+        return t
+    out = {}
+    out["direct UPDATE status='done' (table owner)"] = fresh().write("UPDATE", "MO-1", status="done")
+    out["rpc_transition_mo_status(...,'done') (grant revoked in 195, body still there)"] = fresh().write("UPDATE", "MO-1", status="done")
+    out["work-order trigger writes 'COMPLETED'"] = fresh().write("UPDATE", "MO-1", status="COMPLETED")
+    out["legacy create_mo_with_reservation INSERT status 'completed'"] = fresh().write("INSERT", "MO-9", status="completed")
+    out["leaving done: done -> in_progress"] = fresh().write("UPDATE", "MO-2", status="in_progress")
+    out["leaving done: done -> cancelled"] = fresh().write("UPDATE", "MO-2", status="cancelled")
+    out["completion columns on an open order (total_cost)"] = fresh().write("UPDATE", "MO-1", total_cost=999)
+    out["completion columns on a done order"] = fresh().write("UPDATE", "MO-2", total_cost=999)
+    out["forged GUC marker (set_config) then UPDATE done"] = fresh(guc="MO-1").write("UPDATE", "MO-1", status="done")
+    t = fresh()
+    t.markers.add((t.xact, "MO-3"))
+    out["the 215 marker of MO-3 used for MO-1 in the same transaction"] = t.write("UPDATE", "MO-1", status="done")
+    t = fresh()
+    t.markers.add((t.xact - 1, "MO-1"))
+    out["a marker left by an earlier transaction"] = t.write("UPDATE", "MO-1", status="done")
+    out["session_replication_role = replica"] = fresh(replica=True).write("UPDATE", "MO-1", status="done")
+    out["DELETE of a done order"] = fresh().write("DELETE", "MO-2")
+    out["TRUNCATE manufacturing_orders"] = fresh().write("TRUNCATE")
+    out["a later BEFORE trigger rewrites the status to 'done'"] = fresh().write("UPDATE", "MO-1", later_rewrite="done", status="on_hold")
+    return out
+
+
+design, naive = path_results(True), path_results(False)
+for path, got in design.items():
+    check(f"N4 {path}", got if got == "allowed" else got.split(":")[0],
+          "MFG_DONE_ORDER_IMMUTABLE" if any(w in path for w in ("leaving", "done order", "DELETE", "TRUNCATE")) else "MFG_DONE_REQUIRES_COMPLETION_215")
+red("N4 paths the first draft's guard lets through", sum(v == "allowed" for v in naive.values()), sum(v == "allowed" for v in design.values()))
+check("N4 the first draft's open paths (of 15)", sum(v == "allowed" for v in naive.values()), 11)
+t = MoTable(True)
+t.markers.add((t.xact, "MO-1"))
+t.completions.add((t.xact, "MO-1"))
+check("N4 the 215 completion itself (row marker + completion row of this transaction)",
+      t.write("UPDATE", "MO-1", status="done", completed_quantity=600, total_cost=1416000), "allowed")
+t.markers.discard((t.xact, "MO-1"))
+t.xact += 1
+check("N4 ... and the done row is frozen afterwards", t.write("UPDATE", "MO-1", total_cost=1), "MFG_DONE_ORDER_IMMUTABLE")
+t = MoTable(True)
+t.disabled = True          # ALTER TABLE ... DISABLE TRIGGER by the table owner: not preventable inside the database
+t.write("UPDATE", "MO-1", status="done")
+check("N4 residual (owner disables the trigger): readiness lists done without a completion row",
+      sorted(i for i, r in t.rows.items() if norm_status(r["status"]) == "done" and not any(m == i for _, m in t.completions)), ["MO-1"])
+
+# ================================================================== N5 — owner note 5: late QUANTITIES on done orders kept apart (s4 = cost only)
+def scenario_c1_done():
+    o = Org()
+    grant_default(o)
+    new_mo(o, "MO-C1", [1, 2], "on_completion", product="FG-C1")
+    o.issue_material("MO-C1", 1, 100000, "2026-11-02")
+    o.issue_material("MO-C1", 2, 9000, "2026-11-10", credit=PK)
+    a = spec(1, {"received": 100, "completed": 90, "spoiled": 10}, {"material": "1000"}, {"labor": "200", "OH": "100"}, normal_rate=F(8, 90))
+    add_calc(o, "C1-S1", "MO-C1", 1, "2026-11", a)
+    ti1, _ = draw(o, "C1-S1", 90, "C1-S2")
+    add_calc(o, "C1-S2", "MO-C1", 2, "2026-11", spec(2, {"received": 90, "completed": 90}, {"material": "90"}, {"labor": "160", "OH": "96"},
+                                                     ti=ti1), sources=["C1-S1"])
+    post_calc(o, "C1-S1", "u-poster", "2026-11-30", "a")
+    post_calc(o, "C1-S2", "u-poster", "2026-11-30", "b")
+    complete_mo(o, "MO-C1", "u-poster", "2026-11-30", "c")
+    return o
+
+
+def late_calc(o, cid, cents, effects, late_units=0):
+    add_calc(o, cid, "MO-C1", 2, "2026-12", None, sources=["C1-S2"], variance={"conversion": cents})
+    o.calcs[cid].update(variance_classified=True, variance_approved=True, late_units=late_units,
+                        spec={"groups": {"conversion": {"added": {"labor": str(D(cents) / 100)}}}})
+    for kind, entry in effects:
+        o.late_effects.append({"mo": "MO-C1", "calc": cid, "kind": kind, "entry": entry, "status": "open", "settlement_ref": None})
+
+
+o = scenario_c1_done()
+late_calc(o, "Q-DEC", 6500, [("quantity", "stage_move +5 u")], late_units=5)
+n = len(o.gl)
+refused("N5 a late stage move (+5 u) on a done order", lambda: post_calc(o, "Q-DEC", "u-poster", "2027-01-05", "q"), "MFG_LATE_QUANTITY_ON_DONE_ORDER")
+check("N5 nothing written; the quantity effect stays open", (len(o.gl), o.late_effects[0]["status"], o.calcs["Q-DEC"]["state"]), (n, "open", "approved"))
+check("N5 readiness reports it apart from cost effects", late_effects_readiness(o), ["MFG_LATE_QUANTITY_ON_DONE_ORDER_OPEN"])
+o.faults.add("quantity_as_variance")
+post_calc(o, "Q-DEC", "u-poster", "2027-01-05", "q")
+red("N5 a quantity settled as a cost variance: units that vanish from the order (produced 95, FG 90)",
+    95 - int(o.mos["MO-C1"]["received_qty"]), 0)
+o = scenario_c1_done()
+late_calc(o, "X-DEC", 12000, [("cost", "labor 2 h"), ("quantity", "count +3 u")])
+refused("N5 late labor and a late quantity in the same stage and period", lambda: post_calc(o, "X-DEC", "u-poster", "2027-01-05", "x"),
+        "MFG_LATE_QUANTITY_ON_DONE_ORDER")
+check("N5 ... both stay open (one calculation per stage and period)", [e["status"] for e in o.late_effects], ["open", "open"])
+check("N5 ... readiness lists both kinds", late_effects_readiness(o), ["MFG_CLOSED_ORDER_EFFECTS_OPEN", "MFG_LATE_QUANTITY_ON_DONE_ORDER_OPEN"])
+o = scenario_c1_done()
+add_calc(o, "U-DEC", "MO-C1", 2, "2026-12", spec(2, {"received": 5, "completed": 5}, {"material": "65"}, {}), sources=["C1-S2"])
+refused("N5 a calculation with units on a done order, no effect row", lambda: post_calc(o, "U-DEC", "u-poster", "2027-01-05", "u"),
+        "MFG_LATE_QUANTITY_ON_DONE_ORDER")
+o = scenario_c1_done()
+late_calc(o, "L-DEC", 12000, [("cost", "labor 2 h")])
+post_calc(o, "L-DEC", "u-poster", "2027-01-05", "l")
+check("N5 cost only (s4 as approved): settled as a period variance; FG and WIP unchanged",
+      (o.late_effects[0]["status"], sar(o.balance(VAR)), sar(o.balance(FG)), o.balance(WIP), late_effects_readiness(o)),
+      ("settled", "120.00", "1,620.00", 0, []))
+
 # ================================================================== P — properties
 rng = random.Random(215)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
 bad = 0
@@ -692,7 +1239,7 @@ for i in range(500):
     post_calc(o, "R1", "u-poster", "2026-12-01", "x1")
     post_calc(o, "R2", "u-poster", "2026-12-01", "x2")
     ins = (mat + lab + oh + l2 + o2) * 100
-    if o.balance(FG) + o.balance(WIP) + o.balance(ABN) != ins or o.balance(WIP) != wip_engine(o, "R"):
+    if o.balance(FG) + o.balance(WIP) + o.balance(ABN) != ins or o.balance(WIP) != sum(stage_engine(o, "R").values()):
         viol += 1
     if sum(r["incremental"] for r in o.stage_costs) != ins:
         viol += 1
@@ -700,5 +1247,6 @@ for i in range(500):
         dbl += 1
 check("P2 500 random two-stage orders: FG + WIP + abnormal = inputs; GL WIP = engine WIP; incremental Σ = inputs", viol, 0)
 check("P2 the cumulative sum double counts in every one of them", dbl > 450, True)
+check("P2 the per-stage WIP check ran at the end of every posting and completion", COMMIT_CHECKS > 1000, True)
 
 print(f"ALL PASS ({CHECKS} checks)")
