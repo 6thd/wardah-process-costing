@@ -661,7 +661,7 @@ check("C2 on_completion: one receipt 100 u / 1,300.00 at completion", (len(org2.
 check("C2 both policies end at the same FG value and WIP 0", (org.balance(FG), org.balance(WIP)), (org2.balance(FG), org2.balance(WIP)))
 
 # ================================================================== P — properties
-rng = random.Random(215)
+rng = random.Random(215)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
 bad = 0
 for _ in range(10000):
     before = D(rng.randrange(0, 10 ** 9)) / 10000
