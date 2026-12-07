@@ -93,19 +93,22 @@ jobs:
         run: |
           set -Eeuo pipefail
           LIB=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+          # Under libfaketime the second of two pending backend timers fires at once: a lock wait was cancelled by
+          # lock_timeout right after deadlock_timeout (1 s). The shifted server therefore runs with deadlock_timeout
+          # above lock_timeout (20 s in the scripts), so only one timer is pending; an actual deadlock still fails the
+          # script through lock_timeout. The probe below proves a 20 s lock_timeout waits out a 4 s holder.
           at() { # $1 target instant (UTC): restart the server with its clock shifted to it
             pg_ctl -D "$PGDATA" -m fast -w stop > /dev/null
             local off; off=$(( $(date -u -d "$1" +%s) - $(date -u +%s) ))
             LD_PRELOAD=$LIB FAKETIME="$( [ "$off" -ge 0 ] && echo "+$off" || echo "$off" )" \
-              pg_ctl -D "$PGDATA" -o "-p $PGPORT -k $PGHOST -c listen_addresses=''" -l /tmp/pg.log -w start > /dev/null
+              pg_ctl -D "$PGDATA" -o "-p $PGPORT -k $PGHOST -c listen_addresses='' -c deadlock_timeout=60s" -l /tmp/pg.log -w start > /dev/null
             local seen; seen=$(psql -X -At -d postgres -c "SELECT abs(extract(epoch FROM now() - '$1'::timestamptz))::int")
             [ "$seen" -lt 120 ] || { echo "server clock not shifted to $1 (off by ${seen}s)"; exit 1; }
-            # The shifted clock must not disturb waits and timeouts: a 20 s lock_timeout waits out a 4 s holder.
             psql -X -q -d postgres -c 'CREATE TABLE IF NOT EXISTS clk_probe (i int)'
             psql -X -q -d postgres -c 'BEGIN' -c 'LOCK clk_probe' -c 'SELECT pg_sleep(4)' -c 'COMMIT' > /dev/null &
             sleep 1
             local t0=$SECONDS
-            psql -X -q -d postgres -c "SET lock_timeout = '20s'" -c 'BEGIN' -c 'LOCK clk_probe' -c 'COMMIT' \
+            psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "SET lock_timeout = '20s'" -c 'BEGIN' -c 'LOCK clk_probe' -c 'COMMIT' \
               || { echo "lock wait broken under the shifted clock"; exit 1; }
             wait
             echo "lock wait under the shifted clock: $((SECONDS - t0))s"
