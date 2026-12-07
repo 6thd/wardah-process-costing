@@ -1,0 +1,216 @@
+name: Manufacturing Completion 215 Acceptance
+
+# Migration 215 (#230; design docs/db/MANUFACTURING_COMPLETION_215_DESIGN.md finally approved at 58f8a33): posting of
+# approved 209 calculations, the per-(order, stage) WIP subledger, the FG receipt with the triple match, the completion
+# RPC, the closed done paths, stage_costs incremental and closed to clients, FG receipt rules/pins, FG warehouse,
+# readiness and the WIP section of the p2 reconciliation. Owner authorization of 2026-12-07: acceptance, concurrency,
+# regression, RED/GREEN, calculator parity and real COMMIT tests on PostgreSQL 17. Financial activation gates (M214
+# cutover, t10-b, q9) are not bypassed: posting requires an organization in p2, which no organization reaches in 214/215.
+# RED on 214 (acceptance refused), GREEN after 215; re-apply refused; post-215 fingerprints; the earlier suites stay
+# green (with the documented exception of runbook §7). Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/215_manufacturing_completion.sql'
+      - 'scripts/ci/fresh-db/acceptance_215_*'
+      - 'docs/db/manufacturing-completion-215/**'
+      - 'docs/db/MANUFACTURING_COMPLETION_215_*'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/manufacturing-completion-215-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Manufacturing completion (215)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Reference calculator (215) and parity with the SQL acceptance
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -I docs/db/manufacturing-completion-215/reference_215.py | tee /tmp/ref.out
+          tail -n 1 /tmp/ref.out | grep -q '^ALL PASS'
+          python3 -I scripts/ci/fresh-db/acceptance_215_parity.py | tee /tmp/parity.out
+          tail -n 1 /tmp/parity.out | grep -q '^PARITY215_OK'
+
+      - name: Resolve Baseline pair and the chain before 215
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 215)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          test "$(sed -n '/^214_material_issue_gl_posting.sql$/,$p' /tmp/chain_order_full.txt | head -n 2 | tr '\n' ' ')" \
+            = '214_material_issue_gl_posting.sql 215_manufacturing_completion.sql '
+          sed '/^215_manufacturing_completion.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre215_order.txt
+
+      - name: Build fresh database through 214
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_214
+          psql -v ON_ERROR_STOP=1 -d wardah_214 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_214 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_214 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_214.txt PGDATABASE=wardah_214 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre215_order.txt
+
+      - name: RED on 214 (every 215 acceptance refused before 215)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_214 red_214
+          for f in acceptance_215_completion.sql acceptance_215_fg_receipt_match.sql; do
+            if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d red_214 -f "$f" ) > "/tmp/red_$f.out" 2>&1; then
+              echo "$f unexpectedly passed before 215"; exit 1
+            fi
+            grep -q 'MC215_NOT_APPLIED' "/tmp/red_$f.out"
+          done
+
+      - name: Apply 215 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_214 wardah_215
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d wardah_215 -f sql/migrations/215_manufacturing_completion.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_215 \
+               -f sql/migrations/215_manufacturing_completion.sql > /tmp/reapply.out 2>&1; then
+            echo "re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M215_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Post-215 body fingerprints (runbook §4)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_215 -c 'SET search_path TO pg_catalog' \
+            -f scripts/ci/fresh-db/acceptance_215_fingerprints.sql > /tmp/fp_got.txt
+          diff -u scripts/ci/fresh-db/acceptance_215_fingerprints.expected /tmp/fp_got.txt
+          # exactly one pre-215 body changes: the WIP section of the p2 reconciliation
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_214 -c 'SET search_path TO pg_catalog' \
+            -f scripts/ci/fresh-db/acceptance_215_fingerprints.sql > /tmp/fp_214.txt
+          test "$(diff /tmp/fp_214.txt /tmp/fp_got.txt | grep '^<' | cut -d' ' -f2)" = 'wardah_internal.inventory_gl_recon_p2_214(uuid,date)'
+
+      - name: Run Migration 215 acceptance (GREEN) — W1–W7, N1–N5, A, R, M, D, readiness
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_215 acc_215
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_215 -f acceptance_215_completion.sql ) 2>&1 | tee /tmp/acc215.out
+          grep -q 'MC215 COMPLETION: ALL PASS' /tmp/acc215.out
+
+      - name: FG receipt triple match — SQL-T1..T5, U1..U3, U2b with fault injection and RED (both policies)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_215 acc_215_tu
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_215_tu -f acceptance_215_fg_receipt_match.sql ) 2>&1 | tee /tmp/acc215tu.out
+          grep -q 'MC215 FG RECEIPT MATCH: ALL PASS' /tmp/acc215tu.out
+
+      - name: Real sessions and real COMMIT — K1–K3r, C1–C4
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_215 bash scripts/ci/fresh-db/acceptance_215_sessions.sh | tee /tmp/sess215.out
+          tail -n 1 /tmp/sess215.out | grep -qx 'MFG_COMPLETION_215_SESSIONS_OK'
+
+      - name: Existing suites unchanged by 215 (accounting, RBAC, stock, manufacturing, 214)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_144_base_uom_guard.sql \
+                   acceptance_145_uom_stock_write_guard.sql \
+                   acceptance_146_trusted_product_insert_guard.sql \
+                   acceptance_146_uom_master_data_hardening.sql \
+                   acceptance_147_atomic_uom_purchase_order.sql \
+                   acceptance_148_uom_partial_receipts.sql \
+                   acceptance_166_current_permission_contract.sql \
+                   acceptance_167_current_allocation_contract.sql \
+                   acceptance_168_current_tenant_cancel_contract.sql \
+                   acceptance_170_tenant_isolation_and_permission_hardening.sql \
+                   acceptance_171_ai_usage_daily.sql \
+                   acceptance_172_has_permission_exact_key_match.sql \
+                   acceptance_173_has_permission_active_role_check.sql \
+                   acceptance_174_sensitive_permission_class.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_178_journal_rbac.sql \
+                   acceptance_180_legacy_journal_approval_retirement.sql \
+                   acceptance_183_financial_report_read_rbac.sql \
+                   acceptance_184_gl_posting_integrity.sql \
+                   acceptance_185_stock_write_surface_closure.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_210_accounting_period_rbac.sql \
+                   acceptance_212_org_local_date.sql \
+                   acceptance_212_review_guards.sql \
+                   acceptance_212_public_date_defaults.sql \
+                   acceptance_213_late_costing_period.sql \
+                   acceptance_213_review3.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_reference_uom.sql \
+                   acceptance_definer_guard_contract.sql \
+                   acceptance_214_material_issue_gl_posting.sql \
+                   acceptance_214_new_accounts.sql \
+                   acceptance_214_postable_accounts.sql \
+                   acceptance_214_cutover_report.sql \
+                   acceptance_214_rounding_close_review.sql \
+                   acceptance_214_backflush_gl.sql; do
+            createdb -T wardah_215 "reg_${f%.sql}"
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+            dropdb "reg_${f%.sql}"
+          done
+          for c in 206:PRODUCTION_RECORDING_206_CONCURRENCY_OK 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK \
+                   211:MATERIAL_ISSUE_LOCAL_WIP_211_CONCURRENCY_OK 212:ORG_LOCAL_DATE_212_CONCURRENCY_OK; do
+            n=${c%%:*}; createdb -T wardah_215 "conc_$n"
+            PGDATABASE="conc_$n" bash "scripts/ci/fresh-db/acceptance_${n}_concurrency.sh" | tail -1 | grep -q "${c#*:}"
+            echo "PASS acceptance_${n}_concurrency.sh"
+            dropdb "conc_$n"
+          done
+          PGDATABASE=wardah_215 bash scripts/ci/fresh-db/acceptance_214_concurrency.sh | tail -n 1 | grep -qx 'ISSUE_GL_POSTING_214_CONCURRENCY_OK'
+          echo "PASS acceptance_214_concurrency.sh"
+          PGDATABASE=wardah_215 bash scripts/ci/fresh-db/acceptance_214_sessions.sh | tail -n 1 | grep -qx 'ISSUE_GL_POSTING_214_SESSIONS_OK'
+          echo "PASS acceptance_214_sessions.sh"
+
+      - name: Suites with the documented exception under 215 (runbook §7)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_215 bash scripts/ci/fresh-db/acceptance_215_regression_exceptions.sh | tee /tmp/exc215.out
+          tail -n 1 /tmp/exc215.out | grep -qx 'MFG_COMPLETION_215_REGRESSION_EXCEPTIONS_OK'

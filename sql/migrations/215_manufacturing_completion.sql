@@ -714,6 +714,11 @@ DECLARE
   v_res jsonb;
   v_id uuid;
 BEGIN
+  -- The writer holds the inventory GL gate itself (re-entrant: the calling RPC took it first), so the 214 cutover report
+  -- counts it as a converted writer (inventory_gl_unconverted_writers_214).
+  IF wardah_internal.inventory_gl_gate_take_214(p_org) IS DISTINCT FROM 'p2' THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_POSTING_REQUIRES_INVENTORY_CUTOVER';
+  END IF;
   v_res := public.wardah_apply_stock_incoming_value_214(p_org, p_product, p_warehouse, p_units, p_value,
              'Manufacturing FG Receipt 215', p_doc, p_number, p_date, NULL::uuid);
   IF NOT COALESCE((v_res->>'applied')::boolean, false) THEN
@@ -1644,10 +1649,13 @@ BEGIN
 END
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_done_commit_check_215() FROM PUBLIC, anon, authenticated, service_role;
+-- Queued only for a row that becomes done (the check re-reads the row at commit, so this is the same rule without an
+-- event for every other order update; an ordinary update leaves no pending event that would block a later ALTER TABLE).
 CREATE CONSTRAINT TRIGGER zz_manufacturing_orders_done_commit_215
   AFTER INSERT OR UPDATE ON public.manufacturing_orders
   DEFERRABLE INITIALLY DEFERRED
-  FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_done_commit_check_215();
+  FOR EACH ROW WHEN (public.normalize_mo_status(NEW.status) IS NOT DISTINCT FROM 'done')
+  EXECUTE FUNCTION wardah_internal.mfg_done_commit_check_215();
 ALTER TABLE public.manufacturing_orders ENABLE ALWAYS TRIGGER zz_manufacturing_orders_done_commit_215;
 
 -- A 209 calculation reaches `posted` only with its 215 posting row written in the same transaction.
@@ -2352,6 +2360,10 @@ BEGIN
      OR has_table_privilege('authenticated', 'public.stage_costs', 'UPDATE')
      OR has_table_privilege('authenticated', 'public.stage_costs', 'DELETE') THEN
     RAISE EXCEPTION 'M215_POSTFLIGHT_STAGE_COSTS_WRITABLE';
+  END IF;
+  -- the 214 cutover report counts every 215 stock writer as converted (it holds the gate itself)
+  IF EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_unconverted_writers_214() w WHERE w ~ '_215\(') THEN
+    RAISE EXCEPTION 'M215_POSTFLIGHT_UNCONVERTED_WRITER';
   END IF;
   -- keys
   IF (SELECT count(*) FROM permissions WHERE permission_key IN ('manufacturing.costing.post', 'manufacturing.orders.complete')) <> 2 THEN

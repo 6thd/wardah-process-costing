@@ -338,6 +338,15 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   `docs/db/late-costing-period-213/reference_213.py`. **المراجعة الثالثة (§9 من الـrunbook):** كل كمية تمر بـ213 منتهية
 (`MFG_QUANTITY_NOT_FINITE` على 206/209 والتسويات)، والنص الأبيض وحده مرفوض بتطبيع Unicode واحد (`mfg_text_norm_213`)، ومفتاح مرجع واحد
 `mfg_move_ref_key_213` للفهرس الفريد وفحص التكرار وإعادة الفحص عند الاعتماد (RED على `14b23b9e`). **قبل 214:** قرار OPEN-212-3 (شرط المالك).
+- `sql/migrations/215_manufacturing_completion.sql` +
+  `docs/db/MANUFACTURING_COMPLETION_215_RUNBOOK.md` +
+  `.github/workflows/manufacturing-completion-215-acceptance.yml` — **Migration 215 (في المستودع فقط على فرع Draft PR #353، غير مدموجة
+  وغير مطبّقة؛ بعد 214 بالترتيب فقط)**: إكمال محاسبة التصنيع #230 بتصميم معتمد نهائيًا عند `58f8a33`
+  (`docs/db/MANUFACTURING_COMPLETION_215_DESIGN.md`). ترحيل حسابات 209 المعتمدة (`manufacturing.costing.post` بمنح صريح فقط)، دفتر WIP لكل
+  (أمر، مرحلة)، استلام التام بمطابقة ثلاثية (المعتمد من الحسابات المصدرية = المستند = حركة SLE واحدة)، و`done` فقط عبر
+  `rpc_complete_manufacturing_order_215` (حراس صف وTRUNCATE وفحص مؤجل، كلها ENABLE ALWAYS)، و`stage_costs` تزايدي ومغلق للعملاء. الترحيل
+  يُرفض قبل قطع 214؛ بوابات ت10-ب وق9 قائمة. **اختيارات التنفيذ (منها قيد `stage_costs` الفريد المستبدل بفهرس جزئي و`upsert_stage_cost_core`
+  القديمة) في §3 من الـrunbook، والبصمات في §4، والاستثناء الموثق (حارسا done في حزمة 206) في §7.**
 
 ## Baseline
 
