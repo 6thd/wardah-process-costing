@@ -7,7 +7,7 @@ name: Test Clock Windows (209, 212)
 #   212 org-local date: the DST ordering case set the later receipt to "adjustment time - 20 minutes". time arithmetic
 #     wraps at midnight, so every run between 00:00 and 00:20 America/New_York failed "Y-late sorts first by time".
 # This workflow runs a real PostgreSQL 17 whose clock is shifted with libfaketime (the database server only) and proves,
-# inside those windows, RED with the scripts of 27c32c0d (main before the fix) and GREEN with the fixed scripts, plus a
+# inside those windows, RED with the scripts of 27c32c0c57fc5f2a7736e76fd2f249c39e6efbaf (main before the fix) and GREEN with the fixed scripts, plus a
 # midday control and the 209 month-rollover wait. Test-only: no migration or product SQL is changed.
 # Nothing here touches a hosted environment.
 
@@ -37,11 +37,11 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Scripts before the fix (RED reference, 27c32c0d)
+      - name: Scripts before the fix (RED reference, main before the fix)
         shell: bash
         run: |
           set -Eeuo pipefail
-          git worktree add --detach /tmp/red 27c32c0d
+          git worktree add --detach /tmp/red 27c32c0c57fc5f2a7736e76fd2f249c39e6efbaf
           for f in acceptance_209_concurrency.sh acceptance_212_org_local_date.sql; do
             if cmp -s "/tmp/red/scripts/ci/fresh-db/$f" "scripts/ci/fresh-db/$f"; then echo "$f is unchanged"; exit 1; fi
           done
