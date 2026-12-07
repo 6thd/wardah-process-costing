@@ -187,8 +187,50 @@ PASS R2 on_completion: general unit identity alone (output judged by value, zero
 PASS R2 on_completion: ... order not done, nothing received for the 100 u: ('in_progress', Fraction(0, 1))
 RED  R2 on_completion: first draft completes with 100 u and loses the other 100: rejected=('done', Fraction(100, 1), 100) design=('in_progress', None, 0)
 PASS R3 the owner's example: last-stage completed units = FG receipt units: (Fraction(500, 1), Fraction(500, 1))
+PASS T on_period_costing: GREEN approved 100 = document 100 = stock row 100 (same org, item, warehouse, reference): (Fraction(100, 1), Fraction(100, 1), Fraction(100, 1), True)
+PASS T on_period_costing: the owner's case: 100 produced, document 100, stock row 99 at the full value: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_period_costing: the owner's case: 100 produced, document 100, stock row 99 at the full value: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row 101 for a document of 100: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_period_costing: stock row 101 for a document of 100: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: document and journal without a stock row: refused MFG_FG_RECEIPT_SLE_MISSING
+PASS T on_period_costing: document and journal without a stock row: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row in another warehouse: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row in another warehouse: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row for another item: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row for another item: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row of another organization: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row of another organization: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row with another reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row with another reference: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: the stock row of another order's receipt reused: refused MFG_FG_RECEIPT_SLE_REUSED
+PASS T on_period_costing: the stock row of another order's receipt reused: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'approved'}, 1, {'MO-A': 'in_progress', 'MO-B': 'in_progress'})
+PASS T on_period_costing: a stock row carrying another receipt's reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: a stock row carrying another receipt's reference: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'approved'}, 1, {'MO-A': 'in_progress', 'MO-B': 'in_progress'})
+PASS T on_period_costing: without the check every money identity still holds (GL FG = bin value = 100.00): ('100.00', '100.0000')
+RED  T on_period_costing: without the check the stock holds 99 units at the value of 100 (1.0101 a unit instead of 1.00): rejected=99 design=100
+PASS T on_completion: GREEN approved 100 = document 100 = stock row 100 (same org, item, warehouse, reference): (Fraction(100, 1), Fraction(100, 1), Fraction(100, 1), True)
+PASS T on_completion: the owner's case: 100 produced, document 100, stock row 99 at the full value: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_completion: the owner's case: 100 produced, document 100, stock row 99 at the full value: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row 101 for a document of 100: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_completion: stock row 101 for a document of 100: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: document and journal without a stock row: refused MFG_FG_RECEIPT_SLE_MISSING
+PASS T on_completion: document and journal without a stock row: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row in another warehouse: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row in another warehouse: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row for another item: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row for another item: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row of another organization: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row of another organization: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row with another reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row with another reference: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: the stock row of another order's receipt reused: refused MFG_FG_RECEIPT_SLE_REUSED
+PASS T on_completion: the stock row of another order's receipt reused: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'posted'}, 2, {'MO-A': 'done', 'MO-B': 'in_progress'})
+PASS T on_completion: a stock row carrying another receipt's reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: a stock row carrying another receipt's reference: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'posted'}, 2, {'MO-A': 'done', 'MO-B': 'in_progress'})
+PASS T on_completion: without the check every money identity still holds (GL FG = bin value = 100.00): ('100.00', '100.0000')
+RED  T on_completion: without the check the stock holds 99 units at the value of 100 (1.0101 a unit instead of 1.00): rejected=99 design=100
 PASS P1 receipt of a halala value into a 4-dp bin: gl_amount = value exactly (10,000 random bins), so no rounding line: 0
 PASS P2 500 random two-stage orders: FG + WIP + abnormal = inputs; GL WIP = engine WIP; incremental Σ = inputs: 0
 PASS P2 the cumulative sum double counts in every one of them: True
 PASS P2 the per-stage WIP check ran at the end of every posting and completion: True
-ALL PASS (193 checks)
+ALL PASS (235 checks)

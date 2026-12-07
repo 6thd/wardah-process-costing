@@ -136,6 +136,7 @@ class Org:
         self.wip_pin = None               # the WIP control account of the first 215 posting (never changes afterwards)
         self.registry_sources = SOURCES_214 | SOURCES_215   # inventory_gl_system_entries_214.source CHECK after 215 widens it
         self.pending = []                 # inventory_gl_pending_214 rows of the current transaction (sle ids)
+        self.fg_docs = []                 # mfg_fg_receipts_215: one document per receipt, linked to exactly one SLE row (review 3)
         self.faults = set()               # fault injection for RED cases
         self.org_id = "ORG-A"
 
@@ -200,8 +201,8 @@ class Org:
         b[0] += qty
         b[1] = before + D(value_cents) / 100
         gl_amount = int((r2(b[1]) - r2(before)) * 100)
-        self.sle.append({"product": product, "wh": wh, "qty": qty, "svd": (D(value_cents) / 100).quantize(D("0.0001")), "gl_amount": gl_amount, "date": date,
-                         "voucher": voucher})
+        self.sle.append({"org": self.org_id, "product": product, "wh": wh, "qty": qty, "svd": (D(value_cents) / 100).quantize(D("0.0001")),
+                         "gl_amount": gl_amount, "date": date, "voucher": voucher})
         self.pending.append(len(self.sle) - 1)      # 214 trigger: a pending 'sle' row the transaction must post before COMMIT
         return gl_amount
 
@@ -441,13 +442,59 @@ def post_calc(org, cid, actor, today, key, payload=None, idempotency=True):
     return atomic(org, write)
 
 
+RECEIPT_FAULTS = {"sle_short": F(-1), "sle_over": F(1)}     # review 3 fault injection: the SLE quantity differs from the document
+
+
+def _write_receipt_sle(org, mo, doc, cents, today):
+    """the 214 incoming writer for one receipt document; the faults model a writer that went wrong (RED/GREEN of review 3)."""
+    if "sle_missing" in org.faults:
+        return None, cents                     # the document and its journal exist, no stock row
+    if "sle_reuse" in org.faults and org.fg_docs:
+        return org.fg_docs[-1]["sle"], cents   # links the stock row of an earlier receipt
+    qty = doc["units"] + sum(d for f, d in RECEIPT_FAULTS.items() if f in org.faults)
+    wh = "W-OTHER" if "sle_wrong_wh" in org.faults else doc["wh"]
+    product = "OTHER-ITEM" if "sle_wrong_product" in org.faults else doc["product"]
+    ref = "RCPT-OTHER" if "sle_wrong_ref" in org.faults else doc["id"]
+    if "sle_dup_ref" in org.faults and org.fg_docs:
+        ref = org.fg_docs[-1]["id"]            # the reference of an earlier receipt document
+    gl_amount = org.receive(product, wh, qty, cents, today, ref)
+    if "sle_wrong_org" in org.faults:
+        org.sle[-1]["org"] = "ORG-X"
+    return len(org.sle) - 1, gl_amount
+
+
+def receipt_triple_check(org, doc):
+    """review 3 (§4.3.1): approved production units = receipt document units = units of the ONE SLE row linked to it; the row belongs to
+    the same organization, item, warehouse and carries the document as its reference; no SLE row serves two documents. Runs in the
+    receipt's own transaction, before COMMIT, independently of the money (a 99-unit row with the full value passes every money check)."""
+    if "no_triple_check" in org.faults:
+        return
+    if doc["units"] != doc["approved_units"]:
+        raise Refusal(f"MFG_FG_RECEIPT_QTY_MISMATCH: approved {doc['approved_units']} document {doc['units']}")
+    if doc["sle"] is None:
+        raise Refusal("MFG_FG_RECEIPT_SLE_MISSING")
+    if any(d is not doc and d["sle"] == doc["sle"] for d in org.fg_docs):
+        raise Refusal("MFG_FG_RECEIPT_SLE_REUSED")
+    row = org.sle[doc["sle"]]
+    want = {"org": org.org_id, "product": doc["product"], "wh": doc["wh"], "voucher": doc["id"]}
+    bad = [k for k, v in want.items() if row[k] != v]
+    if bad:
+        raise Refusal(f"MFG_FG_RECEIPT_SLE_MISMATCH: {','.join(bad)}")
+    if row["qty"] != doc["units"]:
+        raise Refusal(f"MFG_FG_RECEIPT_QTY_MISMATCH: document {doc['units']} stock {row['qty']}")
+
+
 def fg_receipt(org, mo_id, stage, units, cents, today, key, poster="215"):
     """§4.3, §4.14: the 214 incoming writer (its trigger fills gl_amount and queues a pending 'sle' row), then the 215 poster consumes
     that row: Dr the warehouse account by gl_amount, Cr WIP by the cents, registered as 'mfg_fg_receipt'. poster='214_p2' is the RED:
     214's material-issue poster builds its lines from pending SLE and cost_material deltas only, so the WIP credit is missing and its
-    rounding line takes the whole receipt."""
+    rounding line takes the whole receipt. Review 3: one document per receipt, its SLE row checked three ways (receipt_triple_check)."""
     mo = org.mos[mo_id]
-    gl_amount = org.receive(mo["product"], mo["wh"], units, cents, today, key)
+    doc = {"id": f"RCPT-{len(org.fg_docs) + 1}", "org": org.org_id, "mo": mo_id, "product": mo["product"], "wh": mo["wh"],
+           "units": units, "approved_units": units, "cents": cents, "key": key}
+    doc["sle"], gl_amount = _write_receipt_sle(org, mo, doc, cents, today)
+    org.fg_docs.append(doc)
+    receipt_triple_check(org, doc)
     if poster == "214_p2":
         je = org.post(key, today, [(FG, gl_amount), ("ROUNDING", -gl_amount)], source="material_issue")
     else:
@@ -460,7 +507,7 @@ def fg_receipt(org, mo_id, stage, units, cents, today, key, poster="215"):
     mo["received_qty"] += units
     mo["received_cents"] += cents
     mo["receipts"].append((key, units, cents))
-    return {"entry": je, "units": units, "cents": cents, "gl_amount": gl_amount}
+    return {"entry": je, "units": units, "cents": cents, "gl_amount": gl_amount, "doc": doc["id"]}
 
 
 def latest_posted(org, mo_id):
@@ -600,21 +647,44 @@ def _ewip_units_remain(org, c):
     return c["res"]["units"]["ewip"] > 0
 
 
+def _stage_values_zero(org, mo_id):
+    """review 2, value: every stage holds 0.00 in the engine's view."""
+    for s, cents in stage_engine(org, mo_id).items():
+        if cents != 0:
+            raise Refusal(f"MFG_COMPLETE_WIP_VALUE_REMAINS: stage {s} {sar(cents)}")
+
+
+def _fg_units_identity(org, mo_id):
+    """review 2, units: Σ completed units of the last stage's posted calculations = Σ units received (independent of money)."""
+    mo = org.mos[mo_id]
+    made = sum(c["res"]["layer"]["units"] for c in org.calcs.values()
+               if c["mo"] == mo_id and c["stage"] == mo["stages"][-1] and c["state"] == "posted" and c["res"])
+    if made != mo["received_qty"]:
+        raise Refusal(f"MFG_COMPLETE_FG_UNITS_MISMATCH: completed {made} received {mo['received_qty']}")
+
+
+def _fg_docs_stock_identity(org, mo_id):
+    """review 3 (§4.3.1, aggregate): Σ receipt document units = received_qty = Σ qty of the SLE rows linked to them."""
+    received = org.mos[mo_id]["received_qty"]
+    docs = [d for d in org.fg_docs if d["mo"] == mo_id]
+    units = sum(d["units"] for d in docs)
+    stock = sum(org.sle[d["sle"]]["qty"] for d in docs if d["sle"] is not None)
+    if units != received or stock != received:
+        raise Refusal(f"MFG_COMPLETE_FG_UNITS_MISMATCH: documents {units} stock {stock} received {received}")
+
+
 def _completion_identities(org, mo_id):
-    """review 2: after the receipt, before `done`. Value and quantity are checked apart, stage by stage:
+    """review 2 and 3: after the receipt, before `done`. Value and quantity are checked apart, stage by stage:
     value  - every stage holds 0.00 in the engine's view (material issued after the last calculation, ending WIP value, output not
              taken, output awaiting receipt);
-    units  - Σ completed units of the last stage's posted calculations = Σ units of the FG receipts (independent of money)."""
-    mo = org.mos[mo_id]
+    units  - Σ completed units of the last stage's posted calculations = Σ units of the FG receipts (independent of money);
+    stock  - those receipt documents = the SLE rows linked to them (review 3)."""
     if "legacy_wip_gate" not in org.faults:
-        for s, cents in stage_engine(org, mo_id).items():
-            if cents != 0:
-                raise Refusal(f"MFG_COMPLETE_WIP_VALUE_REMAINS: stage {s} {sar(cents)}")
+        _stage_values_zero(org, mo_id)
     if "no_fg_unit_identity" not in org.faults:
-        made = sum(c["res"]["layer"]["units"] for c in org.calcs.values()
-                   if c["mo"] == mo_id and c["stage"] == mo["stages"][-1] and c["state"] == "posted" and c["res"])
-        if made != mo["received_qty"]:
-            raise Refusal(f"MFG_COMPLETE_FG_UNITS_MISMATCH: completed {made} received {mo['received_qty']}")
+        _fg_units_identity(org, mo_id)
+    if "no_triple_check" not in org.faults:
+        _fg_docs_stock_identity(org, mo_id)
 
 
 def late_effects_readiness(org):
@@ -1327,6 +1397,79 @@ post_calc(o, "W-S1-NOV", "u-poster", "2026-12-08", "a")
 post_calc(o, "W-S2-NOV", "u-poster", "2026-12-08", "b")
 check("R3 the owner's example: last-stage completed units = FG receipt units", (o.calcs["W-S2-NOV"]["res"]["layer"]["units"], o.mos["MO-W"]["received_qty"]),
       (F(500), F(500)))
+
+# ================================================================== T — review 3: production = receipt document = linked SLE (quantity, three ways)
+def t_order(o, mo, policy, units=100, cents=10000):
+    new_mo(o, mo, [1], policy, product=f"FG-{mo}")
+    o.issue_material(mo, 1, cents, "2026-11-02")
+    add_calc(o, f"{mo}-P1", mo, 1, "2026-11", spec(1, {"received": units, "completed": units}, {"material": str(D(cents) / 100)}, {}))
+
+
+def t_state(o):
+    return (len(o.gl), len(o.sle), len(o.fg_docs), {k: (v[0], str(v[1])) for k, v in o.bins.items()},
+            {c["id"]: c["state"] for c in o.calcs.values()}, len(o.stage_costs), {m: v["status"] for m, v in o.mos.items()})
+
+
+def t_receive(o, mo, policy, key):
+    """the step that writes the receipt: the posting (on_period_costing) or the completion (on_completion)"""
+    if policy == "on_period_costing":
+        return post_calc(o, f"{mo}-P1", "u-poster", "2026-12-01", key)
+    return complete_mo(o, mo, "u-poster", "2026-12-01", key)
+
+
+FAULTS = (("sle_short", "the owner's case: 100 produced, document 100, stock row 99 at the full value", "MFG_FG_RECEIPT_QTY_MISMATCH"),
+          ("sle_over", "stock row 101 for a document of 100", "MFG_FG_RECEIPT_QTY_MISMATCH"),
+          ("sle_missing", "document and journal without a stock row", "MFG_FG_RECEIPT_SLE_MISSING"),
+          ("sle_wrong_wh", "stock row in another warehouse", "MFG_FG_RECEIPT_SLE_MISMATCH"),
+          ("sle_wrong_product", "stock row for another item", "MFG_FG_RECEIPT_SLE_MISMATCH"),
+          ("sle_wrong_org", "stock row of another organization", "MFG_FG_RECEIPT_SLE_MISMATCH"),
+          ("sle_wrong_ref", "stock row with another reference", "MFG_FG_RECEIPT_SLE_MISMATCH"))
+for pol in POLICIES:
+    o = Org()
+    grant_default(o)
+    t_order(o, "MO-T", pol)
+    if pol == "on_completion":
+        post_calc(o, "MO-T-P1", "u-poster", "2026-12-01", "p")
+    t_receive(o, "MO-T", pol, "ok")
+    d = o.fg_docs[0]
+    check(f"T {pol}: GREEN approved 100 = document 100 = stock row 100 (same org, item, warehouse, reference)",
+          (d["approved_units"], d["units"], o.sle[d["sle"]]["qty"], o.sle[d["sle"]]["voucher"] == d["id"]), (F(100), F(100), F(100), True))
+    for fault, label, code in FAULTS:
+        o = Org()
+        grant_default(o)
+        t_order(o, "MO-T", pol)
+        if pol == "on_completion":
+            post_calc(o, "MO-T-P1", "u-poster", "2026-12-01", "p")
+        before = t_state(o)
+        o.faults.add(fault)
+        refused(f"T {pol}: {label}", lambda: t_receive(o, "MO-T", pol, "k"), code)
+        check(f"T {pol}: {label}: full rollback (entries, SLE, documents, bins, states, stage_costs, order)", t_state(o), before)
+    for fault, label in (("sle_reuse", "the stock row of another order's receipt reused"),
+                         ("sle_dup_ref", "a stock row carrying another receipt's reference")):
+        o = Org()
+        grant_default(o)
+        t_order(o, "MO-A", pol)
+        t_order(o, "MO-B", pol)
+        if pol == "on_completion":
+            post_calc(o, "MO-A-P1", "u-poster", "2026-12-01", "pa")
+            post_calc(o, "MO-B-P1", "u-poster", "2026-12-01", "pb")
+        t_receive(o, "MO-A", pol, "ka")
+        before = t_state(o)
+        o.faults.add(fault)
+        refused(f"T {pol}: {label}", lambda: t_receive(o, "MO-B", pol, "kb"),
+                "MFG_FG_RECEIPT_SLE_REUSED" if fault == "sle_reuse" else "MFG_FG_RECEIPT_SLE_MISMATCH")
+        check(f"T {pol}: {label}: full rollback", t_state(o), before)
+    bad = Org()
+    grant_default(bad)
+    t_order(bad, "MO-T", pol)
+    if pol == "on_completion":
+        post_calc(bad, "MO-T-P1", "u-poster", "2026-12-01", "p")
+    bad.faults |= {"sle_short", "no_triple_check"}
+    t_receive(bad, "MO-T", pol, "k")
+    check(f"T {pol}: without the check every money identity still holds (GL FG = bin value = 100.00)",
+          (sar(bad.balance(FG)), str(bad.bins[("FG-MO-T", "W-FG")][1])), ("100.00", "100.0000"))
+    red(f"T {pol}: without the check the stock holds 99 units at the value of 100 (1.0101 a unit instead of 1.00)",
+        bad.bins[("FG-MO-T", "W-FG")][0], F(100))
 
 # ================================================================== P — properties
 rng = random.Random(215)  # nosec B311 - seeded, reproducible test data; not used for any security purpose
