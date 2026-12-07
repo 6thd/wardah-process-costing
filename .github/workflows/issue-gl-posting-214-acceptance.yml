@@ -267,13 +267,32 @@ jobs:
             cat /tmp/red_cr.out; echo "cutover review checks unexpectedly passed on 4ac37173"; exit 1
           fi
           cat /tmp/red_cr.out
-          grep -qx 'CUTOVER214_REVIEW_FAIL (3 checks)' /tmp/red_cr.out
+          # 6 = D1, W1, W2 of that review, plus D3 / D2 per-row / D4 of the review of 3a5a57ef (no per-row check there).
+          grep -qx 'CUTOVER214_REVIEW_FAIL (6 checks)' /tmp/red_cr.out
           grep -E '^FAIL D1 .*explained_by_old_writer\|100\.0001' /tmp/red_cr.out
           grep -E '^PASS D2 ' /tmp/red_cr.out
           grep -E '^FAIL W1 .*not listed' /tmp/red_cr.out
           grep -E '^FAIL W2 ' /tmp/red_cr.out
 
-      - name: Owner review of 4ac37173 — GREEN
+      - name: Owner review of 3a5a57ef — RED (forged issue difference -1.0001 taken for rounding)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 3a5a57ef79515eacd8c026c6ea3a5f38a094fc33
+          git show 3a5a57ef79515eacd8c026c6ea3a5f38a094fc33:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_3a5a57ef.sql
+          if PG213=wardah_213 MIG214=/tmp/214_at_3a5a57ef.sql \
+               bash scripts/ci/fresh-db/acceptance_214_cutover_review.sh > /tmp/red_cr2.out 2>&1; then
+            cat /tmp/red_cr2.out; echo "cutover review checks unexpectedly passed on 3a5a57ef"; exit 1
+          fi
+          cat /tmp/red_cr2.out
+          grep -qx 'CUTOVER214_REVIEW_FAIL (3 checks)' /tmp/red_cr2.out
+          grep -E '^FAIL D3 .*explained_by_old_writer\|99\.0000\|99\.0000\|0\.0001' /tmp/red_cr2.out
+          grep -E '^PASS D1 ' /tmp/red_cr2.out
+          grep -E '^PASS D2 real ' /tmp/red_cr2.out
+          grep -E '^PASS W1 ' /tmp/red_cr2.out
+          grep -E '^PASS W2 ' /tmp/red_cr2.out
+
+      - name: Owner reviews of 4ac37173 and 3a5a57ef — GREEN
         shell: bash
         run: |
           set -Eeuo pipefail

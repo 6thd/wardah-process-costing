@@ -2201,9 +2201,10 @@ REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_recon_p2_214(uuid,date) FROM
 --                        classification at the cutover itself, ت8-ب). Historical document rounding is not separated
 --                        from it here: the documents (receipts, adjustments, deliveries) are posted by the writers of
 --                        ت10-ب, which also bring the cutover's writing body.
---     Bins whose value differs from Σ svd: the replay of the old writer (ت8-ج) is the stock_value it wrote on the bin's
---     last row (the old writers set bin and row from the same value); reproduced within 0.0001 per row = explained,
---     else CUTOVER_BIN_DRIFT_UNEXPLAINED. WIP per (order, stage, period) log (ت8-ط): cost_material against the net of
+--     Bins whose value differs from Σ svd (ت8-ج): the old writer's arithmetic is replayed over the bin's rows
+--     (inventory_gl_bin_replay_214), never reading a stored stock_value; explained only when the replay equals the bin
+--     and the last row, every row's recorded difference is the one the arithmetic produces, and the drift stays within
+--     0.0001 per row; else CUTOVER_BIN_DRIFT_UNEXPLAINED. WIP per (order, stage, period) log (ت8-ط): cost_material against the net of
 --     its 207 movements; any difference CUTOVER_WIP_UNEXPLAINED even when the totals agree. Warehouse sources (s1):
 --     CUTOVER_WAREHOUSE_ACCOUNT_SOURCES_DIVERGE. The date (ت8-أ): the first day of an open period, every earlier period
 --     closed. The writers gate (s2): every function that writes stock rows without taking the gate
@@ -2255,16 +2256,24 @@ WHERE s.org_id = p_org AND (NOT p_has_cutover OR s.entry_seq IS NULL OR s.entry_
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_cutover_rows_214(uuid,boolean,bigint) FROM PUBLIC, anon, authenticated, service_role;
 
--- ت8-ج (owner review of 4ac37173, P1): the old writer's arithmetic replayed over the bin's recorded rows, in entry order
--- (rows without entry_seq first, by posting_datetime and id, as in 212). Weighted Average, as the pre-214 writers:
---   outgoing (actual_qty < 0): cogs = qty x value / quantity before the row (0 when the quantity is not positive);
---                              value = round(greatest(value - cogs, 0), 4)
---   any other row (receipt, return, remap, value-only):  value = round(value + stock_value_difference, 4)
--- The replay never reads a row's or the bin's stock_value, so a stored value the arithmetic does not produce is not
--- "proven". A product not on Weighted Average returns NULL (FIFO/LIFO, OPEN-ت-1: never proven here).
+-- ت8-ج (owner review of 4ac37173, P1; review of 3a5a57ef): the old writer's arithmetic replayed over the bin's recorded
+-- rows, in entry order (rows without entry_seq first, by posting_datetime and id, as in 212). Weighted Average, as the
+-- pre-214 writers (wardah_apply_stock_outgoing / _incoming, rpc_cancel_stock_adjustment):
+--   outgoing (actual_qty < 0): rate = value / quantity before the row (0 when the quantity is not positive);
+--                              cogs = qty x rate; the row's stock_value_difference MUST be round(-cogs, 4) (the writer
+--                              stored -cogs in a numeric(20,4) column); value = round(greatest(value - cogs, 0), 4)
+--   cancellation reversal ('Stock Adjustment Reversal'): the writer restored the bin to the state before the adjustment
+--                              (value and quantity before the first row of that voucher on the bin); its difference
+--                              MUST be the negated difference of a cancelled original row of the same voucher
+--   any other row (receipt, return, remap, value-only): value = round(value + stock_value_difference, 4)
+-- Every row whose recorded difference the arithmetic does not produce is listed in svd_mismatches (sle_id, recorded,
+-- replay): one such row leaves the bin unexplained even when its final value, the bin and the last row agree (a
+-- forged -1.0001 against an exact -1.0000). The replay never reads a row's or the bin's stock_value, so a stored value
+-- the arithmetic does not produce is not "proven". A product not on Weighted Average returns a NULL value (FIFO/LIFO,
+-- OPEN-ت-1: never proven here).
 CREATE FUNCTION wardah_internal.inventory_gl_bin_replay_214(p_org uuid, p_warehouse uuid, p_product uuid,
   p_has_cutover boolean, p_cutover_seq bigint)
-RETURNS numeric
+RETURNS TABLE (replay_value numeric, outgoing_rows integer, svd_mismatches jsonb)
 LANGUAGE plpgsql
 STABLE
 SET search_path = ''
@@ -2272,29 +2281,62 @@ AS $fn$
 DECLARE
   v_q numeric := 0;
   v_v numeric := 0;
+  v_rate numeric;
   v_cogs numeric;
+  v_expect numeric;
+  v_out integer := 0;
+  v_bad jsonb := '[]'::jsonb;
+  v_before jsonb := '{}'::jsonb;  -- voucher_id -> [quantity, value] before the voucher's first row on this bin
   v_r record;
 BEGIN
   IF COALESCE((SELECT p.valuation_method FROM public.products p WHERE p.id = p_product), 'Weighted Average')
        <> 'Weighted Average' THEN
-    RETURN NULL;
+    RETURN QUERY SELECT NULL::numeric, NULL::integer, NULL::jsonb;
+    RETURN;
   END IF;
   FOR v_r IN
-    SELECT COALESCE(s.actual_qty, 0) AS qty, COALESCE(s.stock_value_difference, 0) AS svd
+    SELECT s.id, s.voucher_type, s.voucher_id, COALESCE(s.actual_qty, 0) AS qty,
+           COALESCE(s.stock_value_difference, 0) AS svd
     FROM public.stock_ledger_entries s
     WHERE s.org_id = p_org AND s.warehouse_id = p_warehouse AND s.product_id = p_product
       AND (NOT p_has_cutover OR s.entry_seq IS NULL OR s.entry_seq <= p_cutover_seq)
     ORDER BY s.entry_seq IS NOT NULL, s.entry_seq, s.posting_datetime, s.id
   LOOP
-    IF v_r.qty < 0 THEN
-      v_cogs := CASE WHEN v_q > 0 THEN (-v_r.qty) * v_v / v_q ELSE 0 END;
+    IF v_r.voucher_id IS NOT NULL AND v_r.voucher_type = 'Stock Adjustment'
+       AND NOT v_before ? v_r.voucher_id::text THEN
+      v_before := v_before || jsonb_build_object(v_r.voucher_id::text, jsonb_build_array(v_q, v_v));
+    END IF;
+    IF v_r.voucher_type = 'Stock Adjustment Reversal' THEN
+      IF v_r.voucher_id IS NULL OR NOT v_before ? v_r.voucher_id::text
+         OR NOT EXISTS (SELECT 1 FROM public.stock_ledger_entries o
+                        WHERE o.org_id = p_org AND o.warehouse_id = p_warehouse AND o.product_id = p_product
+                          AND o.voucher_type = 'Stock Adjustment' AND o.voucher_id = v_r.voucher_id
+                          AND o.is_cancelled IS TRUE
+                          AND COALESCE(o.actual_qty, 0) = -v_r.qty
+                          AND COALESCE(o.stock_value_difference, 0) = -v_r.svd) THEN
+        v_bad := v_bad || jsonb_build_object('sle_id', v_r.id, 'recorded', v_r.svd, 'replay', NULL);
+        v_v := round(v_v + v_r.svd, 4);
+        v_q := v_q + v_r.qty;
+      ELSE
+        v_q := (v_before -> v_r.voucher_id::text ->> 0)::numeric;
+        v_v := (v_before -> v_r.voucher_id::text ->> 1)::numeric;
+      END IF;
+    ELSIF v_r.qty < 0 THEN
+      v_out := v_out + 1;
+      v_rate := CASE WHEN v_q > 0 THEN v_v / v_q ELSE 0 END;
+      v_cogs := (-v_r.qty) * v_rate;
+      v_expect := round(-v_cogs, 4);
+      IF v_r.svd <> v_expect THEN
+        v_bad := v_bad || jsonb_build_object('sle_id', v_r.id, 'recorded', v_r.svd, 'replay', v_expect);
+      END IF;
       v_v := round(GREATEST(v_v - v_cogs, 0), 4);
+      v_q := v_q + v_r.qty;
     ELSE
       v_v := round(v_v + v_r.svd, 4);
+      v_q := v_q + v_r.qty;
     END IF;
-    v_q := v_q + v_r.qty;
   END LOOP;
-  RETURN v_v;
+  RETURN QUERY SELECT v_v, v_out, v_bad;
 END
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_bin_replay_214(uuid,uuid,uuid,boolean,bigint) FROM PUBLIC, anon, authenticated, service_role;
@@ -2426,25 +2468,30 @@ BEGIN
 
   -- ت8-ج: each drifting bin, with the replay of the old writer's arithmetic (inventory_gl_bin_replay_214; owner review
   -- of 4ac37173, P1: never the last row's stored stock_value). Explained only when the replay, the bin and the last row
-  -- agree and the drift stays within 0.0001 per row; otherwise CUTOVER_BIN_DRIFT_UNEXPLAINED.
+  -- agree, every row's recorded difference is the one the arithmetic produces (review of 3a5a57ef: a forged -1.0001
+  -- against an exact -1.0000 is not rounding) and the drift stays within 0.0001 per row; otherwise
+  -- CUTOVER_BIN_DRIFT_UNEXPLAINED.
   WITH hrows AS MATERIALIZED (SELECT * FROM wardah_internal.inventory_gl_cutover_rows_214(p_org, v_cut.org_id IS NOT NULL, v_cut.cutover_seq))
   SELECT COALESCE(jsonb_agg(jsonb_build_object('bin_id', d.id, 'warehouse_id', d.warehouse_id, 'product_id', d.product_id,
            'stock_value', d.v, 'sum_svd', d.s, 'drift', d.v - d.s, 'rows', d.n, 'replay', d.replay,
-           'last_row_stock_value', d.last_sv,
+           'last_row_stock_value', d.last_sv, 'outgoing_rows', d.out_n, 'outgoing_svd_mismatches', d.bad,
            'status', CASE WHEN d.replay = d.v AND d.last_sv = d.v AND abs(d.v - d.s) <= 0.0001 * d.n
+                               AND jsonb_array_length(d.bad) = 0
                             THEN 'explained_by_old_writer'
                           ELSE 'CUTOVER_BIN_DRIFT_UNEXPLAINED' END) ORDER BY d.id), '[]'::jsonb)
   INTO v_bins
   FROM (SELECT b.id, b.warehouse_id, b.product_id, COALESCE(b.stock_value, 0) AS v,
                COALESCE((SELECT sum(r.svd) FROM hrows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id), 0) AS s,
                (SELECT count(*) FROM hrows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id) AS n,
-               wardah_internal.inventory_gl_bin_replay_214(p_org, b.warehouse_id, b.product_id,
-                 v_cut.org_id IS NOT NULL, v_cut.cutover_seq) AS replay,
+               rp.replay_value AS replay, rp.outgoing_rows AS out_n, rp.svd_mismatches AS bad,
                (SELECT s.stock_value FROM public.stock_ledger_entries s
                 WHERE s.org_id = p_org AND s.warehouse_id = b.warehouse_id AND s.product_id = b.product_id
                   AND (v_cut.org_id IS NULL OR s.entry_seq IS NULL OR s.entry_seq <= v_cut.cutover_seq)
                 ORDER BY s.entry_seq IS NOT NULL DESC, s.entry_seq DESC, s.posting_datetime DESC, s.id DESC LIMIT 1) AS last_sv
-        FROM public.bins b WHERE b.org_id = p_org) d
+        FROM public.bins b
+        CROSS JOIN LATERAL wardah_internal.inventory_gl_bin_replay_214(p_org, b.warehouse_id, b.product_id,
+                 v_cut.org_id IS NOT NULL, v_cut.cutover_seq) rp
+        WHERE b.org_id = p_org) d
   WHERE d.v <> d.s;
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_bins) b WHERE b->>'status' = 'CUTOVER_BIN_DRIFT_UNEXPLAINED') THEN
     v_blocking := v_blocking || 'CUTOVER_BIN_DRIFT_UNEXPLAINED'::text;
