@@ -202,7 +202,7 @@ jobs:
             dropdb green_x
           done
 
-      - name: Codex review on 7faf6fc1 — RED (concurrent remap on stale state; return over a pre-214 partial return)
+      - name: Codex review on 7faf6fc1 — RED (concurrent remap on stale state; return over a pre-214 partial return; same-day order)
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -215,11 +215,29 @@ jobs:
             cat /tmp/red_codex.out; echo "Codex review checks unexpectedly passed on 7faf6fc1"; exit 1
           fi
           cat /tmp/red_codex.out
-          grep -qx 'CODEX214_REVIEW_FAIL (5 checks)' /tmp/red_codex.out
+          grep -qx 'CODEX214_REVIEW_FAIL (7 checks)' /tmp/red_codex.out
           grep -E '^FAIL K1 .*events=2' /tmp/red_codex.out
           grep -E '^FAIL K2 .*events=2' /tmp/red_codex.out
           grep -E '^FAIL K3a .*INVALID_STOCK_IN_VALUE' /tmp/red_codex.out
           dropdb red_7faf
+
+      - name: Codex review on c44b0309 — RED (movement on the remap's own day ordered by created_at)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin c44b03099ed7e5665c9883b1183cec223f6a4cbb
+          git show c44b03099ed7e5665c9883b1183cec223f6a4cbb:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_c44b0309.sql
+          createdb -T wardah_213 red_c44b
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_c44b -f /tmp/214_at_c44b0309.sql
+          if PGDATABASE=red_c44b PG213=wardah_213 MIG214=/tmp/214_at_c44b0309.sql \
+               bash scripts/ci/fresh-db/acceptance_214_codex_review.sh > /tmp/red_codex2.out 2>&1; then
+            cat /tmp/red_codex2.out; echo "Codex review checks unexpectedly passed on c44b0309"; exit 1
+          fi
+          cat /tmp/red_codex2.out
+          grep -qx 'CODEX214_REVIEW_FAIL (2 checks)' /tmp/red_codex2.out
+          grep -E '^FAIL K4 .*-10\.0000\|10\.0000' /tmp/red_codex2.out
+          grep -E '^FAIL K5 .*-10\.0000\|10\.0000' /tmp/red_codex2.out
+          dropdb red_c44b
 
       - name: Codex review — GREEN
         shell: bash

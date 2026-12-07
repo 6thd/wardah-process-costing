@@ -275,6 +275,10 @@ CREATE TABLE wardah_internal.warehouse_account_events_214 (
   idempotency_key text NOT NULL,
   actor uuid,
   reason text NOT NULL,
+  -- Codex review of c44b0309: the movement-sequence boundary. A stock-ledger row dated the event's own day is posted
+  -- under the new account iff its entry_seq is above this value (taken from the 212 entry_seq sequence under the
+  -- remap's locks, as its last step); created_at (now() = transaction start) does not order the two.
+  boundary_seq bigint NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (org_id, idempotency_key)
 );
@@ -1949,6 +1953,11 @@ BEGIN
     END IF;
   ELSE
     -- s3: before the cutover the event is recorded with both accounts and audited; no SLE row and no entry.
+    -- Codex review of c44b0309: the same lock order as p2 (products, then the warehouse), so a movement of a product
+    -- of this warehouse is ordered either before the boundary (it committed first) or after it (it waited).
+    SELECT COALESCE(array_agg(b.id ORDER BY b.id), '{}'::uuid[]), COALESCE(array_agg(DISTINCT b.product_id), '{}'::uuid[])
+    INTO v_bins, v_products FROM public.bins b WHERE b.org_id = p_org_id AND b.warehouse_id = p_warehouse_id;
+    PERFORM public.wardah_lock_products_for_stock_write(p_org_id, v_products);
     PERFORM 1 FROM public.warehouses w WHERE w.id = p_warehouse_id FOR UPDATE;
     -- Codex review of 7faf6fc1: the account, the last remap and the last movement were read before this lock; a
     -- concurrent remap (or movement) of the same warehouse that committed meanwhile changes them. Re-read under the lock
@@ -1958,6 +1967,11 @@ BEGIN
        OR (SELECT max(s.posting_date) FROM public.stock_ledger_entries s
            WHERE s.org_id = p_org_id AND s.warehouse_id = p_warehouse_id
              AND s.voucher_type IS DISTINCT FROM 'Warehouse Account Remap') IS DISTINCT FROM v_move THEN
+      RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'INVENTORY_REMAP_CONCURRENT_CHANGE';
+    END IF;
+    SELECT COALESCE(array_agg(b.id ORDER BY b.id), '{}'::uuid[]) INTO v_bins2
+    FROM public.bins b WHERE b.org_id = p_org_id AND b.warehouse_id = p_warehouse_id;
+    IF v_bins2 IS DISTINCT FROM v_bins THEN
       RAISE EXCEPTION USING ERRCODE = '40001', MESSAGE = 'INVENTORY_REMAP_CONCURRENT_CHANGE';
     END IF;
     INSERT INTO wardah_internal.inventory_gl_txn_markers_214(kind, org_id) VALUES ('remap', p_org_id) ON CONFLICT DO NOTHING;
@@ -1975,9 +1989,9 @@ BEGIN
   WHERE xact = pg_catalog.pg_current_xact_id() AND kind IN ('remap', 'gate') AND org_id = p_org_id;
 
   INSERT INTO wardah_internal.warehouse_account_events_214 (id, org_id, warehouse_id, event_date, old_account_id,
-    new_account_id, reclass_entry_id, posted, idempotency_key, actor, reason)
+    new_account_id, reclass_entry_id, posted, idempotency_key, actor, reason, boundary_seq)
   VALUES (v_id, p_org_id, p_warehouse_id, p_event_date, v_old, p_new_account_id, v_entry, v_mode = 'p2', v_key,
-    auth.uid(), v_reason);
+    auth.uid(), v_reason, nextval('wardah_internal.sle_entry_seq_212'));
   INSERT INTO public.audit_logs(org_id, user_id, action, entity_type, entity_id, old_data, new_data, metadata)
   VALUES (p_org_id, auth.uid(), 'inventory.warehouse_account.remap', 'warehouse', p_warehouse_id::text,
           jsonb_build_object('inventory_account_id', v_old),
@@ -2277,10 +2291,13 @@ BEGIN
   SELECT s.id, s.warehouse_id, s.product_id, COALESCE(s.stock_value_difference, 0),
          s.voucher_type IN ('Material Consumption', 'Material Return'),
          COALESCE(s.gl_account_id,
-           -- an event dated the row's own day is in force for the row only if recorded before it
+           -- an event dated the row's own day is in force for the row only if the row is above its movement-sequence
+           -- boundary (Codex review of c44b0309: not created_at, which is the transaction start); a row without
+           -- entry_seq predates 212 and so every remap
            (SELECT e.new_account_id FROM wardah_internal.warehouse_account_events_214 e
             WHERE e.warehouse_id = s.warehouse_id
-              AND (e.event_date < s.posting_date OR (e.event_date = s.posting_date AND e.created_at < s.created_at))
+              AND (e.event_date < s.posting_date
+                   OR (e.event_date = s.posting_date AND s.entry_seq IS NOT NULL AND s.entry_seq > e.boundary_seq))
             ORDER BY e.event_date DESC, e.event_seq DESC LIMIT 1),
            (SELECT e.old_account_id FROM wardah_internal.warehouse_account_events_214 e
             WHERE e.warehouse_id = s.warehouse_id ORDER BY e.event_date, e.event_seq LIMIT 1),

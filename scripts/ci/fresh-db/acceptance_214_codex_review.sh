@@ -10,6 +10,13 @@
 #      (0.0617 - 0.061725 = -0.000025) was refused INVALID_STOCK_IN_VALUE. Now the return's value is rounded to 4 places:
 #      0.0000; the completing return takes 0.0617; every post-214 return movement value equals its SLE svd; history
 #      untouched.
+#   Codex review of c44b0309 (P2): which account was in force for a movement dated the remap's own day was decided by
+#   created_at (now() = transaction start), so the cutover report attributed such a movement to the old account.
+#   K4 one transaction: remap WB 1320 -> 1399 today, then a receipt into WB today (equal created_at).
+#   K5 real sessions: session 1 starts its transaction first, session 2 remaps WB -> 1399 and commits, then session 1
+#      receives into WB today (earlier created_at, inserted after the remap).
+#   In both the receipt is in force under 1399, where its bin is: remap_transfer on 1399 and 1320 is 0. Now the event
+#   records a movement-sequence boundary (boundary_seq) and the report compares entry_seq with it.
 # Usage: PGDATABASE=<db through 214> PG213=<db through 213> [MIG214=<214 file to apply for K3>] bash acceptance_214_codex_review.sh
 #   Prints PASS/FAIL per check and CODEX214_REVIEW_OK at the end; exits 1 if any check failed (CI expects that on 7faf6fc1).
 set -Eeuo pipefail
@@ -111,6 +118,52 @@ if [ "$(psql -X -At -d "$DB" -c "SELECT count(*) = 2 AND bool_and(m.value = s.st
   ok "K3c every post-214 return movement value equals its SLE svd; the pre-214 return (0.061725) is untouched"
 else
   ko "K3c post-214 return movement values vs svd, or history changed"
+fi
+dropdb "$DB"
+
+# K4 / K5: a movement on the remap's own day (Codex review of c44b0309).
+A1320C=1320; A1399C=1399
+transfer() { # $1 db: "<remap_transfer 1320>|<remap_transfer 1399>" from the cutover report (mode none)
+  psql -X -At -d "$1" -c "WITH r AS (SELECT wardah_internal.inventory_gl_cutover_report_core_214('$G', NULL) AS j)
+    SELECT string_agg(COALESCE((SELECT a->'items'->>'remap_transfer' FROM jsonb_array_elements(r.j->'accounts') a WHERE a->>'code' = c), 'none'), '|' ORDER BY c)
+    FROM r, unnest(ARRAY['$A1320C', '$A1399C']) c"
+}
+receipt_sql() { # $1 reference
+  printf "RESET ROLE;\nSELECT public.wardah_apply_stock_incoming('%s', '52140214-0000-0000-0000-0000000002f2', '%s', 10, 1, 'Opening Stock', gen_random_uuid(), '%s', NULL::date, NULL::uuid) \\\\g /dev/null\n" "$G" "$WB" "$1"
+}
+fixtures() { # $1 label, $2 db
+  dropdb --if-exists "$2" >/dev/null 2>&1; createdb -T "$SRC" "$2"
+  ( cd "$HERE" && psql -X -q -v ON_ERROR_STOP=1 -d "$2" --single-transaction -f acceptance_214_fixtures.sql ) > "$OUT/$1.fx" 2>&1 \
+    || { cat "$OUT/$1.fx"; echo "CODEX214_FIXTURE_FAILED"; exit 1; }
+}
+DB="${SRC}_cx4"; fixtures K4 "$DB"
+{ member "$U5" k4
+  printf "SELECT public.rpc_remap_warehouse_inventory_account_214('%s', '%s', '%s', (now() AT TIME ZONE 'Asia/Riyadh')::date, 'codex review', 'k4') \\\\g /dev/null\n" "$G" "$WB" "$A1399"
+  receipt_sql K4-RCPT; printf "COMMIT;\n"; } | psql -X -q -At -v ON_ERROR_STOP=1 -d "$DB" > "$OUT/K4.s" 2>&1 || { cat "$OUT/K4.s"; echo CODEX214_K4_FAILED; exit 1; }
+t=$(transfer "$DB")
+if [ "$t" = "0|0" ] || [ "$t" = "0.0000|0.0000" ] || [ "$t" = "0|0.0000" ] || [ "$t" = "0.0000|0" ]; then
+  ok "K4 remap then receipt in one transaction, same day: the receipt is in force under 1399 (remap_transfer 1320|1399 = $t)"
+else
+  ko "K4 receipt after the remap in its own transaction attributed to the old account (remap_transfer 1320|1399 = $t)"
+fi
+dropdb "$DB"
+
+DB="${SRC}_cx5"; fixtures K5 "$DB"
+{ printf "SET application_name = 'k5a'; BEGIN; SELECT now() \\\\g /dev/null\nSELECT pg_sleep(3) \\\\g /dev/null\n"
+  receipt_sql K5-RCPT; printf "COMMIT;\n"; } | psql -X -q -At -v ON_ERROR_STOP=1 -d "$DB" > "$OUT/K5.s1" 2>&1 &
+a=$!
+sleep 1
+remap_sql k5b "$WB" "$A1399" "(now() AT TIME ZONE 'Asia/Riyadh')::date" 0 | psql -X -q -At -v ON_ERROR_STOP=1 -d "$DB" > "$OUT/K5.s2" 2>&1 \
+  || { cat "$OUT/K5.s2"; echo CODEX214_K5_REMAP_FAILED; exit 1; }
+rc=0; wait "$a" || rc=$?; [ $rc -eq 0 ] || { cat "$OUT/K5.s1"; echo CODEX214_K5_RECEIPT_FAILED; exit 1; }
+order=$(psql -X -At -d "$DB" -c "SELECT (SELECT s.created_at < e.created_at AND s.entry_seq > e.boundary_seq
+    FROM public.stock_ledger_entries s, wardah_internal.warehouse_account_events_214 e
+    WHERE s.warehouse_id = '$WB' AND s.voucher_number = 'K5-RCPT' AND e.warehouse_id = '$WB')" 2>/dev/null || echo n/a)
+t=$(transfer "$DB")
+if [ "$t" = "0|0" ] || [ "$t" = "0.0000|0.0000" ] || [ "$t" = "0|0.0000" ] || [ "$t" = "0.0000|0" ]; then
+  ok "K5 receipt whose transaction began before a committed remap, inserted after it: in force under 1399 (remap_transfer 1320|1399 = $t; created_at earlier, entry_seq above the boundary: $order)"
+else
+  ko "K5 receipt inserted after a committed remap attributed to the old account by its earlier created_at (remap_transfer 1320|1399 = $t)"
 fi
 dropdb "$DB"
 
