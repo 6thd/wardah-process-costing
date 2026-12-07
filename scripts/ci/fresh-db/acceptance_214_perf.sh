@@ -57,9 +57,9 @@ SQL
 }
 # Prints "<statement ms> <commit ms>" medians over R runs of one entry of $3 lines in db $1 ($2 = control true/false).
 measure() {
-  local i st cm
+  local st cm
   : > "$OUT/m"
-  for i in $(seq 1 "$R"); do
+  for _ in $(seq 1 "$R"); do
     psql -X -q -At -v ON_ERROR_STOP=1 -d "$1" > "$OUT/t" 2>&1 <<SQL || { cat "$OUT/t"; exit 1; }
 \timing on
 BEGIN;

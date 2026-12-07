@@ -60,21 +60,21 @@ member() { # BEGIN + member claims (issuer U1)
 session_sql() { # $1 session number: OPS transactions (3 issues : 1 return of the session's last issue)
   local s=$1 k p r q
   echo "SET application_name = 'a4w$s';"
-  echo "\\set c ''"
+  printf '%s\n' "\\set c ''"
   for k in $(seq 1 "$OPS"); do
     echo "SELECT pg_sleep(random() * ${A4_GAP:-1.2}) \\g /dev/null"
     if [ $((k % 4)) -eq 0 ]; then
       member
       echo "SELECT public.rpc_return_material_issue_207('$G', NULLIF(:'c', '')::uuid, 0.0$((RANDOM % 300 + 100)), 'a4', gen_random_uuid()) \\g /dev/null"
       echo "COMMIT;"
-      echo "\\echo A4_TX_DONE"
+      printf '%s\n' '\echo A4_TX_DONE'
     else
       if [ $((RANDOM % 2)) -eq 0 ]; then p=$P1; r=$R1; else p=$P2; r=$R2; fi
       q="0.$((RANDOM % 9000 + 1000))"
       member
       echo "SELECT (public.rpc_consume_material_event('$MO', '$STAGE', gen_random_uuid(), '[{\"item_id\":\"$p\",\"reservation_id\":\"$r\",\"warehouse_id\":\"$WA\",\"work_order_id\":\"$WO\",\"uom_id\":\"$UOM\",\"quantity\":$q,\"consumption_type\":\"MANUAL\"}]'::jsonb))->'consumption_ids'->>0 AS c \\gset"
       echo "COMMIT;"
-      echo "\\echo A4_TX_DONE"
+      printf '%s\n' '\echo A4_TX_DONE'
     fi
   done
 }
