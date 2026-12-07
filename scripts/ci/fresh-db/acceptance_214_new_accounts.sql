@@ -15,6 +15,8 @@
 --   WC (1398): linked before the cutover, P1 5 kg = 50.0000 at L-3, journal 50.00 at L-3, NO opening (nonzero).
 --   WD (1397): linked before the cutover, empty, no journal, NO opening (zero balance).
 --   1394: journal +5.00 and -5.00 at L-3 (net zero), never linked, NO opening.
+--   1395: journal 50.00 at L-3, never linked to any warehouse, no remap event, NO opening (review 2026-12-07 P1:
+--         a GL-only historical inventory account; it must appear in the reconciliation itself).
 --   1396: created after the cutover (no history).
 \set ON_ERROR_STOP 1
 BEGIN;
@@ -92,7 +94,7 @@ CREATE FUNCTION pg_temp.rest_balanced(p_as_of date) RETURNS boolean LANGUAGE sql
   SELECT bool_and(a->>'status' = 'balanced' AND (a->>'difference')::numeric = 0)
          AND (pg_temp.recon(p_as_of)->'p2'->'wip'->>'difference')::numeric = 0
          AND (pg_temp.recon(p_as_of)->'p2'->'rounding'->>'difference')::numeric = 0
-  FROM jsonb_array_elements(pg_temp.recon(p_as_of)->'p2'->'accounts') a WHERE a->>'code' NOT IN ('1397', '1398')
+  FROM jsonb_array_elements(pg_temp.recon(p_as_of)->'p2'->'accounts') a WHERE a->>'code' NOT IN ('1394', '1395', '1397', '1398')
 $fn$;
 CREATE FUNCTION pg_temp.remap(p_wh uuid, p_acc text, p_date date, p_key text) RETURNS jsonb LANGUAGE sql AS $fn$
   SELECT pg_temp.fx('52140214-0000-0000-0000-000000000a05',
@@ -128,6 +130,7 @@ FROM generate_series(make_date(current_setting('f.y')::int - 1, 1, 1), make_date
 -- ============================================================================================================
 INSERT INTO public.gl_accounts (id, org_id, code, name, category, subtype, normal_balance) VALUES
   ('52140214-0000-0000-0000-000000001394', '52140214-0000-0000-0000-0000000000a1', '1394', 'Old inventory, net zero', 'ASSET', 'inventory', 'DEBIT'),
+  ('52140214-0000-0000-0000-000000001395', '52140214-0000-0000-0000-0000000000a1', '1395', 'Old inventory, unlinked 50', 'ASSET', 'inventory', 'DEBIT'),
   ('52140214-0000-0000-0000-000000001397', '52140214-0000-0000-0000-0000000000a1', '1397', 'Inventory D', 'ASSET', 'inventory', 'DEBIT'),
   ('52140214-0000-0000-0000-000000001398', '52140214-0000-0000-0000-0000000000a1', '1398', 'Inventory C', 'ASSET', 'inventory', 'DEBIT');
 INSERT INTO public.warehouses (id, org_id, code, name, inventory_account_id) VALUES
@@ -140,6 +143,7 @@ SELECT public.wardah_apply_stock_incoming('52140214-0000-0000-0000-0000000000a1'
 SELECT pg_temp.je(current_setting('f.l3')::date, '1398', '3200', 50.00);
 SELECT pg_temp.je(current_setting('f.l3')::date, '1394', '3200', 5.00);
 SELECT pg_temp.je(current_setting('f.l3')::date, '3200', '1394', 5.00);
+SELECT pg_temp.je(current_setting('f.l3')::date, '1395', '3200', 50.00);
 
 -- The history is committed before the cutover (its deferred checks run here, as at that COMMIT).
 SET CONSTRAINTS ALL IMMEDIATE;
@@ -180,7 +184,19 @@ SELECT pg_temp.ok(pg_temp.acc(current_setting('f.l2')::date, '1397')->>'status' 
                   pg_temp.acc(current_setting('f.l2')::date, '1397')::text);
 SELECT pg_temp.ok(NOT (pg_temp.recon(current_setting('f.l2')::date)->>'all_balanced')::boolean
                   AND pg_temp.rest_balanced(current_setting('f.l2')::date),
-                  'N0d as of the cutover: not all balanced only because of 1397 and 1398; everything else exactly zero');
+                  'N0d as of the cutover: not all balanced only because of 1394, 1395, 1397 and 1398; everything else exactly zero');
+-- Review 2026-12-07 P1: GL-only historical inventory accounts (no opening, no warehouse, no remap event) are in the
+-- reconciliation itself, at zero and at a nonzero balance.
+SELECT pg_temp.ok(pg_temp.acc(current_setting('f.l2')::date, '1394')->>'status' = 'CUTOVER_OPENING_MISSING'
+                  AND pg_temp.acc(current_setting('f.l2')::date, '1394')->>'opening_basis' = 'missing'
+                  AND (pg_temp.acc(current_setting('f.l2')::date, '1394')->>'gl')::numeric = 0,
+                  'N0e historical 1394 (GL-only, net ZERO, never linked) is in the reconciliation: CUTOVER_OPENING_MISSING',
+                  COALESCE(pg_temp.acc(current_setting('f.l2')::date, '1394')::text, 'absent from the reconciliation'));
+SELECT pg_temp.ok(pg_temp.acc(current_setting('f.l2')::date, '1395')->>'status' = 'CUTOVER_OPENING_MISSING'
+                  AND pg_temp.acc(current_setting('f.l2')::date, '1395')->>'difference' IS NULL
+                  AND (pg_temp.acc(current_setting('f.l2')::date, '1395')->>'gl')::numeric = 50.00,
+                  'N0f historical 1395 (GL-only, 50.00, never linked, no remap) is in the reconciliation: CUTOVER_OPENING_MISSING',
+                  COALESCE(pg_temp.acc(current_setting('f.l2')::date, '1395')::text, 'absent from the reconciliation'));
 
 -- ============================================================================================================
 -- New account 1396: remap WB 1320 -> 1396 at L-1 (reclass 40.00).
@@ -199,7 +215,7 @@ SELECT pg_temp.ok(pg_temp.acc(current_setting('f.l2')::date, '1396')->>'status' 
                   AND (pg_temp.acc(current_setting('f.l2')::date, '1396')->>'gl')::numeric = 0,
                   'N1d as of L-2 (before the remap): 1396 zero and balanced', pg_temp.acc(current_setting('f.l2')::date, '1396')::text);
 SELECT pg_temp.ok(pg_temp.rest_balanced(current_setting('f.l1')::date) AND pg_temp.rest_balanced(current_setting('f.l2')::date),
-                  'N1e as of L-2 and L-1: everything except 1397/1398 exactly zero');
+                  'N1e as of L-2 and L-1: everything except the four historical accounts exactly zero');
 
 -- Issue P2 1 kg from WB at L: 4 kg 40.0000 -> svd -10.0000; 1396 -10.00, WIP +10.00.
 SELECT pg_temp.run($q$SELECT pg_temp.issue('52140214-0000-0000-0000-00000000e101', '[{"p":"52140214-0000-0000-0000-0000000002f2","q":1,"w":"52140214-0000-0000-0000-0000000000f2"}]')$q$,
@@ -243,7 +259,7 @@ SELECT pg_temp.ok((SELECT sum(gl_amount) = 30.00 FROM public.stock_ledger_entrie
 SELECT pg_temp.ok(pg_temp.rest_balanced(current_setting('f.l')::date)
                   AND pg_temp.rest_balanced(current_setting('f.l1')::date)
                   AND pg_temp.rest_balanced(current_setting('f.l2')::date),
-                  'N6d current and as-of (L-2, L-1, L): every account except 1397/1398 exactly zero, WIP and rounding zero');
+                  'N6d current and as-of (L-2, L-1, L): every account except the four historical ones exactly zero, WIP and rounding zero');
 SELECT pg_temp.ok((pg_temp.acc(current_setting('f.l1')::date, '1396')->>'gl')::numeric = 40.00
                   AND (pg_temp.acc(current_setting('f.l1')::date, '1320')->>'gl')::numeric = 0
                   AND (pg_temp.acc(current_setting('f.l2')::date, '1320')->>'gl')::numeric = 40.00,
@@ -253,6 +269,12 @@ SELECT pg_temp.ok(pg_temp.acc(current_setting('f.l')::date, '1397')->>'status' =
                   AND pg_temp.acc(current_setting('f.l1')::date, '1397')->>'status' = 'CUTOVER_OPENING_MISSING'
                   AND NOT (pg_temp.recon(current_setting('f.l')::date)->>'all_balanced')::boolean,
                   'N6f historical accounts stay CUTOVER_OPENING_MISSING (zero and nonzero), as of L-1 and L; not all balanced');
+SELECT pg_temp.ok(pg_temp.acc(current_setting('f.l')::date, '1394')->>'status' = 'CUTOVER_OPENING_MISSING'
+                  AND pg_temp.acc(current_setting('f.l')::date, '1395')->>'status' = 'CUTOVER_OPENING_MISSING'
+                  AND pg_temp.acc(current_setting('f.l1')::date, '1395')->>'status' = 'CUTOVER_OPENING_MISSING',
+                  'N6g GL-only historical 1394 (zero) and 1395 (50.00) stay CUTOVER_OPENING_MISSING as of L-1 and L');
+SELECT pg_temp.refused(format('SELECT pg_temp.remap(%L, ''1395'', %L, ''h6'')', '52140214-0000-0000-0000-0000000000f2', current_setting('f.l')),
+                       'CUTOVER_OPENING_MISSING', 'H6 remap to GL-only historical 1395 (50.00, never linked)');
 
 -- ============================================================================================================
 -- Historical accounts whose opening is missing: refused before any write.

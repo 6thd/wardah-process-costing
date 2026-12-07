@@ -10,7 +10,10 @@
 --        reservation, backflush result or entry): (a) an entry already exists under the record's key
 --        (INVENTORY_GL_ENTRY_ALREADY_POSTED), (b) the entry needs a rounding line and its mapping is inactive,
 --        (c) the MATERIAL_ISSUE mapping is inactive (MATERIAL_ISSUE_MAPPING_MISSING), (d) the period of today is
---        closed (refused before any stock move); after each, the same approval succeeds once the cause is removed.
+--        closed (refused before any stock move); review 2026-12-07 P2, the account itself not postable while its
+--        mapping stays active (INVENTORY_GL_ACCOUNT_NOT_POSTABLE): (e) WIP 1340 inactive, (f) inventory 1310
+--        allow_posting = false, (g) rounding 5990 inactive; after each, the same approval succeeds once the cause is
+--        removed.
 -- The expected lines are recomputed in the test from the stored subledger (bin stock_value and cost_material before
 -- and after each approval), independently of the poster's pending rows; BF1 is also given by hand.
 --
@@ -367,7 +370,33 @@ SELECT set_config('f.sa', pg_temp.state(), false);
 SELECT pg_temp.approve('R3', 'PERIOD');
 SELECT pg_temp.ok(pg_temp.state() = current_setting('f.sa'), 'BF6d closed period: refused, nothing written');
 ROLLBACK TO SAVEPOINT bf6d;
-SELECT pg_temp.ok(pg_temp.state() = current_setting('f.s'), 'BF6e after the four failures the organization is exactly as before');
+-- Review 2026-12-07, P2: the account itself is not postable while its mapping stays ACTIVE (the mapping check alone
+-- passes). Each refused by the poster after the stock moves; the approval rolls back entirely.
+-- (e) the WIP account 1340 deactivated.
+SAVEPOINT bf6e;
+UPDATE public.gl_accounts SET is_active = false WHERE org_id = '5214bf00-0000-0000-0000-0000000000a1' AND code = '1340';
+SELECT set_config('f.sa', pg_temp.state(), false);
+SELECT pg_temp.approve('R3', 'INVENTORY_GL_ACCOUNT_NOT_POSTABLE');
+SELECT pg_temp.ok(pg_temp.state() = current_setting('f.sa')
+                  AND (SELECT is_active FROM public.gl_event_mappings WHERE org_id = '5214bf00-0000-0000-0000-0000000000a1' AND event_code = 'MATERIAL_ISSUE')
+                  AND (SELECT status FROM wardah_internal.mfg_production_records_206 WHERE id = pg_temp.id('R3')) = 'submitted',
+                  'BF6h WIP account 1340 inactive, mapping active: refused, the approval rolled back entirely');
+ROLLBACK TO SAVEPOINT bf6e;
+-- (f) the inventory account 1310 does not allow posting.
+SAVEPOINT bf6f;
+UPDATE public.gl_accounts SET allow_posting = false WHERE org_id = '5214bf00-0000-0000-0000-0000000000a1' AND code = '1310';
+SELECT set_config('f.sa', pg_temp.state(), false);
+SELECT pg_temp.approve('R3', 'INVENTORY_GL_ACCOUNT_NOT_POSTABLE');
+SELECT pg_temp.ok(pg_temp.state() = current_setting('f.sa'), 'BF6i inventory account 1310 allow_posting = false: refused, rolled back entirely');
+ROLLBACK TO SAVEPOINT bf6f;
+-- (g) the rounding account 5990 deactivated, its ROUNDING_DIFFERENCE mapping active, the entry needs +0.01 on it.
+SAVEPOINT bf6g;
+UPDATE public.gl_accounts SET is_active = false WHERE org_id = '5214bf00-0000-0000-0000-0000000000a1' AND code = '5990';
+SELECT set_config('f.sa', pg_temp.state(), false);
+SELECT pg_temp.approve('R3', 'INVENTORY_GL_ACCOUNT_NOT_POSTABLE');
+SELECT pg_temp.ok(pg_temp.state() = current_setting('f.sa'), 'BF6j rounding account 5990 inactive, mapping active: refused, rolled back entirely');
+ROLLBACK TO SAVEPOINT bf6g;
+SELECT pg_temp.ok(pg_temp.state() = current_setting('f.s'), 'BF6e after the seven failures the organization is exactly as before');
 -- The cause removed, the same approval succeeds once, with its entry.
 SELECT pg_temp.approve_checked('R3', 'BF6f R3 approved after the failures');
 SELECT pg_temp.ok((SELECT count(*) FROM public.gl_entries WHERE idempotency_key = 'mfg-issue-214:backflush:' || pg_temp.id('R3')::text) = 1,

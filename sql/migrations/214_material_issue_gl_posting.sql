@@ -351,12 +351,24 @@ CREATE TABLE wardah_internal.inventory_gl_system_entries_214 (
 -- 10. Transaction markers (review 2026-12-06, items 1 and 2): which gate this transaction holds and whether the remap
 --     RPC is running in it. Rows, not settings: a client can set any custom setting with set_config, but cannot write
 --     this table, so a marker cannot be forged through another SECURITY DEFINER path. Each row is removed by the
---     function that set it before its transaction ends (the poster for 'gate', the remap RPC for 'remap').
+--     function that set it before its transaction ends (the poster for 'gate', the remap RPC for both of its own).
 CREATE TABLE wardah_internal.inventory_gl_txn_markers_214 (
   xact xid8 NOT NULL DEFAULT pg_catalog.pg_current_xact_id(),
   kind text NOT NULL CHECK (kind IN ('gate', 'remap')),
   org_id uuid NOT NULL,
   PRIMARY KEY (xact, kind, org_id)
+);
+
+-- 11. Rounding accounts ever used (review 2026-12-07, rounding close): every account a ROUNDING_DIFFERENCE mapping
+--     row has named (written by a trigger on the mapping, before and after each change) and every account a P2 rounding
+--     line was posted on (written by the poster). Append-only; read by the year close, the closed-year line guard and
+--     the rounding identity, so that a mapping changed from A to B, or deactivated, never takes A out of them.
+CREATE TABLE wardah_internal.rounding_accounts_used_214 (
+  org_id uuid NOT NULL REFERENCES public.organizations(id),
+  account_id uuid NOT NULL REFERENCES public.gl_accounts(id),
+  source text NOT NULL CHECK (source IN ('mapping', 'posting')),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (org_id, account_id)
 );
 
 CREATE UNIQUE INDEX inventory_gl_pending_214_wip ON wardah_internal.inventory_gl_pending_214(xact, wip_id) WHERE kind = 'wip';
@@ -366,7 +378,8 @@ REVOKE ALL ON wardah_internal.inventory_gl_gates_214, wardah_internal.inventory_
   wardah_internal.inventory_gl_openings_214, wardah_internal.inventory_gl_rounding_sources_214,
   wardah_internal.warehouse_account_events_214, wardah_internal.inventory_gl_cutover_classifications_214,
   wardah_internal.rounding_year_events_214, wardah_internal.inventory_gl_pending_214,
-  wardah_internal.inventory_gl_system_entries_214, wardah_internal.inventory_gl_txn_markers_214
+  wardah_internal.inventory_gl_system_entries_214, wardah_internal.inventory_gl_txn_markers_214,
+  wardah_internal.rounding_accounts_used_214
   FROM PUBLIC, anon, authenticated, service_role;
 
 -- Append-only guards (registries, openings, cutover, classifications, sources).
@@ -389,7 +402,8 @@ DECLARE
 BEGIN
   FOREACH v_t IN ARRAY ARRAY['rounding_year_events_214', 'warehouse_account_events_214', 'inventory_gl_openings_214',
                              'inventory_gl_cutover_214', 'inventory_gl_cutover_classifications_214',
-                             'inventory_gl_rounding_sources_214', 'inventory_gl_system_entries_214'] LOOP
+                             'inventory_gl_rounding_sources_214', 'inventory_gl_system_entries_214',
+                             'rounding_accounts_used_214'] LOOP
     EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE OR DELETE ON wardah_internal.%I FOR EACH ROW '
                    'EXECUTE FUNCTION wardah_internal.append_only_guard_214()', v_t || '_append_only', v_t);
     EXECUTE format('CREATE TRIGGER %I BEFORE TRUNCATE ON wardah_internal.%I FOR EACH STATEMENT '
@@ -572,6 +586,34 @@ AS $fn$
   WHERE m.org_id = p_org AND m.event_code = p_event AND m.work_center_code IS NULL AND m.is_active IS TRUE
   LIMIT 1
 $fn$;
+
+-- Review 2026-12-07, P2: every account an internal 214 poster writes a line on must belong to the organization, be
+-- active and allow posting, whatever its event mapping says (a mapping may stay active after its account is
+-- deactivated). rpc_create_journal_entry does not check this (general gap, separate track); 214 checks it itself before
+-- the entry, and holds the account rows FOR SHARE until commit so a concurrent deactivation waits for the posting.
+-- NULL is_active / allow_posting read as true, as in the 166 voucher posters.
+CREATE FUNCTION wardah_internal.inventory_gl_assert_postable_214(p_org uuid, p_account uuid, p_role text)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_a record;
+BEGIN
+  SELECT a.org_id, a.code, a.is_active, a.allow_posting INTO v_a FROM public.gl_accounts a WHERE a.id = p_account FOR SHARE;
+  IF NOT FOUND OR v_a.org_id IS DISTINCT FROM p_org THEN
+    RAISE EXCEPTION USING ERRCODE = '55000',
+      MESSAGE = 'INVENTORY_GL_ACCOUNT_NOT_POSTABLE: ' || p_role || ' account ' || COALESCE(p_account::text, 'NULL') || ' missing';
+  END IF;
+  IF v_a.is_active IS FALSE OR v_a.allow_posting IS FALSE THEN
+    RAISE EXCEPTION USING ERRCODE = '55000',
+      MESSAGE = 'INVENTORY_GL_ACCOUNT_NOT_POSTABLE: ' || p_role || ' account ' || v_a.code
+                || CASE WHEN v_a.is_active IS FALSE THEN ' inactive' ELSE ' does not allow posting' END;
+  END IF;
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_assert_postable_214(uuid,uuid,text) FROM PUBLIC, anon, authenticated, service_role;
 
 -- In-force account of a warehouse at a date (ORDER BY event_date, event_seq; §4.6).
 CREATE FUNCTION wardah_internal.warehouse_last_remap_date_214(p_warehouse uuid)
@@ -786,6 +828,10 @@ BEGIN
   IF jsonb_array_length(v_lines) = 0 THEN
     RETURN jsonb_build_object('posted', false, 'reason', 'ALL_LINES_ZERO', 'entry_date', v_date);
   END IF;
+  FOR v_r IN SELECT DISTINCT (l->>'account_id')::uuid AS account_id, l->>'description' AS role
+             FROM jsonb_array_elements(v_lines) l ORDER BY 1 LOOP
+    PERFORM wardah_internal.inventory_gl_assert_postable_214(p_org, v_r.account_id, v_r.role);
+  END LOOP;
   v_res := public.rpc_create_journal_entry(jsonb_build_object(
     'org_id', p_org, 'entry_date', v_date, 'idempotency_key', p_idempotency_key,
     'reference_type', p_reference_type, 'reference_number', p_reference_number,
@@ -798,6 +844,8 @@ BEGIN
   IF v_round <> 0 THEN
     INSERT INTO wardah_internal.inventory_gl_rounding_sources_214(org_id, entry_id, amount, sle_ids, wip_ids)
     VALUES (p_org, (v_res->>'entry_id')::uuid, v_round, v_sle, v_wips);
+    INSERT INTO wardah_internal.rounding_accounts_used_214(org_id, account_id, source)
+    VALUES (p_org, v_round_acc, 'posting') ON CONFLICT DO NOTHING;
   END IF;
   RETURN jsonb_build_object('posted', true, 'entry_id', v_res->>'entry_id', 'entry_number', v_res->>'entry_number',
                             'entry_date', v_date, 'rounding', v_round);
@@ -1127,6 +1175,65 @@ END
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.rounding_year_engine_gate_214(uuid,integer,text) FROM PUBLIC, anon, authenticated, service_role;
 
+-- ق9 hook (owner, 2026-12-07: ق9 is a precondition before the rounding close is available). The fiscal year of an
+-- organization is read from organizations.fiscal_year_start; until that value is frozen (ق9, a separate early change)
+-- a later edit would move every year boundary under closed years. In 214 this hook answers false, so the rounding
+-- close and reopen are refused ROUNDING_YEAR_FISCAL_START_NOT_FROZEN without any lock or effect; the ق9 migration
+-- replaces this body by its fingerprint (runbook §4) without touching the two RPCs.
+CREATE FUNCTION wardah_internal.rounding_year_fiscal_start_frozen_214(p_org uuid)
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  SELECT false
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.rounding_year_fiscal_start_frozen_214(uuid) FROM PUBLIC, anon, authenticated, service_role;
+
+-- Every account that is or was the organization's rounding account (review 2026-12-07, rounding close): every account
+-- of the registry (named by a mapping row at any time, or carrying a P2 rounding line), of a current mapping row
+-- (active or not), and of a close or reopen event. A change of the mapping from A to B, or its deactivation,
+-- does not take A out of the year close, the closed-year guard or the rounding identity.
+CREATE FUNCTION wardah_internal.rounding_accounts_214(p_org uuid)
+RETURNS SETOF uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  SELECT u.account_id FROM wardah_internal.rounding_accounts_used_214 u WHERE u.org_id = p_org
+  UNION
+  SELECT a.id FROM public.gl_event_mappings m
+  JOIN public.gl_accounts a ON a.org_id = m.org_id AND a.code IN (m.debit_account_code, m.credit_account_code)
+  WHERE m.org_id = p_org AND m.event_code = 'ROUNDING_DIFFERENCE'
+  UNION
+  SELECT e.rounding_account_id FROM wardah_internal.rounding_year_events_214 e
+  WHERE e.org_id = p_org AND e.rounding_account_id IS NOT NULL
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.rounding_accounts_214(uuid) FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE FUNCTION wardah_internal.rounding_mapping_register_214()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+BEGIN
+  INSERT INTO wardah_internal.rounding_accounts_used_214(org_id, account_id, source)
+  SELECT a.org_id, a.id, 'mapping' FROM public.gl_accounts a
+  WHERE (TG_OP = 'UPDATE' AND OLD.event_code = 'ROUNDING_DIFFERENCE' AND a.org_id = OLD.org_id
+         AND a.code IN (OLD.debit_account_code, OLD.credit_account_code))
+     OR (NEW.event_code = 'ROUNDING_DIFFERENCE' AND a.org_id = NEW.org_id
+         AND a.code IN (NEW.debit_account_code, NEW.credit_account_code))
+  ON CONFLICT DO NOTHING;
+  RETURN NULL;
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.rounding_mapping_register_214() FROM PUBLIC, anon, authenticated, service_role;
+CREATE TRIGGER zz_rounding_mapping_register_214 AFTER INSERT OR UPDATE ON public.gl_event_mappings
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.rounding_mapping_register_214();
+
 -- The registered event of the current transaction that a gl_entries row may carry (NULL if none). Closed registry
 -- list: rounding_year_events_214 only (the annual engine adds its own registry by fingerprint replacement).
 CREATE FUNCTION wardah_internal.period_end_registered_event_214(p_entry_id uuid, p_org uuid, p_reference_type text,
@@ -1197,6 +1304,12 @@ BEGIN
       v_number := 'JE-' || to_char(v_date, 'YYYY') || '-RY-' || upper(substr(replace(v_e.id::text, '-', ''), 1, 10));
     END;
   END;
+  -- Review 2026-12-07, P2: both lines' accounts must be postable at posting time (the event stores them; either may
+  -- have been deactivated since, for a reopen in particular). Account ids in order, so two posters never deadlock.
+  PERFORM wardah_internal.inventory_gl_assert_postable_214(v_e.org_id, LEAST(v_e.rounding_account_id, v_e.retained_earnings_account_id),
+            CASE WHEN v_e.rounding_account_id < v_e.retained_earnings_account_id THEN 'rounding' ELSE 'retained earnings' END);
+  PERFORM wardah_internal.inventory_gl_assert_postable_214(v_e.org_id, GREATEST(v_e.rounding_account_id, v_e.retained_earnings_account_id),
+            CASE WHEN v_e.rounding_account_id < v_e.retained_earnings_account_id THEN 'retained earnings' ELSE 'rounding' END);
   v_abs := abs(v_e.amount);
   INSERT INTO public.gl_entries (id, org_id, journal_id, entry_number, entry_date, entry_type, journal_origin,
     description, reference_type, reference_id, reference_number, status, total_debit, total_credit,
@@ -1340,8 +1453,12 @@ DECLARE
   v_ref text;
   v_idem text;
 BEGIN
+  -- Review 2026-12-07: every rounding account, not only the one the active mapping names today (a deactivated or
+  -- changed mapping must not reopen a closed year's old account to new lines).
   IF NEW.account_id IS NULL OR NOT (
-       NEW.account_id = wardah_internal.inventory_gl_event_account_214(NEW.org_id, 'ROUNDING_DIFFERENCE')
+       EXISTS (SELECT 1 FROM wardah_internal.rounding_accounts_used_214 u
+               WHERE u.org_id = NEW.org_id AND u.account_id = NEW.account_id)
+       OR NEW.account_id = wardah_internal.inventory_gl_event_account_214(NEW.org_id, 'ROUNDING_DIFFERENCE')
        OR EXISTS (SELECT 1 FROM wardah_internal.rounding_year_events_214 e
                   WHERE e.org_id = NEW.org_id AND e.rounding_account_id = NEW.account_id)) THEN
     RETURN NEW;
@@ -1422,10 +1539,15 @@ DECLARE
   v_bad int;
   v_id uuid := gen_random_uuid();
   v_entry uuid;
+  v_accounts uuid[];
+  v_other text;
 BEGIN
   PERFORM public.wardah_assert_org_member(p_org_id);
   PERFORM wardah_internal.rounding_year_engine_gate_214(p_org_id, p_fiscal_year, 'close');
   PERFORM wardah_internal.require_explicit_grant_214(p_org_id, 'accounting.rounding_year.close');
+  IF wardah_internal.rounding_year_fiscal_start_frozen_214(p_org_id) IS NOT TRUE THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ROUNDING_YEAR_FISCAL_START_NOT_FROZEN';
+  END IF;
   IF v_reason IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ROUNDING_YEAR_REASON_REQUIRED';
   END IF;
@@ -1454,36 +1576,50 @@ BEGIN
                    AND a.is_active IS TRUE AND a.allow_posting IS NOT FALSE) THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ROUNDING_YEAR_RE_ACCOUNT_INVALID';
   END IF;
+  -- Review 2026-12-07: the close needs the active rounding account, whatever the balance. Without it the year's
+  -- balance would be read on no account and a zero close recorded over a posted balance (a false close).
   v_round := wardah_internal.inventory_gl_event_account_214(p_org_id, 'ROUNDING_DIFFERENCE');
+  IF v_round IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ROUNDING_DIFFERENCE_MAPPING_MISSING';
+  END IF;
+  v_accounts := ARRAY(SELECT wardah_internal.rounding_accounts_214(p_org_id));
 
-  -- (3) Prior years with lines on the rounding account (even netting to zero) must be closed; opening balance zero.
+  -- (3) Prior years with lines on any rounding account (even netting to zero) must be closed; opening balance zero.
   SELECT count(*) INTO v_bad FROM (
     SELECT DISTINCT wardah_internal.rounding_fy_of_214(p_org_id, g.entry_date) AS fy
     FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
-    WHERE l.org_id = p_org_id AND g.status = 'posted' AND g.entry_date < v_start
-      AND (l.account_id = v_round OR l.account_id IN (SELECT e.rounding_account_id FROM wardah_internal.rounding_year_events_214 e
-                                                       WHERE e.org_id = p_org_id))
+    WHERE l.org_id = p_org_id AND g.status = 'posted' AND g.entry_date < v_start AND l.account_id = ANY (v_accounts)
   ) y WHERE wardah_internal.rounding_year_state_214(p_org_id, y.fy) IS DISTINCT FROM 'close';
   IF v_bad > 0 THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ROUNDING_PRIOR_YEAR_NOT_CLOSED';
   END IF;
-  IF COALESCE((SELECT sum(l.debit - l.credit)
-               FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
-               WHERE l.org_id = p_org_id AND g.status = 'posted' AND g.entry_date < v_start AND l.account_id = v_round), 0) <> 0 THEN
+  IF EXISTS (SELECT 1 FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
+             WHERE l.org_id = p_org_id AND g.status = 'posted' AND g.entry_date < v_start AND l.account_id = ANY (v_accounts)
+             GROUP BY l.account_id HAVING sum(l.debit - l.credit) <> 0) THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ROUNDING_PRIOR_YEAR_BALANCE_NONZERO';
   END IF;
 
   -- (4) Every month of the year covered; all periods closed; none permanently closed.
   PERFORM wardah_internal.rounding_year_lock_periods_214(p_org_id, p_fiscal_year, true);
 
+  -- Review 2026-12-07: the mapping changed from A to B during the year. One close entry clears one account, so a
+  -- balance of the year left on any other rounding account refuses the close (named); the owner moves it to the
+  -- current account by an ordinary journal first. A balance netting to zero on A is no obstacle.
+  SELECT string_agg(a.code, ',' ORDER BY a.code) INTO v_other
+  FROM (SELECT l.account_id FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
+        WHERE l.org_id = p_org_id AND g.status = 'posted' AND g.entry_date BETWEEN v_start AND v_end
+          AND l.account_id = ANY (v_accounts) AND l.account_id <> v_round
+        GROUP BY l.account_id HAVING sum(l.debit - l.credit) <> 0) x
+  JOIN public.gl_accounts a ON a.id = x.account_id;
+  IF v_other IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ROUNDING_YEAR_BALANCE_ON_OTHER_ACCOUNT: ' || v_other;
+  END IF;
+
   -- (2) The year's lines only (including earlier cycles' close and reopen entries of the same year).
   SELECT COALESCE(sum(l.debit - l.credit), 0) INTO v_amount
   FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
   WHERE l.org_id = p_org_id AND g.status = 'posted' AND l.account_id = v_round
     AND g.entry_date BETWEEN v_start AND v_end;
-  IF v_amount <> 0 AND v_round IS NULL THEN
-    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ROUNDING_DIFFERENCE_MAPPING_MISSING';
-  END IF;
   v_entry := CASE WHEN v_amount <> 0 THEN gen_random_uuid() END;
 
   INSERT INTO wardah_internal.rounding_year_events_214 (id, org_id, fiscal_year, cycle_no, kind, amount,
@@ -1519,6 +1655,9 @@ BEGIN
   PERFORM public.wardah_assert_org_member(p_org_id);
   PERFORM wardah_internal.rounding_year_engine_gate_214(p_org_id, p_fiscal_year, 'reopen');
   PERFORM wardah_internal.require_explicit_grant_214(p_org_id, 'accounting.rounding_year.reopen');
+  IF wardah_internal.rounding_year_fiscal_start_frozen_214(p_org_id) IS NOT TRUE THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'ROUNDING_YEAR_FISCAL_START_NOT_FROZEN';
+  END IF;
   IF v_reason IS NULL THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'ROUNDING_YEAR_REASON_REQUIRED';
   END IF;
@@ -1600,6 +1739,43 @@ AS $fn$
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_account_historical_214(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
 
+-- The union of inventory control accounts (ت8-ز) that drives the current and the as-of reconciliation and the cutover
+-- report: every account with an inventory opening, every current warehouse source (both tables), every account named
+-- by a remap event (also unlinked ones), every account recorded on an SLE row, and (review 2026-12-07, P1) every
+-- inventory-class account (ASSET, subtype containing 'inventory' or 'stock', the same classification as the legacy
+-- warehouse accounting setup) with a posted journal line dated before the cutover, even if it was never linked to a
+-- warehouse and its lines net to zero. The WIP account (MATERIAL_ISSUE debit) and the rounding account are reconciled
+-- on their own and never belong to this union. Before the cutover the GL arm reads every posted line.
+CREATE FUNCTION wardah_internal.inventory_gl_union_accounts_214(p_org uuid)
+RETURNS SETOF uuid
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  WITH x AS (
+    SELECT wardah_internal.inventory_gl_event_account_214(p_org, 'MATERIAL_ISSUE') AS wip,
+           wardah_internal.inventory_gl_event_account_214(p_org, 'ROUNDING_DIFFERENCE') AS rnd,
+           (SELECT c.cutover_date FROM wardah_internal.inventory_gl_cutover_214 c WHERE c.org_id = p_org) AS cut
+  ), u AS (
+    SELECT o.account_id FROM wardah_internal.inventory_gl_openings_214 o WHERE o.org_id = p_org AND o.role = 'inventory'
+    UNION SELECT w.inventory_account_id FROM public.warehouses w WHERE w.org_id = p_org AND w.inventory_account_id IS NOT NULL
+    UNION SELECT m.stock_account FROM public.warehouse_gl_mapping m WHERE m.org_id = p_org AND m.stock_account IS NOT NULL
+    UNION SELECT e.old_account_id FROM wardah_internal.warehouse_account_events_214 e WHERE e.org_id = p_org AND e.old_account_id IS NOT NULL
+    UNION SELECT e.new_account_id FROM wardah_internal.warehouse_account_events_214 e WHERE e.org_id = p_org
+    UNION SELECT s.gl_account_id FROM public.stock_ledger_entries s WHERE s.org_id = p_org AND s.gl_account_id IS NOT NULL
+    UNION SELECT a.id FROM public.gl_accounts a, x
+          WHERE a.org_id = p_org AND upper(a.category) = 'ASSET'
+            AND (lower(COALESCE(a.subtype, '')) LIKE '%inventory%' OR lower(COALESCE(a.subtype, '')) LIKE '%stock%')
+            AND a.id IS DISTINCT FROM x.wip AND a.id IS DISTINCT FROM x.rnd
+            AND EXISTS (SELECT 1 FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
+                        WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = a.id
+                          AND (x.cut IS NULL OR g.entry_date < x.cut))
+  )
+  SELECT u.account_id FROM u
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_union_accounts_214(uuid) FROM PUBLIC, anon, authenticated, service_role;
+
 -- A warehouse created after the cutover may not be linked to a historical account whose opening is missing (ت8-و),
 -- the same refusal as the remap RPC. Before the cutover (mode none) nothing changes.
 CREATE FUNCTION wardah_internal.warehouse_new_account_opening_guard_214()
@@ -1609,8 +1785,17 @@ SECURITY DEFINER
 SET search_path = ''
 AS $fn$
 BEGIN
-  IF NEW.inventory_account_id IS NOT NULL
-     AND EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_cutover_214 c WHERE c.org_id = NEW.org_id)
+  IF NEW.inventory_account_id IS NULL THEN
+    RETURN NEW;
+  END IF;
+  -- Review 2026-12-07, P3: the cutover state is read only after the organization's gate is held FOR SHARE (§4.7.1),
+  -- so an insert racing the cutover either commits first (the cutover, FOR UPDATE, waits for it and sees the
+  -- warehouse) or waits for the cutover and then sees mode p2. No transaction marker is left: this guard only reads.
+  PERFORM 1 FROM wardah_internal.inventory_gl_gates_214 g WHERE g.org_id = NEW.org_id FOR SHARE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'INVENTORY_GL_GATE_MISSING';
+  END IF;
+  IF EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_cutover_214 c WHERE c.org_id = NEW.org_id)
      AND NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_openings_214 o
                      WHERE o.org_id = NEW.org_id AND o.account_id = NEW.inventory_account_id)
      AND wardah_internal.inventory_gl_account_historical_214(NEW.org_id, NEW.inventory_account_id) THEN
@@ -1733,6 +1918,12 @@ BEGIN
       v_total := v_total + round(COALESCE(v_b.stock_value, 0), 2);
     END LOOP;
     IF v_total <> 0 THEN
+      -- Review 2026-12-07, P2: both accounts of the reclass must be postable (a zero-value remap posts no line, so an
+      -- inactive old account with nothing on it may still be remapped away).
+      PERFORM wardah_internal.inventory_gl_assert_postable_214(p_org_id, LEAST(v_old, p_new_account_id),
+                CASE WHEN v_old < p_new_account_id THEN 'old inventory' ELSE 'new inventory' END);
+      PERFORM wardah_internal.inventory_gl_assert_postable_214(p_org_id, GREATEST(v_old, p_new_account_id),
+                CASE WHEN v_old < p_new_account_id THEN 'new inventory' ELSE 'old inventory' END);
       v_res := public.rpc_create_journal_entry(jsonb_build_object(
         'org_id', p_org_id, 'entry_date', p_event_date, 'idempotency_key', 'warehouse-remap-214:' || v_id::text,
         'reference_type', 'WAREHOUSE_ACCOUNT_REMAP', 'reference_number', 'REMAP-' || substr(v_id::text, 1, 8),
@@ -1755,8 +1946,11 @@ BEGIN
   INSERT INTO public.warehouse_gl_mapping (warehouse_id, org_id, stock_account)
   VALUES (p_warehouse_id, p_org_id, p_new_account_id)
   ON CONFLICT (warehouse_id) DO UPDATE SET stock_account = EXCLUDED.stock_account, updated_at = CURRENT_TIMESTAMP;
+  -- Both markers of this call go before it returns: 'remap' (set above) and 'gate' (set by the gate in mode p2; the
+  -- remap does not go through the issue poster, which removes it for the writers). Review 2026-12-07: a committed
+  -- remap left its 'gate' row behind.
   DELETE FROM wardah_internal.inventory_gl_txn_markers_214
-  WHERE xact = pg_catalog.pg_current_xact_id() AND kind = 'remap' AND org_id = p_org_id;
+  WHERE xact = pg_catalog.pg_current_xact_id() AND kind IN ('remap', 'gate') AND org_id = p_org_id;
 
   INSERT INTO wardah_internal.warehouse_account_events_214 (id, org_id, warehouse_id, event_date, old_account_id,
     new_account_id, reclass_entry_id, posted, idempotency_key, actor, reason)
@@ -1804,6 +1998,9 @@ AS $fn$
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_is_control_account_214(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
 
+-- Cost (review 2026-12-07, measured by acceptance_214_perf.sh): a line event checks only its own line (and the old
+-- one on an update), never the whole entry, so an entry of N lines costs O(N) at COMMIT, not O(N^2); an entry event
+-- (posting or editing a header) checks each distinct account of the entry once. Same refusals as before.
 CREATE FUNCTION wardah_internal.inventory_gl_control_account_guard_214()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -1814,7 +2011,7 @@ DECLARE
   v_entries uuid[];
   v_e uuid;
   v_g record;
-  v_old_control boolean := false;
+  v_control boolean;
 BEGIN
   IF TG_TABLE_NAME = 'gl_entries' THEN
     IF OLD.status IS DISTINCT FROM 'posted' AND NEW.status IS DISTINCT FROM 'posted' THEN
@@ -1823,18 +2020,22 @@ BEGIN
     v_entries := ARRAY[NEW.id];
   ELSE
     v_entries := ARRAY[NEW.entry_id];
-    IF TG_OP = 'UPDATE' THEN
+    IF TG_OP = 'UPDATE' AND OLD.entry_id IS DISTINCT FROM NEW.entry_id THEN
       v_entries := v_entries || OLD.entry_id;
-      v_old_control := wardah_internal.inventory_gl_is_control_account_214(OLD.org_id, OLD.account_id);
     END IF;
   END IF;
   FOREACH v_e IN ARRAY v_entries LOOP
     SELECT g.id, g.org_id, g.entry_number INTO v_g FROM public.gl_entries g WHERE g.id = v_e;
     CONTINUE WHEN v_g.id IS NULL;
     CONTINUE WHEN wardah_internal.inventory_gl_mode_214(v_g.org_id) IS DISTINCT FROM 'p2';
-    CONTINUE WHEN NOT v_old_control AND NOT EXISTS (
-      SELECT 1 FROM public.gl_entry_lines l
-      WHERE l.entry_id = v_e AND wardah_internal.inventory_gl_is_control_account_214(v_g.org_id, l.account_id));
+    IF TG_TABLE_NAME = 'gl_entries' THEN
+      v_control := EXISTS (SELECT 1 FROM (SELECT DISTINCT l.account_id FROM public.gl_entry_lines l WHERE l.entry_id = v_e) d
+                           WHERE wardah_internal.inventory_gl_is_control_account_214(v_g.org_id, d.account_id));
+    ELSE
+      v_control := wardah_internal.inventory_gl_is_control_account_214(v_g.org_id, NEW.account_id)
+                   OR (TG_OP = 'UPDATE' AND wardah_internal.inventory_gl_is_control_account_214(OLD.org_id, OLD.account_id));
+    END IF;
+    CONTINUE WHEN NOT v_control;
     CONTINUE WHEN EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_system_entries_214 r
                           WHERE r.entry_id = v_e AND r.org_id = v_g.org_id AND r.xact = pg_catalog.pg_current_xact_id());
     RAISE EXCEPTION USING ERRCODE = '42501',
@@ -1877,11 +2078,9 @@ BEGIN
     RETURN NULL;
   END IF;
   WITH accts AS (
-    SELECT o.account_id FROM wardah_internal.inventory_gl_openings_214 o WHERE o.org_id = p_org AND o.role = 'inventory'
-    UNION SELECT w.inventory_account_id FROM public.warehouses w WHERE w.org_id = p_org AND w.inventory_account_id IS NOT NULL
-    UNION SELECT e.old_account_id FROM wardah_internal.warehouse_account_events_214 e WHERE e.org_id = p_org AND e.old_account_id IS NOT NULL
-    UNION SELECT e.new_account_id FROM wardah_internal.warehouse_account_events_214 e WHERE e.org_id = p_org
-    UNION SELECT DISTINCT s.gl_account_id FROM public.stock_ledger_entries s WHERE s.org_id = p_org AND s.gl_account_id IS NOT NULL
+    -- ت8-ز: one union for the current and the as-of reconciliation and the cutover report (review 2026-12-07, P1:
+    -- historical GL-only inventory accounts included).
+    SELECT u AS account_id FROM wardah_internal.inventory_gl_union_accounts_214(p_org) u
   ), calc AS (
     SELECT a.account_id,
            (SELECT o.opening FROM wardah_internal.inventory_gl_openings_214 o
@@ -1931,6 +2130,7 @@ BEGIN
   INTO v_wip FROM led;
   v_all := v_all AND v_wip_acc IS NOT NULL AND (v_wip->>'difference')::numeric = 0;
 
+  -- Every rounding account (review 2026-12-07: a mapping changed from A to B or deactivated keeps A in the identity).
   SELECT jsonb_build_object('account_id', v_round_acc,
            'gl', COALESCE(sum(l.debit - l.credit), 0),
            'recorded', COALESCE((SELECT sum(r.amount) FROM wardah_internal.inventory_gl_rounding_sources_214 r
@@ -1938,7 +2138,8 @@ BEGIN
                                  WHERE r.org_id = p_org AND g2.entry_date <= p_as_of), 0))
   INTO v_round
   FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
-  WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = v_round_acc AND g.entry_date <= p_as_of
+  WHERE g.org_id = p_org AND g.status = 'posted' AND g.entry_date <= p_as_of
+    AND l.account_id IN (SELECT wardah_internal.rounding_accounts_214(p_org))
     AND g.entry_date >= v_cut.cutover_date
     AND NOT EXISTS (SELECT 1 FROM wardah_internal.rounding_year_events_214 e WHERE e.entry_id = g.id);
   v_round := v_round || jsonb_build_object('difference', (v_round->>'gl')::numeric - (v_round->>'recorded')::numeric);
@@ -1949,6 +2150,279 @@ BEGIN
 END
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_recon_p2_214(uuid,date) FROM PUBLIC, anon, authenticated, service_role;
+
+-- ---------------------------------------------------------------------------
+-- 12. Cutover readiness report and cutover RPC (design §4.7, paper ت8; review 2026-12-07, runbook §8.1).
+--     The report is read-only. Per account of the union (ت8-ز) it gives the ledger balance, the opening the cutover
+--     would write (Σ round2(bin), zero without a bin) and the named items between them (ت8-ب):
+--       bin_rounding     Σ round2(bin) - Σ bin;
+--       bin_drift        Σ bin - Σ svd of the bins' rows (each drifting bin listed below with the replay of (ج));
+--       remap_transfer   rows of the account's current bins that were posted while another account was in force
+--                        (a pre-cutover remap, s3), minus this account's rows now held by other warehouses' bins;
+--       unposted_issues  Σ svd of the historical issue and return rows in force on the account (K3 catch-up), less
+--                        what the retired legacy completion posted on it (idempotency key MATERIAL_ISSUE:<order>);
+--       unexplained      what is left. Never buried: CUTOVER_UNEXPLAINED_DIFFERENCE unless zero (the owner's
+--                        classification at the cutover itself, ت8-ب). Historical document rounding is not separated
+--                        from it here: the documents (receipts, adjustments, deliveries) are posted by the writers of
+--                        ت10-ب, which also bring the cutover's writing body.
+--     Bins whose value differs from Σ svd: the replay of the old writer (ت8-ج) is the stock_value it wrote on the bin's
+--     last row (the old writers set bin and row from the same value); reproduced within 0.0001 per row = explained,
+--     else CUTOVER_BIN_DRIFT_UNEXPLAINED. WIP per (order, stage, period) log (ت8-ط): cost_material against the net of
+--     its 207 movements; any difference CUTOVER_WIP_UNEXPLAINED even when the totals agree. Warehouse sources (s1):
+--     CUTOVER_WAREHOUSE_ACCOUNT_SOURCES_DIVERGE. The date (ت8-أ): the first day of an open period, every earlier period
+--     closed. The writers gate (s2): every function that writes stock rows without taking the gate
+--     (inventory_gl_unconverted_writers_214); in 214 there are always some (receipts, adjustments, deliveries,
+--     manual movements: ت10-ب), so blocking always holds CUTOVER_WRITERS_NOT_CONVERTED.
+-- ---------------------------------------------------------------------------
+CREATE FUNCTION wardah_internal.inventory_gl_unconverted_writers_214()
+RETURNS SETOF text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  SELECT p.oid::regprocedure::text
+  FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+  WHERE n.nspname IN ('public', 'wardah_internal')
+    AND (p.prosrc ~* 'insert\s+into\s+(public\.)?stock_ledger_entries' OR p.prosrc ~ 'wardah_apply_stock_(incoming|outgoing)')
+    AND p.prosrc !~ 'inventory_gl_(writer_begin|gate_take)_214'
+    AND p.proname !~ '^wardah_apply_stock_'
+  ORDER BY 1
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_unconverted_writers_214() FROM PUBLIC, anon, authenticated, service_role;
+
+-- Volatile only because it stages the historical rows in a transaction-local temporary table; it writes no table.
+CREATE FUNCTION wardah_internal.inventory_gl_cutover_report_core_214(p_org uuid, p_cutover_date date)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_mode text := wardah_internal.inventory_gl_mode_214(p_org);
+  v_cut wardah_internal.inventory_gl_cutover_214;
+  v_date date := COALESCE(p_cutover_date, wardah_internal.org_local_date_212(p_org, now()));
+  v_wip_acc uuid := wardah_internal.inventory_gl_event_account_214(p_org, 'MATERIAL_ISSUE');
+  v_blocking text[] := '{}';
+  v_period record;
+  v_writers jsonb;
+  v_sources jsonb;
+  v_accounts jsonb;
+  v_bins jsonb;
+  v_wip_keys jsonb;
+  v_wip jsonb;
+  v_missing jsonb;
+BEGIN
+  SELECT * INTO v_cut FROM wardah_internal.inventory_gl_cutover_214 WHERE org_id = p_org;
+  IF v_mode = 'p2' THEN
+    v_blocking := v_blocking || 'CUTOVER_ALREADY_EXECUTED'::text;
+  END IF;
+
+  SELECT COALESCE(jsonb_agg(w), '[]'::jsonb) INTO v_writers FROM wardah_internal.inventory_gl_unconverted_writers_214() w;
+  IF jsonb_array_length(v_writers) > 0 THEN
+    v_blocking := v_blocking || 'CUTOVER_WRITERS_NOT_CONVERTED'::text;
+  END IF;
+
+  -- ت8-أ: the first day of an open period; every earlier period closed (or permanently closed).
+  SELECT ap.start_date, ap.status INTO v_period FROM public.accounting_periods ap
+  WHERE ap.org_id = p_org AND v_date BETWEEN ap.start_date AND ap.end_date ORDER BY ap.start_date DESC LIMIT 1;
+  IF NOT FOUND OR v_period.start_date <> v_date OR v_period.status <> 'open' THEN
+    v_blocking := v_blocking || 'CUTOVER_DATE_NOT_OPEN_PERIOD_START'::text;
+  END IF;
+  IF EXISTS (SELECT 1 FROM public.accounting_periods ap WHERE ap.org_id = p_org AND ap.start_date < v_date AND ap.status = 'open') THEN
+    v_blocking := v_blocking || 'CUTOVER_EARLIER_PERIOD_OPEN'::text;
+  END IF;
+  IF v_wip_acc IS NULL THEN
+    v_blocking := v_blocking || 'MATERIAL_ISSUE_MAPPING_MISSING'::text;
+  END IF;
+
+  -- s1: the two warehouse sources.
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('warehouse_id', w.id, 'code', w.code,
+           'inventory_account_id', w.inventory_account_id, 'stock_account', m.stock_account) ORDER BY w.code, w.id), '[]'::jsonb)
+  INTO v_sources
+  FROM public.warehouses w LEFT JOIN public.warehouse_gl_mapping m ON m.warehouse_id = w.id
+  WHERE w.org_id = p_org AND w.inventory_account_id IS DISTINCT FROM m.stock_account
+    AND (w.inventory_account_id IS NOT NULL OR m.stock_account IS NOT NULL);
+  IF jsonb_array_length(v_sources) > 0 THEN
+    v_blocking := v_blocking || 'CUTOVER_WAREHOUSE_ACCOUNT_SOURCES_DIVERGE'::text;
+  END IF;
+
+  -- Historical rows and the account in force when each was posted (dated remap events; never today's link).
+  CREATE TEMP TABLE IF NOT EXISTS pg_temp.t214_rows (id uuid, warehouse_id uuid, product_id uuid, svd numeric,
+    issue boolean, acc uuid) ON COMMIT DROP;
+  TRUNCATE pg_temp.t214_rows;
+  INSERT INTO pg_temp.t214_rows
+  SELECT s.id, s.warehouse_id, s.product_id, COALESCE(s.stock_value_difference, 0),
+         s.voucher_type IN ('Material Consumption', 'Material Return'),
+         COALESCE(s.gl_account_id,
+           -- an event dated the row's own day is in force for the row only if recorded before it
+           (SELECT e.new_account_id FROM wardah_internal.warehouse_account_events_214 e
+            WHERE e.warehouse_id = s.warehouse_id
+              AND (e.event_date < s.posting_date OR (e.event_date = s.posting_date AND e.created_at < s.created_at))
+            ORDER BY e.event_date DESC, e.event_seq DESC LIMIT 1),
+           (SELECT e.old_account_id FROM wardah_internal.warehouse_account_events_214 e
+            WHERE e.warehouse_id = s.warehouse_id ORDER BY e.event_date, e.event_seq LIMIT 1),
+           w.inventory_account_id)
+  FROM public.stock_ledger_entries s JOIN public.warehouses w ON w.id = s.warehouse_id
+  WHERE s.org_id = p_org AND (v_cut.org_id IS NULL OR s.entry_seq IS NULL OR s.entry_seq <= v_cut.cutover_seq);
+
+  WITH accts AS (
+    SELECT u AS account_id FROM wardah_internal.inventory_gl_union_accounts_214(p_org) u
+  ), bins AS (
+    SELECT w.inventory_account_id AS acc, b.warehouse_id, b.product_id, COALESCE(b.stock_value, 0) AS v
+    FROM public.bins b JOIN public.warehouses w ON w.id = b.warehouse_id WHERE b.org_id = p_org
+  ), calc AS (
+    SELECT a.account_id,
+      COALESCE((SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
+                WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = a.account_id
+                  AND (v_cut.org_id IS NULL OR g.entry_date < v_cut.cutover_date)), 0) AS ledger,
+      COALESCE((SELECT sum(round(b.v, 2)) FROM bins b WHERE b.acc = a.account_id), 0) AS opening,
+      COALESCE((SELECT sum(b.v) FROM bins b WHERE b.acc = a.account_id), 0) AS bins_value,
+      COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r JOIN bins b ON b.warehouse_id = r.warehouse_id AND b.product_id = r.product_id
+                WHERE b.acc = a.account_id), 0) AS svd_current,
+      COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r WHERE r.acc = a.account_id), 0) AS svd_in_force,
+      COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r WHERE r.acc = a.account_id AND r.issue), 0) AS issues,
+      COALESCE((SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
+                WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = a.account_id
+                  AND g.idempotency_key LIKE 'MATERIAL\_ISSUE:%'), 0) AS legacy,
+      wardah_internal.inventory_gl_account_historical_214(p_org, a.account_id) AS historical,
+      EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_openings_214 o WHERE o.org_id = p_org AND o.account_id = a.account_id) AS has_opening
+    FROM accts a
+  ), items AS (
+    SELECT c.*, c.opening - c.bins_value AS bin_rounding, c.bins_value - c.svd_current AS bin_drift,
+           c.svd_current - c.svd_in_force AS remap_transfer, c.issues - c.legacy AS unposted_issues
+    FROM calc c
+  )
+  SELECT COALESCE(jsonb_agg(jsonb_build_object(
+           'account_id', i.account_id, 'code', (SELECT ga.code FROM public.gl_accounts ga WHERE ga.id = i.account_id),
+           'ledger', i.ledger, 'opening', i.opening, 'cutover_line', i.opening - i.ledger,
+           'items', jsonb_build_object('bin_rounding', i.bin_rounding, 'bin_drift', i.bin_drift,
+                                       'remap_transfer', i.remap_transfer, 'unposted_issues', i.unposted_issues,
+                                       'legacy_completion_posted', i.legacy),
+           'unexplained', (i.opening - i.ledger) - (i.bin_rounding + i.bin_drift + i.remap_transfer + i.unposted_issues),
+           'historical', i.historical, 'has_opening', i.has_opening,
+           'status', CASE WHEN v_mode = 'p2' AND NOT i.has_opening AND i.historical THEN 'CUTOVER_OPENING_MISSING'
+                          WHEN (i.opening - i.ledger) - (i.bin_rounding + i.bin_drift + i.remap_transfer + i.unposted_issues) <> 0
+                            THEN 'CUTOVER_UNEXPLAINED_DIFFERENCE'
+                          ELSE 'explained' END) ORDER BY i.account_id), '[]'::jsonb)
+  INTO v_accounts FROM items i;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_accounts) a WHERE a->>'status' = 'CUTOVER_UNEXPLAINED_DIFFERENCE') THEN
+    v_blocking := v_blocking || 'CUTOVER_UNEXPLAINED_DIFFERENCE'::text;
+  END IF;
+  SELECT COALESCE(jsonb_agg(a->'code'), '[]'::jsonb) INTO v_missing
+  FROM jsonb_array_elements(v_accounts) a WHERE a->>'status' = 'CUTOVER_OPENING_MISSING';
+
+  -- ت8-ج: each drifting bin, with the replay of the old writer (its last row's stock_value).
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('bin_id', d.id, 'warehouse_id', d.warehouse_id, 'product_id', d.product_id,
+           'stock_value', d.v, 'sum_svd', d.s, 'drift', d.v - d.s, 'rows', d.n, 'replay', d.replay,
+           'status', CASE WHEN d.replay = d.v AND abs(d.v - d.s) <= 0.0001 * d.n THEN 'explained_by_old_writer'
+                          ELSE 'CUTOVER_BIN_DRIFT_UNEXPLAINED' END) ORDER BY d.id), '[]'::jsonb)
+  INTO v_bins
+  FROM (SELECT b.id, b.warehouse_id, b.product_id, COALESCE(b.stock_value, 0) AS v,
+               COALESCE((SELECT sum(r.svd) FROM pg_temp.t214_rows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id), 0) AS s,
+               (SELECT count(*) FROM pg_temp.t214_rows r WHERE r.warehouse_id = b.warehouse_id AND r.product_id = b.product_id) AS n,
+               (SELECT s.stock_value FROM public.stock_ledger_entries s
+                WHERE s.org_id = p_org AND s.warehouse_id = b.warehouse_id AND s.product_id = b.product_id
+                  AND (v_cut.org_id IS NULL OR s.entry_seq IS NULL OR s.entry_seq <= v_cut.cutover_seq)
+                ORDER BY s.entry_seq DESC NULLS LAST, s.created_at DESC, s.id DESC LIMIT 1) AS replay
+        FROM public.bins b WHERE b.org_id = p_org) d
+  WHERE d.v <> d.s;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_bins) b WHERE b->>'status' = 'CUTOVER_BIN_DRIFT_UNEXPLAINED') THEN
+    v_blocking := v_blocking || 'CUTOVER_BIN_DRIFT_UNEXPLAINED'::text;
+  END IF;
+
+  -- ت8-ط: every WIP log against the net of its own movements, key by key.
+  WITH k AS (
+    SELECT w.id, w.mo_id, w.stage_id, w.period_start, COALESCE(w.cost_material, 0) AS stored,
+           COALESCE((SELECT sum(CASE WHEN m.kind IN ('return', 'backflush_reversal') THEN -m.value ELSE m.value END)
+                     FROM wardah_internal.mfg_issue_movements_207 m WHERE m.stage_wip_log_id = w.id), 0) AS rebuilt
+    FROM public.stage_wip_log w WHERE w.org_id = p_org
+  )
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('stage_wip_log_id', k.id, 'mo_id', k.mo_id, 'stage_id', k.stage_id,
+           'period_start', k.period_start, 'cost_material', k.stored, 'movements_net', k.rebuilt,
+           'difference', k.stored - k.rebuilt, 'status', 'CUTOVER_WIP_UNEXPLAINED') ORDER BY k.id)
+           FILTER (WHERE k.stored <> k.rebuilt), '[]'::jsonb),
+         jsonb_build_object('account_id', v_wip_acc,
+           'ledger', COALESCE((SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
+                               WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = v_wip_acc
+                                 AND (v_cut.org_id IS NULL OR g.entry_date < v_cut.cutover_date)), 0),
+           'opening', COALESCE(sum(round(k.stored, 2)), 0), 'cost_material', COALESCE(sum(k.stored), 0),
+           'rounding', COALESCE(sum(round(k.stored, 2)), 0) - COALESCE(sum(k.stored), 0))
+  INTO v_wip_keys, v_wip FROM k;
+  v_wip := v_wip || jsonb_build_object('cutover_line', (v_wip->>'opening')::numeric - (v_wip->>'ledger')::numeric);
+  IF jsonb_array_length(v_wip_keys) > 0 THEN
+    v_blocking := v_blocking || 'CUTOVER_WIP_UNEXPLAINED'::text;
+  END IF;
+  IF jsonb_array_length(v_missing) > 0 THEN
+    v_blocking := v_blocking || 'CUTOVER_OPENING_MISSING'::text;
+  END IF;
+
+  RETURN jsonb_build_object('org_id', p_org, 'mode', v_mode, 'cutover_date', v_date,
+    'executed', CASE WHEN v_mode = 'p2' THEN jsonb_build_object('cutover_date', v_cut.cutover_date, 'cutover_seq', v_cut.cutover_seq) END,
+    'ready', cardinality(v_blocking) = 0, 'blocking', to_jsonb(v_blocking),
+    'unconverted_writers', v_writers, 'warehouse_sources_diverging', v_sources,
+    'accounts', v_accounts, 'bins_drift', v_bins, 'wip', v_wip, 'wip_keys_unexplained', v_wip_keys,
+    'accounts_missing_opening', v_missing);
+END
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_cutover_report_core_214(uuid,date) FROM PUBLIC, anon, authenticated, service_role;
+
+CREATE FUNCTION public.rpc_inventory_gl_cutover_report_214(p_org_id uuid, p_cutover_date date DEFAULT NULL)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+BEGIN
+  PERFORM public.wardah_assert_org_member(p_org_id);
+  PERFORM public.wardah_178_assert_permission(p_org_id, 'reports.financial.read');
+  RETURN wardah_internal.inventory_gl_cutover_report_core_214(p_org_id, p_cutover_date);
+END
+$fn$;
+REVOKE ALL ON FUNCTION public.rpc_inventory_gl_cutover_report_214(uuid,date) FROM PUBLIC, anon, service_role;
+GRANT EXECUTE ON FUNCTION public.rpc_inventory_gl_cutover_report_214(uuid,date) TO authenticated;
+
+-- The cutover: explicit key only (§4.11), the gate FOR UPDATE as its first lock (§4.7.1), then the checks under it,
+-- before any write. In 214 the writers gate always refuses (s2: CUTOVER_WRITERS_NOT_CONVERTED, with every other
+-- blocking reason of the report in the detail), so 214 writes nothing here: the writing body (alignment rows, the
+-- single cutover entry, openings, cutover_seq and the final check (ح)) comes with the migration that converts the
+-- remaining writers (ت10-ب), which replaces this function by fingerprint. The organization stays in mode none.
+CREATE FUNCTION public.rpc_execute_inventory_gl_cutover_214(p_org_id uuid, p_cutover_date date,
+  p_classifications jsonb DEFAULT '[]'::jsonb, p_drift_classifications jsonb DEFAULT '[]'::jsonb,
+  p_idempotency_key text DEFAULT NULL)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_key text := wardah_internal.mfg_text_norm_213(p_idempotency_key);
+  v_report jsonb;
+BEGIN
+  PERFORM public.wardah_assert_org_member(p_org_id);
+  PERFORM wardah_internal.require_explicit_grant_214(p_org_id, 'accounting.inventory_cutover.execute');
+  IF p_cutover_date IS NULL OR v_key IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'CUTOVER_PARAMETERS_REQUIRED';
+  END IF;
+  PERFORM 1 FROM wardah_internal.inventory_gl_gates_214 WHERE org_id = p_org_id FOR UPDATE;
+  IF NOT FOUND THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'INVENTORY_GL_GATE_MISSING';
+  END IF;
+  IF EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_cutover_214 c WHERE c.org_id = p_org_id) THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'CUTOVER_ALREADY_EXECUTED';
+  END IF;
+  v_report := wardah_internal.inventory_gl_cutover_report_core_214(p_org_id, p_cutover_date);
+  IF v_report->'blocking' ? 'CUTOVER_WRITERS_NOT_CONVERTED' THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'CUTOVER_WRITERS_NOT_CONVERTED',
+      DETAIL = jsonb_build_object('blocking', v_report->'blocking', 'unconverted_writers', v_report->'unconverted_writers')::text;
+  END IF;
+  -- Unreachable in 214 (see above); refused rather than half-done if the writers gate ever opens without the body.
+  RAISE EXCEPTION USING ERRCODE = '0A000', MESSAGE = 'CUTOVER_EXECUTION_NOT_IN_214',
+    DETAIL = (v_report->'blocking')::text;
+END
+$fn$;
+REVOKE ALL ON FUNCTION public.rpc_execute_inventory_gl_cutover_214(uuid,date,jsonb,jsonb,text) FROM PUBLIC, anon, service_role;
+GRANT EXECUTE ON FUNCTION public.rpc_execute_inventory_gl_cutover_214(uuid,date,jsonb,jsonb,text) TO authenticated;
 
 SELECT pg_temp.m214_edit('public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[])', 'RECONCILIATION',
   ARRAY[
@@ -1985,6 +2459,10 @@ BEGIN
        IS DISTINCT FROM E'\nBEGIN\n  RETURN;\nEND\n' THEN
     RAISE EXCEPTION 'M214_POSTFLIGHT_ENGINE_HOOK';
   END IF;
+  IF (SELECT prosrc FROM pg_proc WHERE oid = 'wardah_internal.rounding_year_fiscal_start_frozen_214(uuid)'::regprocedure)
+       IS DISTINCT FROM E'\n  SELECT false\n' THEN
+    RAISE EXCEPTION 'M214_POSTFLIGHT_Q9_HOOK';
+  END IF;
   IF (SELECT count(*) FROM public.permissions WHERE permission_key IN ('inventory.warehouse_account.remap',
         'accounting.inventory_cutover.execute', 'accounting.rounding_year.close', 'accounting.rounding_year.reopen')) <> 4
      OR position('''accounting.rounding_year.reopen''' IN
@@ -2015,8 +2493,12 @@ REVOKE ALL ON FUNCTION
   public.wardah_apply_stock_incoming_value_214(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid),
   wardah_internal.append_only_guard_214(),
   wardah_internal.inventory_gl_account_historical_214(uuid,uuid),
+  wardah_internal.inventory_gl_assert_postable_214(uuid,uuid,text),
+  wardah_internal.inventory_gl_union_accounts_214(uuid),
+  wardah_internal.inventory_gl_unconverted_writers_214(),
   wardah_internal.inventory_gl_assert_period_214(uuid,date),
   wardah_internal.inventory_gl_control_account_guard_214(),
+  wardah_internal.inventory_gl_cutover_report_core_214(uuid,date),
   wardah_internal.inventory_gl_event_account_214(uuid,text),
   wardah_internal.inventory_gl_gate_held_214(uuid),
   wardah_internal.inventory_gl_gate_take_214(uuid),
@@ -2038,6 +2520,9 @@ REVOKE ALL ON FUNCTION
   wardah_internal.rounding_year_closed_line_guard_214(),
   wardah_internal.rounding_year_engine_gate_214(uuid,integer,text),
   wardah_internal.rounding_year_entry_forgery_guard_214(),
+  wardah_internal.rounding_year_fiscal_start_frozen_214(uuid),
+  wardah_internal.rounding_accounts_214(uuid),
+  wardah_internal.rounding_mapping_register_214(),
   wardah_internal.rounding_year_entry_shape_214(),
   wardah_internal.rounding_year_lock_periods_214(uuid,integer,boolean),
   wardah_internal.rounding_year_state_214(uuid,integer),

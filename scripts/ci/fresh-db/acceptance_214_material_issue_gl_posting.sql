@@ -536,6 +536,17 @@ BEGIN
 END
 $fn$;
 
+-- ق9 (owner 2026-12-07): until fiscal_year_start is frozen the rounding close and reopen are refused, without effect.
+SELECT pg_temp.refused(format('SELECT pg_temp.close_year(%L, %s)', '52140214-0000-0000-0000-000000000a04', current_setting('f.y')),
+                       'ROUNDING_YEAR_FISCAL_START_NOT_FROZEN', 'Y14a close refused until ق9 (fiscal_year_start frozen)');
+SELECT pg_temp.refused(format('SELECT pg_temp.reopen_year(%L, %s)', '52140214-0000-0000-0000-000000000a04', current_setting('f.y')),
+                       'ROUNDING_YEAR_FISCAL_START_NOT_FROZEN', 'Y14b reopen refused until ق9');
+SELECT pg_temp.ok((SELECT prosrc = E'\n  SELECT false\n' FROM pg_proc
+                   WHERE oid = 'wardah_internal.rounding_year_fiscal_start_frozen_214(uuid)'::regprocedure),
+                  'Y14c the ق9 hook body in 214 is SELECT false');
+-- The rest of Y runs as after ق9: the owner stands in for the ق9 migration inside this test transaction only.
+CREATE OR REPLACE FUNCTION wardah_internal.rounding_year_fiscal_start_frozen_214(p_org uuid) RETURNS boolean
+LANGUAGE sql STABLE SECURITY DEFINER SET search_path = '' AS $fn$ SELECT true $fn$;
 SELECT pg_temp.refused(format('SELECT pg_temp.close_year(%L, %s)', '52140214-0000-0000-0000-000000000a06', current_setting('f.y')),
                        'PERMISSION_DENIED', 'Y12a the org admin without accounting.rounding_year.close');
 SELECT pg_temp.refused(format('SELECT pg_temp.close_year(%L, %s, '' '')', '52140214-0000-0000-0000-000000000a04', current_setting('f.y')),
