@@ -7835,6 +7835,8 @@ export type Database = {
           created_by: string | null
           docstatus: number | null
           entry_seq: number | null
+          gl_account_id: string | null
+          gl_amount: number | null
           id: string
           incoming_rate: number | null
           is_cancelled: boolean | null
@@ -7868,6 +7870,8 @@ export type Database = {
           created_by?: string | null
           docstatus?: number | null
           entry_seq?: number | null
+          gl_account_id?: string | null
+          gl_amount?: number | null
           id?: string
           incoming_rate?: number | null
           is_cancelled?: boolean | null
@@ -7901,6 +7905,8 @@ export type Database = {
           created_by?: string | null
           docstatus?: number | null
           entry_seq?: number | null
+          gl_account_id?: string | null
+          gl_amount?: number | null
           id?: string
           incoming_rate?: number | null
           is_cancelled?: boolean | null
@@ -7927,6 +7933,13 @@ export type Database = {
           warehouse_id?: string
         }
         Relationships: [
+          {
+            foreignKeyName: "stock_ledger_entries_gl_account_id_fkey"
+            columns: ["gl_account_id"]
+            isOneToOne: false
+            referencedRelation: "gl_accounts"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "stock_ledger_entries_org_id_fkey"
             columns: ["org_id"]
@@ -11165,6 +11178,15 @@ export type Database = {
         }
         Returns: Json
       }
+      rpc_close_rounding_year_214: {
+        Args: {
+          p_fiscal_year: number
+          p_org_id: string
+          p_reason: string
+          p_retained_earnings_account: string
+        }
+        Returns: Json
+      }
       rpc_close_stage_wip_194: { Args: { p_wip_id: string }; Returns: Json }
       rpc_complete_manufacturing_order: {
         Args: { p_payload: Json }
@@ -11321,6 +11343,16 @@ export type Database = {
         Returns: Json
       }
       rpc_delete_org_role: { Args: { p_payload: Json }; Returns: Json }
+      rpc_execute_inventory_gl_cutover_214: {
+        Args: {
+          p_classifications?: Json
+          p_cutover_date: string
+          p_drift_classifications?: Json
+          p_idempotency_key?: string
+          p_org_id: string
+        }
+        Returns: Json
+      }
       rpc_generate_fiscal_periods: {
         Args: { p_tenant?: string; p_year: number }
         Returns: Json
@@ -11398,6 +11430,10 @@ export type Database = {
       }
       rpc_ignore_uom_backfill_issue: {
         Args: { p_issue_id: string; p_note?: string; p_org_id: string }
+        Returns: Json
+      }
+      rpc_inventory_gl_cutover_report_214: {
+        Args: { p_cutover_date?: string; p_org_id: string }
         Returns: Json
       }
       rpc_list_closed_order_late_effects_213: {
@@ -11647,7 +11683,22 @@ export type Database = {
         Args: { p_draft_id: string; p_org_id: string; p_reason: string }
         Returns: Json
       }
+      rpc_remap_warehouse_inventory_account_214: {
+        Args: {
+          p_event_date: string
+          p_idempotency_key: string
+          p_new_account_id: string
+          p_org_id: string
+          p_reason: string
+          p_warehouse_id: string
+        }
+        Returns: Json
+      }
       rpc_remove_org_member: { Args: { p_payload: Json }; Returns: Json }
+      rpc_reopen_rounding_year_214: {
+        Args: { p_fiscal_year: number; p_org_id: string; p_reason: string }
+        Returns: Json
+      }
       rpc_replace_user_roles: { Args: { p_payload: Json }; Returns: Json }
       rpc_reset_customer_receipt_to_draft: {
         Args: { p_reason: string; p_receipt_id: string }
@@ -12317,6 +12368,21 @@ export type Database = {
             }
             Returns: Json
           }
+      wardah_apply_stock_incoming_value_214: {
+        Args: {
+          p_org: string
+          p_posting_date: string
+          p_product: string
+          p_qty: number
+          p_source_line_id: string
+          p_value: number
+          p_voucher_id: string
+          p_voucher_number: string
+          p_voucher_type: string
+          p_warehouse: string
+        }
+        Returns: Json
+      }
       wardah_apply_stock_outgoing:
         | {
             Args: {

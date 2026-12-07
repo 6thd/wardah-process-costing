@@ -1,0 +1,402 @@
+name: Issue GL Posting 214 Acceptance
+
+# Migration 214 (design docs/db/ISSUE_GL_POSTING_214_DESIGN.md approved at 70a5d125; P2 rounding policy of #348):
+# material issue GL posting under P2 behind a per-organization gate, the rounding-account year close with the shared
+# registered period-end poster, the explicit-grant warehouse account remap, the legacy completion retired, the P2
+# reconciliation, and (review of 2026-12-06) the control-account guard, gate-first lock order, FIFO/LIFO queue cost
+# and unexplained negative value; (review of 2026-12-07) accounts created after the cutover (t8-f) with RED on 13e110d1, and
+# the automatic issue with its entry end to end; (owner reviews of 2026-12-07 02:42Z and 03:00Z, RED on 0519c0b7) GL-only
+# historical accounts in the reconciliation, posting refused on an inactive / non-posting account while its mapping stays
+# active, the new-warehouse guard under the gate (two sessions, both orders), the cutover report and the execute RPC that
+# refuses CUTOVER_WRITERS_NOT_CONVERTED in 214, Y10/Y11, the A4 ten-session stress, the rounding close after a mapping is
+# deactivated or moved A -> B (no false zero close), the q9 guard hook, and the deferred-trigger cost at 10/100/1,000 lines.
+# No organization reaches p2 in 214 (s2): mode p2 is entered by test fixtures only.
+# RED on 213 (acceptance refused), GREEN after 214; re-apply refused; post-214 fingerprints; real-session lock order
+# with a negative control; the earlier suites stay green (with the documented exceptions of runbook §7).
+# See sql/migrations/214_material_issue_gl_posting.sql and docs/db/ISSUE_GL_POSTING_214_RUNBOOK.md.
+# Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/214_material_issue_gl_posting.sql'
+      - 'scripts/ci/fresh-db/acceptance_214_*'
+      - 'docs/db/rounding-212-3/**'
+      - 'docs/db/ISSUE_GL_POSTING_214_*'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/issue-gl-posting-214-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Issue GL posting (214)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Reference calculator (P2 rounding policy, #348)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -I docs/db/rounding-212-3/reference_212_3.py | tee /tmp/ref.out
+          tail -n 1 /tmp/ref.out | grep -q 'ALL CHECKS PASSED'
+
+      - name: Resolve Baseline pair and the chain before 214
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 214)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          test "$(sed -n '/^213_late_costing_period.sql$/,$p' /tmp/chain_order_full.txt | head -n 2 | tr '\n' ' ')" \
+            = '213_late_costing_period.sql 214_material_issue_gl_posting.sql '
+          sed '/^214_material_issue_gl_posting.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre214_order.txt
+
+      - name: Build fresh database through 213
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_213
+          psql -v ON_ERROR_STOP=1 -d wardah_213 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_213 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_213 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_213.txt PGDATABASE=wardah_213 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre214_order.txt
+
+      - name: RED on 213 (acceptance refused before 214)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_213 red_213
+          if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d red_213 -f acceptance_214_material_issue_gl_posting.sql ) > /tmp/red.out 2>&1; then
+            echo "214 acceptance unexpectedly passed before 214"; exit 1
+          fi
+          grep -q 'GL214_NOT_APPLIED' /tmp/red.out
+
+      - name: Apply 214 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_213 wardah_214
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d wardah_214 -f sql/migrations/214_material_issue_gl_posting.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_214 \
+               -f sql/migrations/214_material_issue_gl_posting.sql > /tmp/reapply.out 2>&1; then
+            echo "re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M214_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Post-214 body fingerprints (runbook §4)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_214 -c 'SET search_path TO pg_catalog' \
+            -f scripts/ci/fresh-db/acceptance_214_fingerprints.sql > /tmp/fp_got.txt
+          diff -u scripts/ci/fresh-db/acceptance_214_fingerprints.expected /tmp/fp_got.txt
+
+      - name: Run Migration 214 acceptance (GREEN)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_214 acc_214
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_214 -f acceptance_214_material_issue_gl_posting.sql ) 2>&1 | tee /tmp/acc214.out
+          grep -q 'GL214 ACCEPTANCE: ALL PASS' /tmp/acc214.out
+          ! grep -q 'GL214_FAIL' /tmp/acc214.out
+
+      - name: Review 2026-12-07 P1 (t8-f) — RED on the 214 body of 13e110d1, GREEN now
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 13e110d168f4e43d00613b59d18ff3538b526c15
+          git show 13e110d168f4e43d00613b59d18ff3538b526c15:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_13e110d1.sql
+          createdb -T wardah_213 red_p1
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_p1 -f /tmp/214_at_13e110d1.sql
+          if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d red_p1 -f acceptance_214_new_accounts.sql ) > /tmp/red_p1.out 2>&1; then
+            echo "new-account acceptance unexpectedly passed on 13e110d1"; exit 1
+          fi
+          grep -E 'GL214_NEW_ACCOUNTS_FAIL \(16 of 33 checks\)' /tmp/red_p1.out
+          grep -E 'FAIL (N0c|N1c|N3c|N5a|N6c|H2|H4) ' /tmp/red_p1.out
+          createdb -T wardah_214 acc_p1
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_p1 -f acceptance_214_new_accounts.sql ) 2>&1 | tee /tmp/acc_p1.out
+          grep -q 'GL214_NEW_ACCOUNTS: ALL PASS (33 checks)' /tmp/acc_p1.out
+
+      - name: Owner reviews 2026-12-07 (02:42Z, 03:00Z) — RED on the 214 body of 0519c0b7
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 0519c0b7298d15cf29b3fa2d36053559233efa00
+          git show 0519c0b7298d15cf29b3fa2d36053559233efa00:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_0519c0b7.sql
+          createdb -T wardah_213 red_0519
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_0519 -f /tmp/214_at_0519c0b7.sql
+          red() { # $1 file, $2 expected summary (ERE)
+            createdb -T red_0519 red_x
+            if ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d red_x -f "$1" ) > "/tmp/red_$1.out" 2>&1; then
+              echo "$1 unexpectedly passed on 0519c0b7"; exit 1
+            fi
+            grep -E "$2" "/tmp/red_$1.out"
+            dropdb red_x
+          }
+          # P1: GL-only historical accounts 1394 (zero) and 1395 (50.00) missing from the reconciliation.
+          red acceptance_214_new_accounts.sql 'GL214_NEW_ACCOUNTS_FAIL \(3 of 33 checks\)'
+          grep -E 'FAIL (N0e|N0f|N6g) ' /tmp/red_acceptance_214_new_accounts.sql.out
+          # P2: posting accepted on an inactive / allow_posting = false account with its mapping active.
+          red acceptance_214_postable_accounts.sql 'GL214_POSTABLE_FAIL \(15 of 30 checks\)'
+          # Rounding close review: false zero close accepted (F1b, F1d), A -> B not spanned (F2b, F2c, F2g).
+          red acceptance_214_rounding_close_review.sql 'GL214_ROUNDING_CLOSE_FAIL \(6 of 14 checks\)'
+          grep -E 'FAIL (F1b|F1d) ' /tmp/red_acceptance_214_rounding_close_review.sql.out
+          # Section 8.1: the cutover report RPC did not exist.
+          red acceptance_214_cutover_report.sql 'GL214_CUTOVER_REPORT_FAIL \(1 of 1 checks\): rpc_inventory_gl_cutover_report_214 does not exist'
+          # P3: the new-warehouse insert did not take the gate (each order separately).
+          for c in Wa Wb; do
+            if PGDATABASE=red_0519 S214_CASES=$c bash scripts/ci/fresh-db/acceptance_214_sessions.sh > "/tmp/red_s_$c.out" 2>&1; then
+              echo "sessions $c unexpectedly passed on 0519c0b7"; exit 1
+            fi
+            grep -E "S214_FAIL: $c .*not blocked" "/tmp/red_s_$c.out"
+          done
+          # Deferred guard cost O(N^2) in the entry's lines: the 100-line COMMIT bound is exceeded.
+          if PGDATABASE=red_0519 PG213=wardah_213 PERF_SIZES="10 100" PERF_RUNS=1 \
+               bash scripts/ci/fresh-db/acceptance_214_perf.sh > /tmp/red_perf.out 2>&1; then
+            cat /tmp/red_perf.out; echo "perf unexpectedly within bounds on 0519c0b7"; exit 1
+          fi
+          cat /tmp/red_perf.out
+          grep -q 'PERF214_COMMIT_BOUND_EXCEEDED' /tmp/red_perf.out
+
+      - name: Owner reviews 2026-12-07 — GREEN (postable accounts, cutover report, rounding close review)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for p in "acceptance_214_postable_accounts.sql:GL214_POSTABLE: ALL PASS (30 checks)" \
+                   "acceptance_214_cutover_report.sql:GL214_CUTOVER_REPORT: ALL PASS (22 checks)" \
+                   "acceptance_214_rounding_close_review.sql:GL214_ROUNDING_CLOSE: ALL PASS (14 checks)"; do
+            f=${p%%:*}; createdb -T wardah_214 green_x
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d green_x -f "$f" ) 2>&1 | tee "/tmp/green_$f.out"
+            grep -qF "${p#*:}" "/tmp/green_$f.out"
+            dropdb green_x
+          done
+
+      - name: Codex review on 7faf6fc1 — RED (concurrent remap on stale state; return over a pre-214 partial return; same-day order; caller temp table)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 7faf6fc1abaf6cccf756b05f3a3270949371298a
+          git show 7faf6fc1abaf6cccf756b05f3a3270949371298a:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_7faf6fc1.sql
+          createdb -T wardah_213 red_7faf
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_7faf -f /tmp/214_at_7faf6fc1.sql
+          if PGDATABASE=red_7faf PG213=wardah_213 MIG214=/tmp/214_at_7faf6fc1.sql \
+               bash scripts/ci/fresh-db/acceptance_214_codex_review.sh > /tmp/red_codex.out 2>&1; then
+            cat /tmp/red_codex.out; echo "Codex review checks unexpectedly passed on 7faf6fc1"; exit 1
+          fi
+          cat /tmp/red_codex.out
+          grep -qx 'CODEX214_REVIEW_FAIL (8 checks)' /tmp/red_codex.out
+          grep -E '^FAIL K1 .*events=2' /tmp/red_codex.out
+          grep -E '^FAIL K2 .*events=2' /tmp/red_codex.out
+          grep -E '^FAIL K3a .*INVALID_STOCK_IN_VALUE' /tmp/red_codex.out
+          dropdb red_7faf
+
+      - name: Codex review on c44b0309 — RED (movement on the remap's own day ordered by created_at; caller temp table)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin c44b03099ed7e5665c9883b1183cec223f6a4cbb
+          git show c44b03099ed7e5665c9883b1183cec223f6a4cbb:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_c44b0309.sql
+          createdb -T wardah_213 red_c44b
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_c44b -f /tmp/214_at_c44b0309.sql
+          if PGDATABASE=red_c44b PG213=wardah_213 MIG214=/tmp/214_at_c44b0309.sql \
+               bash scripts/ci/fresh-db/acceptance_214_codex_review.sh > /tmp/red_codex2.out 2>&1; then
+            cat /tmp/red_codex2.out; echo "Codex review checks unexpectedly passed on c44b0309"; exit 1
+          fi
+          cat /tmp/red_codex2.out
+          grep -qx 'CODEX214_REVIEW_FAIL (3 checks)' /tmp/red_codex2.out
+          grep -E '^FAIL K4 .*-10\.0000\|10\.0000' /tmp/red_codex2.out
+          grep -E '^FAIL K5 .*-10\.0000\|10\.0000' /tmp/red_codex2.out
+          dropdb red_c44b
+
+      - name: Codex review on 306fdf01 — RED (caller-owned pg_temp table used by the SECURITY DEFINER cutover report)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 306fdf014e8647ba5fb7b9d4ce829d88553b6447
+          git show 306fdf014e8647ba5fb7b9d4ce829d88553b6447:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_306fdf01.sql
+          createdb -T wardah_213 red_306f
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_306f -f /tmp/214_at_306fdf01.sql
+          if PGDATABASE=red_306f PG213=wardah_213 MIG214=/tmp/214_at_306fdf01.sql \
+               bash scripts/ci/fresh-db/acceptance_214_codex_review.sh > /tmp/red_codex3.out 2>&1; then
+            cat /tmp/red_codex3.out; echo "Codex review checks unexpectedly passed on 306fdf01"; exit 1
+          fi
+          cat /tmp/red_codex3.out
+          grep -qx 'CODEX214_REVIEW_FAIL (1 checks)' /tmp/red_codex3.out
+          grep -E '^FAIL K6 .*none\|postgres' /tmp/red_codex3.out
+          dropdb red_306f
+
+      - name: Owner review of 4ac37173 — RED (old-writer replay not computed; warehouse with no account missing)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 4ac37173c8ad4020e5fc0764f83703f01d1e99fd
+          git show 4ac37173c8ad4020e5fc0764f83703f01d1e99fd:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_4ac37173.sql
+          if PG213=wardah_213 MIG214=/tmp/214_at_4ac37173.sql \
+               bash scripts/ci/fresh-db/acceptance_214_cutover_review.sh > /tmp/red_cr.out 2>&1; then
+            cat /tmp/red_cr.out; echo "cutover review checks unexpectedly passed on 4ac37173"; exit 1
+          fi
+          cat /tmp/red_cr.out
+          # 6 = D1, W1, W2 of that review, plus D3 / D2 per-row / D4 of the review of 3a5a57ef (no per-row check there).
+          grep -qx 'CUTOVER214_REVIEW_FAIL (6 checks)' /tmp/red_cr.out
+          grep -E '^FAIL D1 .*explained_by_old_writer\|100\.0001' /tmp/red_cr.out
+          grep -E '^PASS D2 ' /tmp/red_cr.out
+          grep -E '^FAIL W1 .*not listed' /tmp/red_cr.out
+          grep -E '^FAIL W2 ' /tmp/red_cr.out
+
+      - name: Owner review of 3a5a57ef — RED (forged issue difference -1.0001 taken for rounding)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 3a5a57ef79515eacd8c026c6ea3a5f38a094fc33
+          git show 3a5a57ef79515eacd8c026c6ea3a5f38a094fc33:sql/migrations/214_material_issue_gl_posting.sql > /tmp/214_at_3a5a57ef.sql
+          if PG213=wardah_213 MIG214=/tmp/214_at_3a5a57ef.sql \
+               bash scripts/ci/fresh-db/acceptance_214_cutover_review.sh > /tmp/red_cr2.out 2>&1; then
+            cat /tmp/red_cr2.out; echo "cutover review checks unexpectedly passed on 3a5a57ef"; exit 1
+          fi
+          cat /tmp/red_cr2.out
+          grep -qx 'CUTOVER214_REVIEW_FAIL (3 checks)' /tmp/red_cr2.out
+          grep -E '^FAIL D3 .*explained_by_old_writer\|99\.0000\|99\.0000\|0\.0001' /tmp/red_cr2.out
+          grep -E '^PASS D1 ' /tmp/red_cr2.out
+          grep -E '^PASS D2 real ' /tmp/red_cr2.out
+          grep -E '^PASS W1 ' /tmp/red_cr2.out
+          grep -E '^PASS W2 ' /tmp/red_cr2.out
+
+      - name: Owner reviews of 4ac37173 and 3a5a57ef — GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PG213=wardah_213 bash scripts/ci/fresh-db/acceptance_214_cutover_review.sh | tee /tmp/cr214.out
+          tail -n 1 /tmp/cr214.out | grep -qx 'CUTOVER214_REVIEW_OK'
+
+      - name: Codex review — GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_214 PG213=wardah_213 bash scripts/ci/fresh-db/acceptance_214_codex_review.sh | tee /tmp/codex214.out
+          tail -n 1 /tmp/codex214.out | grep -qx 'CODEX214_REVIEW_OK'
+
+      - name: Real sessions — warehouse insert vs cutover (both orders), Y10, Y11
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_214 bash scripts/ci/fresh-db/acceptance_214_sessions.sh | tee /tmp/sess214.out
+          tail -n 1 /tmp/sess214.out | grep -qx 'ISSUE_GL_POSTING_214_SESSIONS_OK'
+
+      - name: A4 — ten sessions at random moments across the cutover (no double, no loss)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_214 bash scripts/ci/fresh-db/acceptance_214_a4_stress.sh | tee /tmp/a4.out
+          tail -n 1 /tmp/a4.out | grep -qx 'ISSUE_GL_POSTING_214_A4_STRESS_OK'
+
+      - name: Deferred trigger cost — 10, 100, 1,000 lines, statement and COMMIT (214 vs 213)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_214 PG213=wardah_213 bash scripts/ci/fresh-db/acceptance_214_perf.sh | tee /tmp/perf214.out
+          tail -n 1 /tmp/perf214.out | grep -qx 'ISSUE_GL_POSTING_214_PERF_OK'
+
+      - name: Review 2026-12-07 item 2 — automatic issue with its entry (corrections, reversal, duplicates, rollback)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_214 acc_bf
+          ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_bf -f acceptance_214_backflush_gl.sql ) 2>&1 | tee /tmp/acc_bf.out
+          grep -q 'GL214 BACKFLUSH GL: ALL PASS' /tmp/acc_bf.out
+
+      - name: Run Migration 214 concurrency (real sessions; gate first; control accounts across transactions)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_214 bash scripts/ci/fresh-db/acceptance_214_concurrency.sh | tee /tmp/conc214.out
+          tail -n 1 /tmp/conc214.out | grep -qx 'ISSUE_GL_POSTING_214_CONCURRENCY_OK'
+
+      - name: Existing suites unchanged by 214 (accounting, RBAC, stock, manufacturing)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_144_base_uom_guard.sql \
+                   acceptance_145_uom_stock_write_guard.sql \
+                   acceptance_146_trusted_product_insert_guard.sql \
+                   acceptance_146_uom_master_data_hardening.sql \
+                   acceptance_147_atomic_uom_purchase_order.sql \
+                   acceptance_148_uom_partial_receipts.sql \
+                   acceptance_166_current_permission_contract.sql \
+                   acceptance_167_current_allocation_contract.sql \
+                   acceptance_168_current_tenant_cancel_contract.sql \
+                   acceptance_170_tenant_isolation_and_permission_hardening.sql \
+                   acceptance_171_ai_usage_daily.sql \
+                   acceptance_172_has_permission_exact_key_match.sql \
+                   acceptance_173_has_permission_active_role_check.sql \
+                   acceptance_174_sensitive_permission_class.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_178_journal_rbac.sql \
+                   acceptance_180_legacy_journal_approval_retirement.sql \
+                   acceptance_183_financial_report_read_rbac.sql \
+                   acceptance_184_gl_posting_integrity.sql \
+                   acceptance_185_stock_write_surface_closure.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_205_manufacturing_cost_policy_approval.sql \
+                   acceptance_210_accounting_period_rbac.sql \
+                   acceptance_212_org_local_date.sql \
+                   acceptance_212_review_guards.sql \
+                   acceptance_212_public_date_defaults.sql \
+                   acceptance_213_late_costing_period.sql \
+                   acceptance_213_review3.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_reference_uom.sql \
+                   acceptance_definer_guard_contract.sql; do
+            createdb -T wardah_214 "reg_${f%.sql}"
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+            dropdb "reg_${f%.sql}"
+          done
+          for c in 206:PRODUCTION_RECORDING_206_CONCURRENCY_OK 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK \
+                   211:MATERIAL_ISSUE_LOCAL_WIP_211_CONCURRENCY_OK 212:ORG_LOCAL_DATE_212_CONCURRENCY_OK; do
+            n=${c%%:*}; createdb -T wardah_214 "conc_$n"
+            PGDATABASE="conc_$n" bash "scripts/ci/fresh-db/acceptance_${n}_concurrency.sh" | tail -1 | grep -q "${c#*:}"
+            echo "PASS acceptance_${n}_concurrency.sh"
+            dropdb "conc_$n"
+          done
+
+      - name: Suites with documented exceptions under 214 (runbook §7)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_214 bash scripts/ci/fresh-db/acceptance_214_regression_exceptions.sh | tee /tmp/exc214.out
+          grep -q 'ISSUE_GL_POSTING_214_REGRESSION_EXCEPTIONS_OK' /tmp/exc214.out
