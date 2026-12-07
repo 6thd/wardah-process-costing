@@ -87,9 +87,14 @@ PG16) و195 (`auth_org_id`) على 214 و215 معًا — فرق بيئة لا �
 
 ## 7) الاستثناء الموثق
 
-حزمة 206 (البند 2 «الأمر أُغلق») وسكربت تزامن 206 (الترتيب 4) وما بعدهما تغلق أمرًا بتحديث مباشر `status = 'done'`، وهو ما ترفضه 215 عمدًا (ن4). يشغّل
-`acceptance_215_regression_exceptions.sh` سكربت استثناءات 214 كما هو على نسخة عطّل فيها حارسا done وحدهما
-(`zz_manufacturing_orders_done_guard_215`، `zz_manufacturing_orders_done_commit_215`)؛ كل كائنات 215 الأخرى مفعلة.
+حزم سابقة تحاكي خطوات صارت 215 تملكها حصرًا، فترفضها 215 عمدًا:
+- حزمة 206 (البند 2 «الأمر أُغلق») وسكربت تزامن 206 (الترتيب 4) وما بعدهما تغلق أمرًا بتحديث مباشر `status = 'done'` (ن4،
+  `MFG_DONE_REQUIRES_COMPLETION_215`).
+- حزمة 209 تضع حسابًا في `posted` مباشرة (تحاكي الترحيل اللاحق)، و215 لا تقبل `posted` إلا مع صف ترحيلها (`MFG_POSTED_REQUIRES_POSTING_215`).
+
+يشغّل `acceptance_215_regression_exceptions.sh` سكربت استثناءات 214 كما هو، ثم تزامن 206، على نسخة عُطّلت فيها هذه الثلاثة وحدها:
+`zz_manufacturing_orders_done_guard_215`، `zz_manufacturing_orders_done_commit_215`، `zz_mfg_stage_cost_calcs_209_posted_requires_215`؛
+كل كائنات 215 الأخرى مفعلة.
 
 ## 8) قبل أي تطبيق (غير مفوّض)
 
