@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reference model for the general annual fiscal close design (docs/db/ANNUAL_FISCAL_CLOSE_DESIGN.md).
 
-Revision 4 (owner review 3 of #350, 2026-12-06: the rounding-year controls aligned with #349 Y8/Y9;
+Revision 5 (owner, 2026-12-07: balances on previous rounding accounts are checked before the months close;
+revision 4 = review 3, the rounding-year controls aligned with #349 Y8/Y9;
 revision 3 = review 2, the two integration points with M214; revision 2 = review 1). Design only: no SQL, no database. The model
 implements the contract of the design and prints every number the acceptance tests in §13 expect.
 Every refusal is proven RED -> GREEN: the refused call leaves the whole state unchanged (entries,
@@ -33,6 +34,13 @@ Scenarios:
      I3 close refused when a period of the year is missing
      I4 close refused when a period is permanently_closed, even at a zero balance
      Each is RED with the revision-3 rule reproduced first, then RED/GREEN under revision 4.
+  J  previous rounding accounts (M214 registry: the ROUNDING_DIFFERENCE mapping moved A -> B, or deactivated):
+     J1 revision 4 closes every month with 0.01 left on A; the M214 rounding close then refuses and the
+        reclassification no longer fits (RED)
+     J2 closing a month is refused while a previous rounding account has a balance in the year; reclass, then
+        every month and the rounding year close (0.03 on B)
+     J3 mapping deactivated: month close refused; rounding close refused (no false zero close); then 0.03
+     J4 a previous account whose year movements net to zero does not block
 
 Amounts are integer halalas (1 SAR = 100). Run: python3 docs/db/annual-close/reference_annual_close.py
 """
@@ -66,7 +74,7 @@ CATEGORY = {
     "3100": "EQUITY", "3200": "EQUITY",
     "4100": "REVENUE",
     "5100": "EXPENSE", "5200": "EXPENSE", "5250": "EXPENSE", "5300": "EXPENSE",
-    "5400": "EXPENSE", "5450": "EXPENSE", "5900": "EXPENSE",
+    "5400": "EXPENSE", "5450": "EXPENSE", "5900": "EXPENSE", "5901": "EXPENSE",
 }
 PNL = {a for a, c in CATEGORY.items() if c in ("REVENUE", "EXPENSE")}
 CONTROL = {"1310", "1320", "1330"}          # inventory and WIP control accounts (union of M214)
@@ -118,13 +126,18 @@ class Org:
         self._tx = 0
         self.cur_tx: int | None = None
         self.annual_engine = True   # False = M214 alone, before the annual engine exists (H1)
-        self.rev = 4                # 2 / 3 reproduce the earlier rules for the RED proofs
+        self.rev = 5                # 2 / 3 / 4 reproduce the earlier rules for the RED proofs
+        # M214 (#349 ccbc874c): every account ever used for rounding (append-only registry) and the account of the
+        # active ROUNDING_DIFFERENCE mapping (None = mapping inactive)
+        self.round_accounts: list[str] = [ROUND]
+        self.round_mapping: str | None = ROUND
         self.admins: set[str] = set()  # organization / super admins: never a substitute for an explicit key
 
     # --- transactions: a refusal leaves the whole state unchanged ---------------------------------
     def _state(self):
         return copy.deepcopy((self.entries, self.periods, self.events, self.round_events,
-                              self.opening_registered, self.snapshots, self.settings, self.fy_start_month))
+                              self.opening_registered, self.snapshots, self.settings, self.fy_start_month,
+                              self.round_accounts, self.round_mapping))
 
     def atomic(self, fn, *args, **kw):
         saved = self._state()
@@ -134,7 +147,8 @@ class Org:
             return fn(*args, **kw)
         except Refused:
             (self.entries, self.periods, self.events, self.round_events,
-             self.opening_registered, self.snapshots, self.settings, self.fy_start_month) = saved
+             self.opening_registered, self.snapshots, self.settings, self.fy_start_month,
+             self.round_accounts, self.round_mapping) = saved
             raise
         finally:
             self.cur_tx = None
@@ -182,6 +196,21 @@ class Org:
     def cycle(self, fy: int) -> int:
         return 1 + sum(1 for e in self.events if e["fy"] == fy and e["kind"] == "reopen")
 
+    def rounding_set(self) -> set[str]:
+        """Accounts treated as rounding accounts: revision 5 = the whole M214 registry; before, 5900 only."""
+        return set(self.round_accounts) if self.rev >= 5 else {ROUND}
+
+    def remap_rounding(self, new: str | None) -> None:
+        """M214: the ROUNDING_DIFFERENCE mapping moves to `new` (None = deactivated); the registry only grows."""
+        if new is not None and new not in self.round_accounts:
+            self.round_accounts.append(new)
+        self.round_mapping = new
+
+    def previous_rounding_nonzero(self, fy: int) -> list[str]:
+        """Review 4: rounding accounts other than the active mapping's with a nonzero balance in the year."""
+        fs, fe = self.fy_bounds(fy)
+        return sorted(a for a in self.round_accounts if a != self.round_mapping and self.balance(a, fe, fs) != 0)
+
     def round_state(self, fy: int) -> str:
         evs = [e for e in self.round_events if e["fy"] == fy]
         return evs[-1]["kind"] if evs else "open"
@@ -215,7 +244,7 @@ class Org:
             raise Refused("UNBALANCED_ENTRY")
         if any(a not in CATEGORY for a in lines):
             raise Refused("ACCOUNT_INVALID")
-        if ROUND in lines and self.round_state(self.fy_of(d)) == "close" and not ref.startswith("ROUNDING_YEAR"):
+        if self.rounding_set() & set(lines) and self.round_state(self.fy_of(d)) == "close" and not ref.startswith("ROUNDING_YEAR"):
             raise Refused("ROUNDING_YEAR_CLOSED")
         eid = len(self.entries) + 1
         self.entries.append({"id": eid, "date": d, "lines": lines, "ref": ref, "tx": self.cur_tx})
@@ -276,6 +305,12 @@ class Org:
             self.need(actor, "accounting.periods.reopen")
             if self.year_state(fy) in ("prelim_close", "final_close"):
                 raise Refused("PERIOD_REOPEN_REQUIRES_YEAR_REOPEN")
+        if target == "closed" and cur == "open" and self.rev >= 5:
+            # review 4 (owner, 2026-12-07): before a month closes, a balance left on a previous rounding account
+            # (mapping moved A -> B, or deactivated) must be reclassified while the year still has an open month
+            prev = self.previous_rounding_nonzero(fy)
+            if prev:
+                raise Refused("ROUNDING_PREVIOUS_ACCOUNT_BALANCE_NONZERO:" + ",".join(prev))
         self.periods[(fy, idx)] = target
 
     # --- M214 §4.4 contract (rounding account), with q7 explicit keys ------------------------------
@@ -293,12 +328,22 @@ class Org:
             self._rounding_close_checks_y8_y9(fy)
         elif any(self.period_status(d) == "open" for d in self._year_dates(fy)):
             raise Refused("ROUNDING_YEAR_PERIODS_OPEN")
-        if self.balance(ROUND, fs - dt.timedelta(days=1)) != 0:
+        acct = ROUND
+        if self.rev >= 5:
+            # M214 ccbc874c: no close without an active mapping (no false zero close), and no close of B alone
+            # while a previous rounding account still carries a balance of the year
+            if self.round_mapping is None:
+                raise Refused("ROUNDING_DIFFERENCE_MAPPING_MISSING")
+            acct = self.round_mapping
+            prev = self.previous_rounding_nonzero(fy)
+            if prev:
+                raise Refused("ROUNDING_YEAR_BALANCE_ON_OTHER_ACCOUNT:" + ",".join(prev))
+        if any(self.balance(a, fs - dt.timedelta(days=1)) != 0 for a in self.rounding_set()):
             raise Refused("ROUNDING_PRIOR_YEAR_BALANCE_NONZERO")
-        amt = self.balance(ROUND, fe, fs)
+        amt = self.balance(acct, fe, fs)
         cyc = 1 + sum(1 for e in self.round_events if e["fy"] == fy and e["kind"] == "reopen")
         ev = {"fy": fy, "kind": "close", "cycle": cyc, "amount": amt, "tx": self.cur_tx, "entry_ids": [],
-              "lines": {ROUND: -amt, RE: amt} if amt else {}}
+              "lines": {acct: -amt, RE: amt} if amt else {}}
         self.round_events.append(ev)
         self.post_registered(self.round_events, ev, "ROUNDING_YEAR_CLOSE")
 
@@ -329,7 +374,7 @@ class Org:
     def _rounding_close_checks_y8_y9(self, fy: int) -> None:
         """#349 §4.4 (3) and (4), tests Y8/Y9: sequence, zero opening, every period defined and closed."""
         fs, _ = self.fy_bounds(fy)
-        moved = {self.fy_of(e["date"]) for e in self.entries if ROUND in e["lines"] and e["date"] < fs}
+        moved = {self.fy_of(e["date"]) for e in self.entries if self.rounding_set() & set(e["lines"]) and e["date"] < fs}
         if any(self.round_state(y) != "close" for y in moved):
             raise Refused("ROUNDING_PRIOR_YEAR_NOT_CLOSED")   # movements count, even when they net to zero
         sts = [self.periods.get((fy, i)) for i in range(1, 13)]
@@ -361,6 +406,8 @@ class Org:
         b += self._readiness_periods(fy, stage)
         b += self._readiness_prior(fy, stage)
         b += self._readiness_subledgers(fy)
+        if self.rev >= 5:
+            b += ["ROUNDING_PREVIOUS_ACCOUNT_BALANCE_NONZERO:" + a for a in self.previous_rounding_nonzero(fy)]
         return b
 
     def _readiness_periods(self, fy: int, stage: str) -> list[str]:
@@ -403,7 +450,7 @@ class Org:
     def preview_close(self, fy: int) -> dict:
         """Read-only: allowed with blockers (q3)."""
         fs, fe = self.fy_bounds(fy)
-        lines = {a: -self.balance(a, fe, fs) for a in PNL if a != ROUND}
+        lines = {a: -self.balance(a, fe, fs) for a in PNL if a not in self.rounding_set()}
         return {"lines": {a: v for a, v in lines.items() if v}, "blockers": self.readiness(fy, "prelim")}
 
     def preliminary_close(self, fy: int, preparer: str, approver: str, classify: dict | None = None) -> dict:
@@ -423,7 +470,7 @@ class Org:
             raise Refused("YEAR_CLOSE_NOT_READY:" + ",".join(b))
         self._close_rounding_year(fy, approver, from_engine=True)
         fs, fe = self.fy_bounds(fy)
-        lines = {a: -self.balance(a, fe, fs) for a in PNL if a != ROUND}
+        lines = {a: -self.balance(a, fe, fs) for a in PNL if a not in self.rounding_set()}
         lines = {a: v for a, v in lines.items() if v}
         result = -sum(lines.values())
         if lines:
@@ -441,7 +488,7 @@ class Org:
         self.need(actor, "accounting.year_close.adjust")
         if self.year_state(fy) != "prelim_close":
             raise Refused("YEAR_NOT_IN_ADJUSTMENT_WINDOW")
-        if ROUND in lines:
+        if self.rounding_set() & set(lines):
             raise Refused("ADJUSTMENT_ON_ROUNDING_ACCOUNT")
         if CONTROL & set(lines):
             raise Refused("ADJUSTMENT_ON_CONTROL_ACCOUNT")
@@ -1115,6 +1162,92 @@ def scenario_i() -> None:
         i4_period_permanent(name, amt)
 
 
+# --- J: previous rounding accounts checked before the months close (owner review 4, 2026-12-07) -----------
+A_OLD, B_NEW = ROUND, "5901"
+
+
+def moved_rounding_org(rev: int, close_upto: int = 0) -> Org:
+    """2027: a sale of 100.00; rounding 0.01 on A (5900) in March; the ROUNDING_DIFFERENCE mapping moves to
+    B (5901) in May; rounding 0.02 on B in July. Months 1..close_upto closed (A is still the mapping then)."""
+    org = simple_org()
+    org.rev = rev
+    org.grant("rnd1", "accounting.rounding_year.close", "accounting.rounding_year.reopen")
+    org.generate_periods(2027)
+    org.post(D(2027, 2, 1), {"1100": 10_000, "4100": -10_000})
+    org.post(D(2027, 3, 10), {A_OLD: 1, "1100": -1})
+    for i in range(1, close_upto + 1):
+        org.set_period_status(2027, i, "closed", "acc1")
+    org.remap_rounding(B_NEW)
+    org.post(D(2027, 7, 10), {B_NEW: 2, "1100": -2})
+    return org
+
+
+def j1_trapped_after_months_closed() -> None:
+    old = moved_rounding_org(4)
+    close_all(old, 2027)
+    fs, fe = old.fy_bounds(2027)
+    check(all(old.periods[(2027, i)] == "closed" for i in range(1, 13)) and old.balance(A_OLD, fe, fs) == 1,
+          "RED   J1 revision 4 closed all twelve months with 0.01 still on the previous rounding account A")
+    old.rev = 5   # the same state under the M214 rounding-close rules (#349 ccbc874c)
+    expect_refused(old, lambda: old.rounding_close(2027, "rnd1"), "ROUNDING_YEAR_BALANCE_ON_OTHER_ACCOUNT:5900",
+                   "J1 rounding close of B with 0.01 left on A (M214 rule)")
+    expect_refused(old, lambda: old.post(D(2027, 12, 31), {B_NEW: 1, A_OLD: -1}), "PERIOD_CLOSED",
+                   "J1 ... and the reclassification A -> B no longer fits: every month is closed (needs a month reopen)")
+    check("ROUNDING_PREVIOUS_ACCOUNT_BALANCE_NONZERO:5900" in old.readiness(2027, "prelim"),
+          "J1 readiness (revision 5) reports ROUNDING_PREVIOUS_ACCOUNT_BALANCE_NONZERO:5900 as a blocker")
+
+
+def j2_checked_before_month_close() -> None:
+    org = moved_rounding_org(5, close_upto=4)
+    check(all(org.periods[(2027, i)] == "closed" for i in range(1, 5)),
+          "GREEN J2 January-April close while A is the active mapping (no previous account yet)")
+    expect_refused(org, lambda: org.set_period_status(2027, 5, "closed", "acc1"),
+                   "ROUNDING_PREVIOUS_ACCOUNT_BALANCE_NONZERO:5900", "J2 close May with 0.01 on the previous account A")
+    org.post(D(2027, 5, 31), {B_NEW: 1, A_OLD: -1})   # an ordinary reclassification while May is open
+    close_all(org, 2027)
+    org.rounding_close(2027, "rnd1")
+    fs, fe = org.fy_bounds(2027)
+    check(org.round_events[-1]["amount"] == 3 and org.balance(A_OLD, fe, fs) == 0 and org.balance(B_NEW, fe) == 0,
+          "GREEN J2 after the reclass every month closes; the rounding year closes B with 0.03; A and B at zero")
+    org.preliminary_close(2027, "acc1", "ctl1")
+    ev = org.events[-1]
+    check(A_OLD not in ev["lines"] and B_NEW not in ev["lines"] and org.balance(RE, fe) == -9_997
+          and all(org.balance(a, fe, fs) == 0 for a in PNL),
+          "GREEN J2 the year close leaves both rounding accounts to M214; retained earnings credit 99.97")
+
+
+def j3_mapping_deactivated() -> None:
+    org = moved_rounding_org(5, close_upto=4)
+    org.post(D(2027, 5, 31), {B_NEW: 1, A_OLD: -1})
+    org.remap_rounding(None)          # ROUNDING_DIFFERENCE deactivated with 0.03 posted on B
+    expect_refused(org, lambda: org.set_period_status(2027, 5, "closed", "acc1"),
+                   "ROUNDING_PREVIOUS_ACCOUNT_BALANCE_NONZERO:5901", "J3 close May with the mapping deactivated over 0.03 on B")
+    org.periods.update({(2027, i): "closed" for i in range(5, 13)})   # months closed by an earlier path
+    expect_refused(org, lambda: org.rounding_close(2027, "rnd1"), "ROUNDING_DIFFERENCE_MAPPING_MISSING",
+                   "J3 rounding close without an active mapping: refused, no false zero close")
+    org.remap_rounding(B_NEW)
+    org.rounding_close(2027, "rnd1")
+    check(org.round_state(2027) == "close" and org.round_events[-1]["amount"] == 3,
+          "GREEN J3 mapping active again: the close records 0.03, not zero")
+
+
+def j4_previous_account_netting_zero() -> None:
+    org = moved_rounding_org(5, close_upto=4)
+    org.post(D(2027, 5, 20), {A_OLD: -1, "1100": 1})   # A's year movements now net to zero
+    close_all(org, 2027)
+    org.rounding_close(2027, "rnd1")
+    check(all(org.periods[(2027, i)] == "closed" for i in range(1, 13)) and org.round_events[-1]["amount"] == 2,
+          "GREEN J4 a previous account whose year movements net to zero does not block the months; B closes 0.02")
+
+
+def scenario_j() -> None:
+    print("== J: previous rounding accounts before the months close (owner review 4) ==")
+    j1_trapped_after_months_closed()
+    j2_checked_before_month_close()
+    j3_mapping_deactivated()
+    j4_previous_account_netting_zero()
+
+
 def main() -> None:
     scenario_a()
     scenario_b()
@@ -1125,7 +1258,8 @@ def main() -> None:
     scenario_g()
     scenario_h()
     scenario_i()
-    print(f"\nALL CHECKS PASSED ({CHECKS[0]} checks, revision 4)")
+    scenario_j()
+    print(f"\nALL CHECKS PASSED ({CHECKS[0]} checks, revision 5)")
 
 
 if __name__ == "__main__":
