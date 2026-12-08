@@ -743,6 +743,12 @@ BEGIN
     ALTER TABLE wardah_internal.mfg_fg_receipt_draft_rules_215 DISABLE TRIGGER USER;
     UPDATE wardah_internal.mfg_fg_receipt_draft_rules_215 SET rules = '[{"level":"company","option":"immediate_provisional"}]'
     WHERE draft_id = pg_temp.id('draft2');
+    -- review 5: rules changed beside the RPC are not the approved revision's
+    PERFORM pg_temp.sc('admin2', '217 later: forged rules outside the approved fingerprint', format('public.rpc_approve_mfg_cost_policy_draft_205(%L, %L, %s)',
+      current_setting('mc.org'), pg_temp.id('draft2'), (SELECT revision FROM wardah_internal.mfg_cost_policy_drafts_205 WHERE id = pg_temp.id('draft2'))),
+      'MFG_FG_POLICY_RULES_NOT_IN_APPROVED_REVISION');
+    -- the forgery carried into a new revision and fingerprint too: the rule validation still refuses the option
+    UPDATE wardah_internal.mfg_cost_policy_drafts_205 SET payload_hash = 'forged', revision = revision + 1 WHERE id = pg_temp.id('draft2');
     PERFORM pg_temp.sc('admin2', '217 later: approval of immediate_provisional', format('public.rpc_approve_mfg_cost_policy_draft_205(%L, %L, %s)',
       current_setting('mc.org'), pg_temp.id('draft2'), (SELECT revision FROM wardah_internal.mfg_cost_policy_drafts_205 WHERE id = pg_temp.id('draft2'))),
       'MFG_FG_POLICY_OPTION_NOT_AVAILABLE');

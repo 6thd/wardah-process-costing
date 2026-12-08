@@ -6,7 +6,7 @@ public.rpc_classify_issue_variance_period_209(uuid,uuid,uuid,uuid,date,numeric,n
 public.rpc_classify_stage_period_variance_209(uuid,uuid,uuid,text,uuid) 2fcf1d98ee040d2be4e9d9c5cc3b9ead
 public.rpc_close_rounding_year_214(uuid,integer,uuid,text) a7313e758b17be16f8d7f566b537bc79
 public.rpc_complete_manufacturing_order(jsonb) 0968c77c6aee80a4f2f5b836bfb199ed
-public.rpc_complete_manufacturing_order_215(uuid,uuid,text) 926d1430a356cbfc16640969b2a62f6d
+public.rpc_complete_manufacturing_order_215(uuid,uuid,text) 0296df6b04a06f21231926b1d9e02bc4
 public.rpc_create_journal_entry(jsonb) e7b43a41768475b457580a216cd18ea7
 public.rpc_decide_late_qty_reconciliation_213(uuid,uuid,text,text) 4ec9a67bbd94cae24e09f97a3a40938c
 public.rpc_decide_stage_move_209(uuid,uuid,text,text) 2cff05691529c586c401b177e1a48bef
@@ -17,7 +17,7 @@ public.rpc_get_stage_cost_209(uuid,uuid) 7a49c94619deeec5041ddf2626a2caf1
 public.rpc_inventory_gl_cutover_report_214(uuid,date) 83fbe28a91ae424c68f366cb136d021c
 public.rpc_list_closed_order_late_effects_213(uuid,text) b5932b5890c5acbaf559bc839a699a9d
 public.rpc_mfg_completion_readiness_215(uuid) c498922672e38abdc79de1cb743c6975
-public.rpc_pin_mo_fg_receipt_policy_215(uuid,uuid,text,text) b626a9d6382af84ed7faf97227364320
+public.rpc_pin_mo_fg_receipt_policy_215(uuid,uuid,text,text) c39989c7d8b4aa58723fb4eabbdb88e8
 public.rpc_post_mo_period_215(uuid,uuid,date,text) 2d91f8b8f7eba099f1a7ccf1c6594759
 public.rpc_post_stage_cost_215(uuid,uuid,text,numeric) c16dc1d1cf07663e75e4fe796aa056c7
 public.rpc_record_late_qty_reconciliation_213(uuid,uuid,text,uuid) 947bdd56896626d3324075b39e38b0c7
@@ -26,11 +26,11 @@ public.rpc_record_stage_move_213(uuid,uuid,text,uuid,uuid,date,numeric,date,text
 public.rpc_record_stage_period_count_209(uuid,uuid,uuid,date,numeric,numeric,numeric,date,uuid,text,uuid) 1d09f142ac33f5007b2a0fe61b43d033
 public.rpc_remap_warehouse_inventory_account_214(uuid,uuid,uuid,date,text,text) 59e64962900611496249ba7a48d1c857
 public.rpc_reopen_rounding_year_214(uuid,integer,text) f8f7dfe0e104688f522c2deb3c0a168e
-public.rpc_set_mfg_fg_receipt_rules_215(uuid,uuid,jsonb) 96d9d218b7c97902e1b430bbcac2837a
+public.rpc_set_mfg_fg_receipt_rules_215(uuid,uuid,jsonb) e25c9462c0bc944be47f92cf880e3657
 public.rpc_set_mo_fg_warehouse_215(uuid,uuid,uuid,text) e07ecfc11e16ab3ddea083fe53e704a7
 public.rpc_set_scrap_rule_209(uuid,text,uuid,uuid,uuid,uuid,numeric,numeric,date,text,uuid) 904ffb377df58eabf7b91d02a17957c6
 public.rpc_subledger_gl_reconciliation(date,uuid,text[],text[]) 5427c7dd98eb324d6c33f2420b6f1680
-public.upsert_stage_cost_core(uuid,uuid,integer,uuid,numeric,numeric,text,numeric,numeric,numeric,text,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric) c3db48c8e2cb7dde1260989f8cb53d50
+public.upsert_stage_cost_core(uuid,uuid,integer,uuid,numeric,numeric,text,numeric,numeric,numeric,text,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric) f2efec0461144e3936a5121d8e933254
 public.wardah_apply_stock_incoming_value_214(uuid,uuid,uuid,numeric,numeric,text,uuid,text,date,uuid) 727aa58a9694a6358c3b486d7c796431
 wardah_internal.append_only_guard_214() 1639ff7543b9fea2a9637c54437a01d2
 wardah_internal.inventory_gl_account_historical_214(uuid,uuid) 3588b221dfd5a10dc51df16543623a06
@@ -58,7 +58,7 @@ wardah_internal.mfg_append_only_215() ca138bc3caab5bdde3924601d807839f
 wardah_internal.mfg_assert_recon_215(uuid,uuid) 29f69aaa6e05c0c4a563b316a5c5a36b
 wardah_internal.mfg_calc_posted_requires_215() ad53e85c035d4c1cf4527198285ef620
 wardah_internal.mfg_closed_effect_guard_213() f53d8ef7bd4e5ed015bcd614ac22180b
-wardah_internal.mfg_completion_readiness_215(uuid) 5632566f628fb3585c6c2aec3bb25038
+wardah_internal.mfg_completion_readiness_215(uuid) c19b4822b539aa19ff22f02e2cb3fa28
 wardah_internal.mfg_costing_freeze_213(uuid,uuid,date) 59ea12fe1e7b19f36e10b5b7543a1983
 wardah_internal.mfg_costing_frozen_213(uuid,uuid,date) 0b149b3e392436c3919282292ccde250
 wardah_internal.mfg_costing_period_for_cost_213(uuid,uuid,uuid,date) 76637ff1f36e7f33ce5b183921177418
@@ -67,13 +67,15 @@ wardah_internal.mfg_costing_place_213(uuid,text,uuid) 883686dd04465aeb2fa13c8355
 wardah_internal.mfg_done_commit_check_215() be06ecbc7c1d5f91d762b1bf3a879ec2
 wardah_internal.mfg_done_guard_215() fd4a21d0617fa1c698669d9c8bc2baaf
 wardah_internal.mfg_event_account_215(uuid,text,uuid,text) 2bf358a11afb1e2f47e97a7cd27edb74
-wardah_internal.mfg_fg_pin_on_cost_pin_215() 6972aeda02e2fa530c372b9ac44bad26
+wardah_internal.mfg_fg_draft_hash_215(jsonb,integer,jsonb) e3047ed5a8c164dca2d1dfdf5ac36455
+wardah_internal.mfg_fg_draft_hash_keep_215() b5f055a590763db02f93e14f381728a0
+wardah_internal.mfg_fg_pin_on_cost_pin_215() 4c681793ce50fb917fecbbc567493104
 wardah_internal.mfg_fg_receipt_check_215(uuid,uuid,uuid,uuid,uuid,numeric,uuid[],uuid) 8beaadacb82ed3e4db72fea02a4a635c
 wardah_internal.mfg_fg_receipt_doc_units_215(uuid[]) 6712fa5d2703a3f92b0eeb3b754d8d0e
 wardah_internal.mfg_fg_receipt_write_sle_215(uuid,uuid,uuid,uuid,numeric,numeric,date,text) be4e1b1150c6154822fa527064c21568
 wardah_internal.mfg_fg_receive_215(uuid,uuid,text,uuid[],bigint,text,uuid) b8f6e0c43585848df88e60daf5f53776
 wardah_internal.mfg_fg_rule_for_mo_215(uuid,uuid) 6caeeea4386dbdaaa14ad1f36968b3a9
-wardah_internal.mfg_fg_rules_on_version_215() be51912a7fa288812914ad3f547adf45
+wardah_internal.mfg_fg_rules_on_version_215() 522d1794e7de51c544c8f5d545ea25af
 wardah_internal.mfg_fg_rules_validate_215(uuid,jsonb) 6c712a2e484ab4a5310424dafc8ebdf0
 wardah_internal.mfg_has_explicit_215(uuid,text) 8575593b0b2ee29aaeda9c80f3b6742b
 wardah_internal.mfg_idem_record_215(uuid,text,text,uuid,text,jsonb,jsonb) e512bcee274aaaba21e5589b413e39ce
@@ -125,6 +127,7 @@ wardah_internal.mfg_settle_closed_effect_215(uuid,text) df87d3a74edf93a271372a1f
 wardah_internal.mfg_stage_costs_guard_215() 9a43b8fcd7ba162f35cb2f3751fa0d7e
 wardah_internal.mfg_stage_recon_215(uuid,uuid) 685211131a0e87b77975688fd3ebe5a6
 wardah_internal.mfg_text_norm_213(text) e2fcb9a4aa968faa0f61db72ceaf5ed9
+wardah_internal.mfg_uncosted_entries_215(uuid) c08ef08048356bdcd9e1a50e35bdeb2e
 wardah_internal.mfg_wip_control_gap_215(uuid) 2ca026130cf6f667bb604210ef82e01e
 wardah_internal.period_end_registered_event_214(uuid,uuid,text,text,date) 86921e45679b97f6cdd04065287557d9
 wardah_internal.post_registered_period_end_entry(regclass,uuid) 8a8a6682410efdd8ebbf0a279309b9c8

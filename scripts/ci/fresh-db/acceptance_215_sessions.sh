@@ -8,6 +8,10 @@
 #   K2s  the same with the same key: the second replays.
 #   K3   post (last calculation) holds its transaction; the completion waits, then sees the posting and completes.
 #   K3r  completion holds its transaction; a post of the same order's last calculation (new key) waits, then is refused.
+#   K4   (review 5, P1-2) the approval of a December labor input (50 h = 500.00, no December calculation) holds its
+#        transaction; the completion waits on the order lock, then is refused MFG_COMPLETE_UNCOSTED_ENTRY.
+#   K4r  the completion holds; a December labor input recorded, submitted and approved in one transaction waits, then is
+#        either refused or listed as a closed-order late effect (open until 215 settles it): never lost.
 #   C1   done without completion, the row guard disabled inside the transaction: the deferred check refuses the COMMIT
 #        (MFG_DONE_REQUIRES_COMPLETION_215); nothing persists, the guard is back enabled ALWAYS.
 #   C2   SQL-U2b at a real COMMIT: index dropped, writer writes a second row, the 215 one-row check off: the RPC returns,
@@ -23,6 +27,8 @@ DB="${SRC}_s215"
 OUT=$(mktemp -d)
 ORG=52150215-0000-0000-0000-0000000000a1
 POSTER=52150215-0000-0000-0000-000000000a07
+COUNTER=52150215-0000-0000-0000-000000000a03
+CHECKER=52150215-0000-0000-0000-000000000a04
 READER=52150215-0000-0000-0000-000000000a0a
 FAILS=0
 dropdb --if-exists "$DB" >/dev/null 2>&1
@@ -55,9 +61,19 @@ BEGIN
   PERFORM pg_temp.post(k || ' rolling', pg_temp.id(k || '.r'), lower(k) || '-r');
 END
 $fn$;
-SELECT pg_temp.build(k) FROM unnest(ARRAY['K1', 'K1s', 'K2', 'K2s', 'K3', 'K3r', 'D', 'U']) k;
-SELECT pg_temp.post(k || ' forming P(2)', pg_temp.id(k || '.f'), lower(k) || '-f') FROM unnest(ARRAY['K2', 'K2s', 'K3', 'K3r']) k;
-SELECT pg_temp.post(k || ' forming P(1)', pg_temp.id(k || '.f1'), lower(k) || '-f1') FROM unnest(ARRAY['K2', 'K2s', 'K3r']) k;
+SELECT pg_temp.build(k) FROM unnest(ARRAY['K1', 'K1s', 'K2', 'K2s', 'K3', 'K3r', 'D', 'U', 'K4', 'K4r']) k;
+SELECT pg_temp.post(k || ' forming P(2)', pg_temp.id(k || '.f'), lower(k) || '-f') FROM unnest(ARRAY['K2', 'K2s', 'K3', 'K3r', 'K4', 'K4r']) k;
+SELECT pg_temp.post(k || ' forming P(1)', pg_temp.id(k || '.f1'), lower(k) || '-f1') FROM unnest(ARRAY['K2', 'K2s', 'K3r', 'K4', 'K4r']) k;
+-- K4: a December (current month) labor input on FORM, recorded and submitted; approved in the race.
+INSERT INTO public.role_permissions (role_id, permission_id)
+SELECT r.role_id::uuid, p.id FROM (VALUES ('52150215-0000-0000-0000-0000000000c1', 'manufacturing.production_inputs.record'),
+                                          ('52150215-0000-0000-0000-0000000000c2', 'manufacturing.production_inputs.approve')) r(role_id, key)
+JOIN public.permissions p ON p.permission_key = r.key ON CONFLICT DO NOTHING;
+SELECT pg_temp.keep('K4.inp', (pg_temp.sc('counter', 'K4 labor record', format(
+  'public.rpc_record_production_input_206(%L, %L, 20, ''labor_hours'', ''run'', 50, NULL, %L, %L, NULL, gen_random_uuid())',
+  current_setting('mc.org'), pg_temp.id('K4'), now() - interval '20 minutes', now() - interval '10 minutes'))->>'id')::uuid);
+SELECT pg_temp.sc('counter', 'K4 labor submit', format('public.rpc_transition_production_entry_206(%L, ''input'', %L, ''submit'', NULL)',
+  current_setting('mc.org'), pg_temp.id('K4.inp')));
 CREATE TABLE public.t215_ids AS SELECT k, id FROM mc_ids;
 SQL
 id() { psql -X -At -d "$DB" -c "SELECT id FROM public.t215_ids WHERE k = '$1'"; }
@@ -72,12 +88,12 @@ check() { # $1 label, $2 condition (0 = pass), $3 detail
 }
 # Session A runs $2 and holds its transaction 4 s; session B runs $3 one second later and must WAIT on a lock; then both
 # finish. Leaves A's and B's output in $OUT/$1.a / .b.
-race() {
-  { printf '%s' "$(as_user "$POSTER" a215)$2; SELECT pg_sleep(4); COMMIT;"; } \
+race() { # $4 / $5: the users of A and B (default: the poster)
+  { printf '%s' "$(as_user "${4:-$POSTER}" a215)$2; SELECT pg_sleep(4); COMMIT;"; } \
     | psql -X -q -At -d "$DB" > "$OUT/$1.a" 2>&1 &
   local a=$!
   sleep 1
-  { printf '%s' "$(as_user "$POSTER" b215)$3; COMMIT;"; } | psql -X -q -At -d "$DB" > "$OUT/$1.b" 2>&1 &
+  { printf '%s' "$(as_user "${5:-$POSTER}" b215)$3; COMMIT;"; } | psql -X -q -At -d "$DB" > "$OUT/$1.b" 2>&1 &
   local b=$!
   sleep 1.5
   local w
@@ -135,6 +151,30 @@ check "K3r completion succeeds" "$(ok_out "$OUT/K3r.a" && echo 0 || echo 1)" "$(
 check "K3r late post refused" "$(grep -Eq 'STAGE_COST_ALREADY_POSTED|MFG_ORDER_ALREADY_DONE' "$OUT/K3r.b" && echo 0 || echo 1)" "$(cat "$OUT/K3r.b")"
 got=$(q "SELECT count(*) FROM wardah_internal.mfg_stage_cost_postings_215 WHERE calc_id = '$(id K3r.f1)'")
 check "K3r one posting of the calculation" "$([ "$got" = 1 ] && echo 0 || echo 1)" "$got"
+
+# K4: the approval of the December labor holds; the completion waits, then is refused.
+race K4 "SELECT public.rpc_transition_production_entry_206('$ORG', 'input', '$(id K4.inp)', 'approve', NULL)" "$(complete_sql K4 k4-done)" "$CHECKER" "$POSTER"
+check "K4 approval succeeds" "$(ok_out "$OUT/K4.a" && echo 0 || echo 1)" "$(cat "$OUT/K4.a")"
+check "K4 completion refused MFG_COMPLETE_UNCOSTED_ENTRY" "$(grep -q 'MFG_COMPLETE_UNCOSTED_ENTRY: production_input FORM' "$OUT/K4.b" && echo 0 || echo 1)" "$(cat "$OUT/K4.b")"
+got=$(q "SELECT concat_ws('/', (SELECT status FROM public.manufacturing_orders WHERE id = '$(id K4)'),
+          (SELECT status FROM wardah_internal.mfg_production_inputs_206 WHERE id = '$(id K4.inp)'),
+          (SELECT count(*) FROM wardah_internal.mfg_completions_215 WHERE mo_id = '$(id K4)'))")
+check "K4 order in progress, input approved, no completion" "$([ "$got" = in_progress/approved/0 ] && echo 0 || echo 1)" "$got"
+
+# K4r: the completion holds; the December labor (record, submit, approve in one transaction) waits, then is refused or
+# listed as a late effect of the done order.
+k4r_sql="SELECT (public.rpc_record_production_input_206('$ORG', '$(id K4r)', 20, 'labor_hours', 'run', 50, NULL, now() - interval '20 minutes', now() - interval '10 minutes', NULL, gen_random_uuid()))->>'id' AS iid \\gset
+SELECT public.rpc_transition_production_entry_206('$ORG', 'input', :'iid', 'submit', NULL);
+SELECT set_config('request.jwt.claim.sub', '$CHECKER', true);
+SELECT set_config('request.jwt.claims', '{\"sub\":\"$CHECKER\",\"role\":\"authenticated\"}', true);
+SELECT public.rpc_transition_production_entry_206('$ORG', 'input', :'iid', 'approve', NULL)"
+race K4r "$(complete_sql K4r k4r-done)" "$k4r_sql" "$POSTER" "$COUNTER"
+check "K4r completion succeeds" "$(ok_out "$OUT/K4r.a" && echo 0 || echo 1)" "$(cat "$OUT/K4r.a")"
+got=$(q "SELECT concat_ws('/', (SELECT status FROM public.manufacturing_orders WHERE id = '$(id K4r)'),
+          (SELECT count(*) FROM wardah_internal.mfg_production_inputs_206 WHERE mo_id = '$(id K4r)' AND status = 'approved' AND costing_period_start >= date_trunc('month', now() AT TIME ZONE 'Asia/Riyadh')::date),
+          (SELECT count(*) FROM wardah_internal.mfg_closed_order_late_effects_213 WHERE mo_id = '$(id K4r)' AND status = 'open' AND hours = 50))")
+check "K4r the late labor is refused (0/0) or listed open (1/1), never lost" \
+  "$(echo "$got" | grep -Eqx 'done/0/0|done/1/1' && echo 0 || echo 1)" "$got $(cat "$OUT/K4r.b")"
 
 # C1: done without completion, row guard disabled in the transaction: the deferred check refuses the real COMMIT.
 psql -X -q -At -d "$DB" > "$OUT/C1" 2>&1 <<SQL || true
@@ -215,7 +255,7 @@ SQL
 check "C4 committed p2 reconciliation balanced" "$(echo "$got" | grep -qx 'p2/true' && echo 0 || echo 1)" "$got"
 got=$(q "SELECT concat_ws('/', count(*) FILTER (WHERE status = 'done'), sum(completed_quantity) FILTER (WHERE status = 'done'))
          FROM public.manufacturing_orders WHERE org_id = '$ORG'")
-check "C4 four orders done (K2, K2s, K3, K3r), 400 units" "$(echo "$got" | grep -Eq '^4/400(\.0+)?$' && echo 0 || echo 1)" "$got"
+check "C4 five orders done (K2, K2s, K3, K3r, K4r), 500 units" "$(echo "$got" | grep -Eq '^5/500(\.0+)?$' && echo 0 || echo 1)" "$got"
 got=$(q "SELECT count(*) FROM (SELECT r.id FROM wardah_internal.mfg_fg_receipts_215 r
           JOIN public.stock_ledger_entries s ON s.id = r.sle_id
           WHERE s.actual_qty <> r.units OR s.voucher_id <> r.id

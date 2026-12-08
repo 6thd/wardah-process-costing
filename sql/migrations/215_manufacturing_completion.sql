@@ -86,6 +86,11 @@ BEGIN
      IS DISTINCT FROM 'UNIQUE (org_id, manufacturing_order_id, stage_number)' THEN
     RAISE EXCEPTION 'M215_FROZEN_STAGE_COSTS_UNIQUE_DRIFT';
   END IF;
+  -- Review 5: the legacy stage_costs writer that 215 retires, at its 120 body.
+  IF (SELECT md5(prosrc) FROM pg_proc WHERE oid = to_regprocedure('public.upsert_stage_cost_core(uuid,uuid,integer,uuid,numeric,numeric,text,numeric,numeric,numeric,text,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric)'))
+     IS DISTINCT FROM 'c3db48c8e2cb7dde1260989f8cb53d50' THEN
+    RAISE EXCEPTION 'M215_FROZEN_UPSERT_STAGE_COST_CORE_DRIFT';
+  END IF;
   IF EXISTS (SELECT 1 FROM public.permissions
              WHERE permission_key IN ('manufacturing.costing.post', 'manufacturing.orders.complete')) THEN
     RAISE EXCEPTION 'M215_PERMISSION_KEYS_UNEXPECTED';
@@ -272,6 +277,16 @@ CREATE TABLE wardah_internal.mfg_fg_receipt_draft_rules_215 (
   created_by uuid NOT NULL,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+-- Review 5, P2: the cost policy versions that exist when 215 is applied. Only these may stay without FG receipt rules
+-- (their orders take the late pin); every version created later carries a company rule, or its approval is refused.
+-- Filled once below; no row is added, changed or removed afterwards.
+CREATE TABLE wardah_internal.mfg_fg_historical_versions_215 (
+  policy_version_id uuid PRIMARY KEY REFERENCES wardah_internal.mfg_cost_policy_versions(id),
+  org_id uuid NOT NULL REFERENCES public.organizations(id),
+  recorded_at timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO wardah_internal.mfg_fg_historical_versions_215 (policy_version_id, org_id)
+SELECT v.id, v.org_id FROM wardah_internal.mfg_cost_policy_versions v;
 CREATE TABLE wardah_internal.mo_fg_receipt_pins_215 (
   mo_id uuid PRIMARY KEY REFERENCES public.manufacturing_orders(id),
   org_id uuid NOT NULL REFERENCES public.organizations(id),
@@ -334,7 +349,8 @@ CREATE TABLE wardah_internal.mfg_completion_txn_markers_215 (
 REVOKE ALL ON wardah_internal.mfg_wip_account_pin_215, wardah_internal.mfg_idempotency_keys_215,
   wardah_internal.mfg_stage_cost_postings_215, wardah_internal.mfg_fg_receipts_215, wardah_internal.mfg_fg_receipt_sources_215,
   wardah_internal.mfg_fg_receipt_rules_215, wardah_internal.mfg_fg_receipt_draft_rules_215, wardah_internal.mo_fg_receipt_pins_215,
-  wardah_internal.mfg_completions_215, wardah_internal.mfg_wip_stage_ledger_215, wardah_internal.mfg_completion_txn_markers_215
+  wardah_internal.mfg_completions_215, wardah_internal.mfg_wip_stage_ledger_215, wardah_internal.mfg_completion_txn_markers_215,
+  wardah_internal.mfg_fg_historical_versions_215
   FROM PUBLIC, anon, authenticated, service_role;
 
 CREATE FUNCTION wardah_internal.mfg_append_only_215()
@@ -354,7 +370,7 @@ BEGIN
   FOREACH v_t IN ARRAY ARRAY['mfg_wip_account_pin_215', 'mfg_idempotency_keys_215', 'mfg_stage_cost_postings_215',
                              'mfg_fg_receipts_215', 'mfg_fg_receipt_sources_215', 'mfg_fg_receipt_rules_215',
                              'mfg_fg_receipt_draft_rules_215', 'mo_fg_receipt_pins_215', 'mfg_completions_215',
-                             'mfg_wip_stage_ledger_215'] LOOP
+                             'mfg_wip_stage_ledger_215', 'mfg_fg_historical_versions_215'] LOOP
     EXECUTE format('CREATE TRIGGER %I BEFORE UPDATE OR DELETE ON wardah_internal.%I FOR EACH ROW '
                    'EXECUTE FUNCTION wardah_internal.mfg_append_only_215()', v_t || '_immutable', v_t);
     EXECUTE format('CREATE TRIGGER %I BEFORE TRUNCATE ON wardah_internal.%I FOR EACH STATEMENT '
@@ -364,6 +380,10 @@ BEGIN
   END LOOP;
 END
 $append_only$;
+-- The historical set is closed: no version joins it after 215.
+CREATE TRIGGER mfg_fg_historical_versions_215_no_insert BEFORE INSERT ON wardah_internal.mfg_fg_historical_versions_215
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_append_only_215();
+ALTER TABLE wardah_internal.mfg_fg_historical_versions_215 ENABLE ALWAYS TRIGGER mfg_fg_historical_versions_215_no_insert;
 
 -- ---------------------------------------------------------------------------
 -- 4. Columns (additive) and the 215 SLE receipt type.
@@ -387,6 +407,35 @@ CREATE UNIQUE INDEX stage_costs_calc_215 ON public.stage_costs (calc_id) WHERE c
 CREATE UNIQUE INDEX stage_costs_legacy_stage_215 ON public.stage_costs (org_id, manufacturing_order_id, stage_number)
   WHERE calc_id IS NULL;
 ALTER TABLE public.stage_costs DROP CONSTRAINT stage_costs_org_id_manufacturing_order_id_stage_number_key;
+
+-- Review 5 (owner decision on upsert_stage_cost_core): the legacy stage_costs writer is retired with a named refusal.
+-- Its consumers: the 120 wrapper public.upsert_stage_cost (EXECUTE to authenticated; it checks membership, then calls
+-- this core, so it now refuses too) and nothing else in the database; in the client, process-costing-service throws
+-- StageCostingUnavailableError before any call, and the repository's direct stage_costs upsert is closed by the 215
+-- client-write closure. Without this body the core would fail on the dropped constraint (42P10, ON CONFLICT with no
+-- matching unique rule) — an accident, not a decision. Same signature, result and ACL (postgres, service_role); SECURITY
+-- INVOKER now (it reads and writes nothing); the
+-- stage_costs rows it wrote stay as they are.
+CREATE OR REPLACE FUNCTION public.upsert_stage_cost_core(p_tenant uuid, p_mo uuid, p_stage integer, p_wc uuid,
+  p_good_qty numeric, p_dm numeric DEFAULT 0, p_mode text DEFAULT 'precosted'::text, p_scrap_qty numeric DEFAULT 0,
+  p_rework_qty numeric DEFAULT 0, p_input_qty numeric DEFAULT NULL::numeric, p_notes text DEFAULT NULL::text,
+  p_wip_end_qty numeric DEFAULT 0, p_wip_end_dm_completion_pct numeric DEFAULT 0, p_wip_end_cc_completion_pct numeric DEFAULT 0,
+  p_regrind_cost numeric DEFAULT 0, p_waste_credit numeric DEFAULT 0, p_wip_beginning_qty numeric DEFAULT 0,
+  p_wip_beginning_dm_completion_pct numeric DEFAULT 0, p_wip_beginning_cc_completion_pct numeric DEFAULT 0,
+  p_wip_beginning_cost numeric DEFAULT 0)
+RETURNS TABLE(stage_id uuid, total_cost numeric, unit_cost numeric, transferred_in numeric, labor_cost numeric,
+              overhead_cost numeric, eup numeric, normal_scrap_cost numeric, abnormal_scrap_cost numeric, costing_method text,
+              wip_beginning_cost numeric, current_period_cost numeric)
+LANGUAGE plpgsql
+SECURITY INVOKER
+SET search_path = public
+AS $fn$
+BEGIN
+  RAISE EXCEPTION USING ERRCODE = '0A000', MESSAGE = 'STAGE_COSTS_LEGACY_UPSERT_RETIRED_215',
+    HINT = 'stage_costs rows are written by rpc_post_stage_cost_215 from approved 209 calculations';
+END
+$fn$;
+REVOKE ALL ON FUNCTION public.upsert_stage_cost_core(uuid,uuid,integer,uuid,numeric,numeric,text,numeric,numeric,numeric,text,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric) FROM PUBLIC, anon, authenticated;
 
 -- §4.3.1 3a: one SLE row per receipt document (a new voucher type; no existing row carries it).
 CREATE UNIQUE INDEX stock_ledger_entries_fg_receipt_215 ON public.stock_ledger_entries (voucher_type, voucher_id)
@@ -1340,6 +1389,40 @@ $fn$;
 -- ---------------------------------------------------------------------------
 -- 8. The single path to `done` (design §4.7).
 -- ---------------------------------------------------------------------------
+-- Review 5, P1-2: the approved entries of an order with no posted calculation of their (stage, costing period).
+-- Counted: production records (good and spoiled units), labor and machine inputs (a count input is not read by 209),
+-- stage moves (both stages of a transfer), period counts. The costing period is the one 213 wrote at the approval
+-- (a legacy row without it: its execution month, as 209 reads it).
+CREATE FUNCTION wardah_internal.mfg_uncosted_entries_215(p_mo uuid)
+RETURNS TABLE (kind text, entry_id uuid, stage_id uuid, period_start date)
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+  WITH e AS (
+    SELECT 'production_record'::text AS kind, r.id AS entry_id, r.stage_id,
+           COALESCE(r.costing_period_start, r.execution_period_start) AS period_start
+    FROM wardah_internal.mfg_production_records_206 r WHERE r.mo_id = p_mo AND r.status = 'approved'
+    UNION ALL
+    SELECT 'production_input', i.id, i.stage_id, COALESCE(i.costing_period_start, i.execution_period_start)
+    FROM wardah_internal.mfg_production_inputs_206 i
+    WHERE i.mo_id = p_mo AND i.status = 'approved' AND i.input_kind <> 'count'
+    UNION ALL
+    SELECT 'stage_move', m.id, x.stage_id, m.period_start
+    FROM wardah_internal.mfg_stage_moves_209 m
+    CROSS JOIN LATERAL (VALUES (m.from_stage_id), (m.to_stage_id)) x(stage_id)
+    WHERE m.mo_id = p_mo AND m.status = 'approved' AND x.stage_id IS NOT NULL
+    UNION ALL
+    SELECT 'period_count', n.id, n.stage_id, n.period_start
+    FROM wardah_internal.mfg_stage_period_counts_209 n WHERE n.mo_id = p_mo AND n.status = 'approved'
+  )
+  SELECT e.kind, e.entry_id, e.stage_id, e.period_start FROM e
+  WHERE NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_stage_cost_calcs_209 c
+                    WHERE c.mo_id = p_mo AND c.stage_id = e.stage_id AND c.period_start = e.period_start
+                      AND c.state = 'posted')
+$fn$;
+
 CREATE FUNCTION public.rpc_complete_manufacturing_order_215(p_org_id uuid, p_mo_id uuid, p_idempotency_key text)
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -1453,6 +1536,19 @@ BEGIN
   END IF;
   IF EXISTS (SELECT 1 FROM wardah_internal.mfg_closed_order_late_effects_213 e WHERE e.mo_id = p_mo_id AND e.status = 'open') THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_CLOSED_ORDER_EFFECTS_OPEN';
+  END IF;
+  -- Review 5, P1-2: every approved entry that moves cost or units (production record, labor or machine input, stage
+  -- move, period count) belongs to a posted calculation of its stage and costing period; otherwise its cost or its
+  -- units would never reach WIP, the receipt or a variance (November posted, December labor approved with no December
+  -- calculation). Under the order lock, which every 206/209/213 approval takes too.
+  SELECT format('%s %s %s', u.kind, COALESCE(s.code, u.stage_id::text), to_char(u.period_start, 'YYYY-MM'))
+  INTO v_list
+  FROM wardah_internal.mfg_uncosted_entries_215(p_mo_id) u
+  LEFT JOIN public.manufacturing_stages s ON s.id = u.stage_id
+  ORDER BY u.period_start, s.order_sequence, u.kind
+  LIMIT 1;
+  IF v_list IS NOT NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_COMPLETE_UNCOSTED_ENTRY: ' || v_list;
   END IF;
   IF EXISTS (SELECT 1 FROM public.stage_wip_log w
              WHERE w.mo_id = p_mo_id AND round(COALESCE(w.cost_material, 0), 2) <> 0
@@ -1793,6 +1889,17 @@ BEGIN
 END
 $fn$;
 
+-- Review 5, P1-1: the approval fingerprint of a version draft with FG receipt rules: the 205 fingerprint
+-- md5([payload, expected latest version]) extended by the rules, so the rules are part of what the approver approves.
+CREATE FUNCTION wardah_internal.mfg_fg_draft_hash_215(p_payload jsonb, p_expected integer, p_rules jsonb)
+RETURNS text
+LANGUAGE sql
+IMMUTABLE
+SET search_path = ''
+AS $fn$
+  SELECT pg_catalog.md5(pg_catalog.jsonb_build_array(p_payload, p_expected, p_rules)::text)
+$fn$;
+
 -- Attaches the FG receipt rules to a pending 205 version draft: once per draft, by its author (the 205 approval then
 -- keeps separation of duties: the approver is another person and approves the draft with its rules).
 CREATE FUNCTION public.rpc_set_mfg_fg_receipt_rules_215(p_org_id uuid, p_draft_id uuid, p_rules jsonb)
@@ -1825,12 +1932,44 @@ BEGIN
   PERFORM wardah_internal.mfg_fg_rules_validate_215(p_org_id, p_rules);
   INSERT INTO wardah_internal.mfg_fg_receipt_draft_rules_215 (draft_id, org_id, rules, created_by)
   VALUES (p_draft_id, p_org_id, p_rules, v_uid);
+  -- Review 5, P1-1: the rules change the draft: a new revision and fingerprint (the 205 guard accepts exactly +1 with a
+  -- changed fingerprint), so an approval of the revision read before the rules is refused
+  -- (COST_POLICY_DRAFT_REVISION_CONFLICT).
+  UPDATE wardah_internal.mfg_cost_policy_drafts_205
+  SET payload_hash = wardah_internal.mfg_fg_draft_hash_215(v_d.payload, v_d.expected_latest_version_no, p_rules),
+      revision = v_d.revision + 1, updated_at = now()
+  WHERE id = p_draft_id;
   INSERT INTO public.audit_logs(org_id, user_id, action, entity_type, entity_id, new_data, metadata)
   VALUES (p_org_id, v_uid, 'manufacturing.fg_receipt_rules.set', 'mfg_cost_policy_draft', p_draft_id::text,
-          jsonb_build_object('rules', p_rules), jsonb_build_object('migration', '215', 'draft_revision', v_d.revision));
-  RETURN jsonb_build_object('draft_id', p_draft_id, 'rules', p_rules);
+          jsonb_build_object('rules', p_rules), jsonb_build_object('migration', '215', 'draft_revision', v_d.revision + 1));
+  RETURN jsonb_build_object('draft_id', p_draft_id, 'rules', p_rules, 'revision', v_d.revision + 1);
 END
 $fn$;
+
+-- Review 5, P1-1: a later 205 edit of a draft with rules keeps the rules in its fingerprint (the 205 edit computes
+-- the 205 fingerprint; this trigger runs after the 205 guard, which has already required revision + 1).
+CREATE FUNCTION wardah_internal.mfg_fg_draft_hash_keep_215()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = ''
+AS $fn$
+DECLARE
+  v_rules jsonb;
+BEGIN
+  IF OLD.status = 'draft' AND NEW.status = 'draft' THEN
+    SELECT r.rules INTO v_rules FROM wardah_internal.mfg_fg_receipt_draft_rules_215 r WHERE r.draft_id = NEW.id;
+    IF FOUND THEN
+      NEW.payload_hash := wardah_internal.mfg_fg_draft_hash_215(NEW.payload, NEW.expected_latest_version_no, v_rules);
+    END IF;
+  END IF;
+  RETURN NEW;
+END
+$fn$;
+CREATE TRIGGER zz_mfg_cost_policy_drafts_fg_hash_215
+  BEFORE UPDATE ON wardah_internal.mfg_cost_policy_drafts_205
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_fg_draft_hash_keep_215();
+ALTER TABLE wardah_internal.mfg_cost_policy_drafts_205 ENABLE ALWAYS TRIGGER zz_mfg_cost_policy_drafts_fg_hash_215;
 
 -- The 205 approval inserts the version with idempotency_key = the draft id. Rules attached to that draft become the
 -- version's rules in the same transaction; a refusal rolls the approval back.
@@ -1843,11 +1982,22 @@ AS $fn$
 DECLARE
   v_rules jsonb;
   v_r jsonb;
+  v_payload jsonb;
+  v_expected integer;
 BEGIN
   SELECT r.rules INTO v_rules FROM wardah_internal.mfg_fg_receipt_draft_rules_215 r
   WHERE r.draft_id = NEW.idempotency_key AND r.org_id = NEW.org_id;
   IF NOT FOUND THEN
-    RETURN NULL;
+    -- Review 5, P2: every version created after 215 carries its rules, with one company rule. Versions without rules
+    -- are only those recorded in mfg_fg_historical_versions_215 when 215 was applied.
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_FG_POLICY_COMPANY_DEFAULT_REQUIRED',
+      DETAIL = 'a cost policy version created after 215 needs its FG receipt rules (rpc_set_mfg_fg_receipt_rules_215)';
+  END IF;
+  -- Review 5, P1-1: the version is approved with the fingerprint that includes these rules.
+  SELECT d.payload, d.expected_latest_version_no INTO v_payload, v_expected
+  FROM wardah_internal.mfg_cost_policy_drafts_205 d WHERE d.id = NEW.idempotency_key AND d.org_id = NEW.org_id;
+  IF NOT FOUND OR NEW.payload_hash IS DISTINCT FROM wardah_internal.mfg_fg_draft_hash_215(v_payload, v_expected, v_rules) THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_FG_POLICY_RULES_NOT_IN_APPROVED_REVISION';
   END IF;
   PERFORM wardah_internal.mfg_fg_rules_validate_215(NEW.org_id, v_rules);
   FOR v_r IN SELECT x FROM jsonb_array_elements(v_rules) x LOOP
@@ -1897,7 +2047,11 @@ DECLARE
 BEGIN
   v_rule := wardah_internal.mfg_fg_rule_for_mo_215(NEW.policy_version_id, NEW.mo_id);
   IF v_rule.id IS NULL THEN
-    RETURN NULL;  -- a version without rules: the order needs a late pin (readiness lists it)
+    -- a historical version (before 215) without rules: the order needs a late pin (readiness lists it)
+    IF EXISTS (SELECT 1 FROM wardah_internal.mfg_fg_historical_versions_215 h WHERE h.policy_version_id = NEW.policy_version_id) THEN
+      RETURN NULL;
+    END IF;
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_FG_POLICY_VERSION_WITHOUT_RULES';
   END IF;
   INSERT INTO wardah_internal.mo_fg_receipt_pins_215 (mo_id, org_id, option, sources, policy_version_id, rule_id,
                                                       pin_source, pinned_on, pinned_by)
@@ -1955,6 +2109,10 @@ BEGIN
     END IF;
     v_opt := v_rule.option;
   ELSE
+    -- Review 5, P2: the explicit option is the historical exception only (a version recorded before 215).
+    IF NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_fg_historical_versions_215 h WHERE h.policy_version_id = v_cost.policy_version_id) THEN
+      RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_FG_POLICY_VERSION_WITHOUT_RULES';
+    END IF;
     IF p_option IS NULL OR p_option NOT IN ('on_completion', 'on_period_costing', 'immediate_provisional') THEN
       RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'MFG_FG_POLICY_OPTION_REQUIRED';
     END IF;
@@ -2123,7 +2281,8 @@ BEGIN
   END IF;
   SELECT count(*) INTO v_n FROM wardah_internal.mfg_cost_policy_versions v
   WHERE v.org_id = p_org AND v.withdrawn_at IS NULL
-    AND NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_fg_receipt_rules_215 r WHERE r.policy_version_id = v.id);
+    AND NOT EXISTS (SELECT 1 FROM wardah_internal.mfg_fg_receipt_rules_215 r WHERE r.policy_version_id = v.id)
+    AND EXISTS (SELECT 1 FROM wardah_internal.mfg_fg_historical_versions_215 h WHERE h.policy_version_id = v.id);
   IF v_n > 0 THEN
     v_items := v_items || jsonb_build_object('code', 'MFG_FG_POLICY_VERSION_WITHOUT_RULES', 'kind', 'info', 'count', v_n);
   END IF;
@@ -2281,6 +2440,8 @@ REVOKE ALL ON FUNCTION wardah_internal.mfg_fg_receive_215(uuid,uuid,text,uuid[],
 REVOKE ALL ON FUNCTION wardah_internal.mfg_fg_rule_for_mo_215(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_fg_rules_on_version_215() FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_fg_rules_validate_215(uuid,jsonb) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.mfg_fg_draft_hash_215(jsonb,integer,jsonb) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.mfg_fg_draft_hash_keep_215() FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_has_explicit_215(uuid,text) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_idem_record_215(uuid,text,text,uuid,text,jsonb,jsonb) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_idem_replay_215(uuid,text,text,uuid,text) FROM PUBLIC, anon, authenticated, service_role;
@@ -2295,6 +2456,7 @@ REVOKE ALL ON FUNCTION wardah_internal.mfg_release_gate_marker_215(uuid) FROM PU
 REVOKE ALL ON FUNCTION wardah_internal.mfg_settle_closed_effect_215(uuid,text) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_stage_costs_guard_215() FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_stage_recon_215(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.mfg_uncosted_entries_215(uuid) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION wardah_internal.mfg_wip_control_gap_215(uuid) FROM PUBLIC, anon, authenticated, service_role;
 REVOKE ALL ON FUNCTION public.rpc_complete_manufacturing_order_215(uuid,uuid,text) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.rpc_complete_manufacturing_order_215(uuid,uuid,text) TO authenticated;
@@ -2350,10 +2512,11 @@ BEGIN
   WHERE t.tgname IN ('zz_manufacturing_orders_done_guard_215', 'zz_manufacturing_orders_done_guard_215_truncate',
                      'zz_manufacturing_orders_done_commit_215', 'zz_mfg_stage_cost_calcs_209_posted_requires_215',
                      'zz_stage_costs_posted_rows_immutable_215', 'zz_stage_costs_posted_rows_immutable_215_truncate',
-                     'zz_mfg_cost_policy_versions_fg_rules_215', 'zz_mo_cost_policy_pins_fg_pin_215')
+                     'zz_mfg_cost_policy_versions_fg_rules_215', 'zz_mo_cost_policy_pins_fg_pin_215',
+                     'zz_mfg_cost_policy_drafts_fg_hash_215', 'mfg_fg_historical_versions_215_no_insert')
     AND t.tgenabled = 'A';
-  IF v_n <> 8 THEN
-    RAISE EXCEPTION 'M215_POSTFLIGHT_TRIGGERS (% of 8 enabled always)', v_n;
+  IF v_n <> 10 THEN
+    RAISE EXCEPTION 'M215_POSTFLIGHT_TRIGGERS (% of 10 enabled always)', v_n;
   END IF;
   -- stage_costs closed to clients
   IF has_table_privilege('authenticated', 'public.stage_costs', 'INSERT')

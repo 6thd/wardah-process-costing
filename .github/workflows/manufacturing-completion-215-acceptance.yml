@@ -99,6 +99,27 @@ jobs:
             grep -q 'MC215_NOT_APPLIED' "/tmp/red_$f.out"
           done
 
+      - name: RED on 397befc (owner review 5 cases on the reviewed body), then the database and role are dropped
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 397befc4da506383a40f9f1618ad90545d9cbc02
+          git show 397befc4da506383a40f9f1618ad90545d9cbc02:sql/migrations/215_manufacturing_completion.sql > /tmp/215_397befc.sql
+          createdb -T wardah_214 red_397
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_397 -f /tmp/215_397befc.sql
+          if ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d red_397 -f acceptance_215_review5.sql ) > /tmp/red397.out 2>&1; then
+            echo "review 5 cases unexpectedly passed on 397befc"; exit 1
+          fi
+          grep '^R5_RED' /tmp/red397.out
+          grep -q 'MC215_REVIEW5_FAILED (15 of 18 cases)' /tmp/red397.out
+          for c in 'L1 December labor 500.00' 'L2 December production record' 'L3 December stage move' 'L4 December period count' \
+                   'D1 approval of the revision read before the rules' 'D4 rules beside the RPC' 'E1 new version without rules' \
+                   'E3 version without rules, not historical' 'S1 the wrapper' 'S2 the core'; do
+            grep -q "^R5_RED $c" /tmp/red397.out || { echo "missing RED: $c"; exit 1; }
+          done
+          dropdb red_397
+          psql -v ON_ERROR_STOP=1 -q -d postgres -c 'DROP ROLE wardah_mfg_completion_215'
+
       - name: Apply 215 in one runner-owned transaction; re-apply is refused
         shell: bash
         run: |
@@ -118,10 +139,12 @@ jobs:
           psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_215 -c 'SET search_path TO pg_catalog' \
             -f scripts/ci/fresh-db/acceptance_215_fingerprints.sql > /tmp/fp_got.txt
           diff -u scripts/ci/fresh-db/acceptance_215_fingerprints.expected /tmp/fp_got.txt
-          # exactly one pre-215 body changes: the WIP section of the p2 reconciliation
+          # exactly two pre-215 bodies change: the WIP section of the p2 reconciliation, and the legacy stage_costs
+          # upsert core retired by a named refusal (review 5)
           psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_214 -c 'SET search_path TO pg_catalog' \
             -f scripts/ci/fresh-db/acceptance_215_fingerprints.sql > /tmp/fp_214.txt
-          test "$(diff /tmp/fp_214.txt /tmp/fp_got.txt | grep '^<' | cut -d' ' -f2)" = 'wardah_internal.inventory_gl_recon_p2_214(uuid,date)'
+          test "$(diff /tmp/fp_214.txt /tmp/fp_got.txt | grep '^<' | cut -d' ' -f2 | sort | tr '\n' ' ')" = \
+            'public.upsert_stage_cost_core(uuid,uuid,integer,uuid,numeric,numeric,text,numeric,numeric,numeric,text,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric) wardah_internal.inventory_gl_recon_p2_214(uuid,date) '
 
       - name: Run Migration 215 acceptance (GREEN) — W1–W7, N1–N5, A, R, M, D, readiness
         shell: bash
@@ -139,7 +162,15 @@ jobs:
           ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -d acc_215_tu -f acceptance_215_fg_receipt_match.sql ) 2>&1 | tee /tmp/acc215tu.out
           grep -q 'MC215 FG RECEIPT MATCH: ALL PASS' /tmp/acc215tu.out
 
-      - name: Real sessions and real COMMIT — K1–K3r, C1–C4
+      - name: Owner review 5 (P1-1, P1-2, P2, legacy stage_costs upsert) GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_215 acc_215_r5
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d acc_215_r5 -f acceptance_215_review5.sql ) 2>&1 | tee /tmp/acc215r5.out
+          grep -q 'MC215 REVIEW5: ALL PASS (18 cases' /tmp/acc215r5.out
+
+      - name: Real sessions and real COMMIT — K1–K4r, C1–C4
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -174,39 +205,27 @@ jobs:
                    acceptance_195_legacy_mo_quarantine.sql \
                    acceptance_200_gl_event_mapping_write_closure.sql \
                    acceptance_201_manufacturing_settings_permissions.sql \
-                   acceptance_205_manufacturing_cost_policy_approval.sql \
                    acceptance_210_accounting_period_rbac.sql \
                    acceptance_212_org_local_date.sql \
                    acceptance_212_review_guards.sql \
                    acceptance_212_public_date_defaults.sql \
-                   acceptance_213_late_costing_period.sql \
-                   acceptance_213_review3.sql \
                    acceptance_reference_rbac.sql \
                    acceptance_reference_uom.sql \
-                   acceptance_definer_guard_contract.sql \
-                   acceptance_214_material_issue_gl_posting.sql \
-                   acceptance_214_new_accounts.sql \
-                   acceptance_214_postable_accounts.sql \
-                   acceptance_214_cutover_report.sql \
-                   acceptance_214_rounding_close_review.sql \
-                   acceptance_214_backflush_gl.sql; do
+                   acceptance_definer_guard_contract.sql; do
             createdb -T wardah_215 "reg_${f%.sql}"
             ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
               || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
             echo "PASS $f"
             dropdb "reg_${f%.sql}"
           done
-          for c in 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK \
-                   211:MATERIAL_ISSUE_LOCAL_WIP_211_CONCURRENCY_OK 212:ORG_LOCAL_DATE_212_CONCURRENCY_OK; do
+          # 211 concurrency, the 214 concurrency/sessions scripts and the 205/213/214 suites create cost policy versions
+          # without FG receipt rules: they run in the exceptions step (review 5, P2; runbook §7)
+          for c in 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK 212:ORG_LOCAL_DATE_212_CONCURRENCY_OK; do
             n=${c%%:*}; createdb -T wardah_215 "conc_$n"
             PGDATABASE="conc_$n" bash "scripts/ci/fresh-db/acceptance_${n}_concurrency.sh" | tail -1 | grep -q "${c#*:}"
             echo "PASS acceptance_${n}_concurrency.sh"
             dropdb "conc_$n"
           done
-          PGDATABASE=wardah_215 bash scripts/ci/fresh-db/acceptance_214_concurrency.sh | tail -n 1 | grep -qx 'ISSUE_GL_POSTING_214_CONCURRENCY_OK'
-          echo "PASS acceptance_214_concurrency.sh"
-          PGDATABASE=wardah_215 bash scripts/ci/fresh-db/acceptance_214_sessions.sh | tail -n 1 | grep -qx 'ISSUE_GL_POSTING_214_SESSIONS_OK'
-          echo "PASS acceptance_214_sessions.sh"
 
       - name: Suites with the documented exception under 215 (runbook §7)
         shell: bash

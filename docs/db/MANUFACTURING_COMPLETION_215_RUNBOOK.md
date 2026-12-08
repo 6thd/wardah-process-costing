@@ -47,8 +47,26 @@
 3. **ترتيب أسباب رفض الإكمال:** صف WIP مفتوح (`MFG_COMPLETE_WIP_ROW_OPEN`) يُبلَّغ قبل `MFG_COMPLETE_WIP_VALUE_REMAINS`.
 4. **قيد `stage_costs` الفريد التاريخي** `(org_id, manufacturing_order_id, stage_number)` استُبدل بفهرس جزئي بالشرط نفسه على الصفوف القديمة
    (`calc_id IS NULL`)، لأن ك8 يكتب صفًا لكل حساب. نتيجة ذلك أن `public.upsert_stage_cost_core(...)` القديمة (التي تستعمل
-   `ON CONFLICT (org_id, manufacturing_order_id, stage_number)`) تفشل الآن بـ`42P10`؛ هي كاتب مباشر على جدول صار مغلقًا للعملاء في
-   التصميم نفسه. **نقطة قرار للمراجع:** إبقاؤها هكذا (فشل مغلق) أو إضافة رفض صريح باسم في migration لاحقة.
+   `ON CONFLICT (org_id, manufacturing_order_id, stage_number)`) كانت ستفشل بـ`42P10`. **قرار المالك (المراجعة 5):** أُوقفت صراحةً برفض
+   مسمّى `STAGE_COSTS_LEGACY_UPSERT_RETIRED_215` (`0A000`) عبر `CREATE OR REPLACE` بالتوقيع والنتيجة والامتيازات نفسها (postgres
+   وservice_role فقط)، بعد تثبيت بصمة جسمها من 120 في preflight (`M215_FROZEN_UPSERT_STAGE_COST_CORE_DRIFT`). المستهلكون المحصورون: الغلاف
+   `public.upsert_stage_cost` (من 120، EXECUTE لـauthenticated، يتحقق من العضوية ثم يفوّض للنواة، فيرفض الآن بالاسم نفسه)؛ لا دالة أخرى
+   في القاعدة؛ في الواجهة `process-costing-service.upsertStageCost` يرمي `StageCostingUnavailableError` قبل أي نداء، و`upsertStageCostRecord`
+   في المستودع يكتب `stage_costs` مباشرة وهي كتابة أغلقتها 215 للعملاء. على 397befc كان الغلاف يفشل أصلًا قبل الكتابة
+   (`42702 column reference "costing_method" is ambiguous`). صفوف `stage_costs` التي كتبتها لا تُمس.
+10. **المراجعة 5 — P1-1:** `rpc_set_mfg_fg_receipt_rules_215` ترفع رقم مراجعة المسودة +1 وتغيّر بصمتها إلى
+    `md5([payload, expected_latest_version_no, rules])` (`mfg_fg_draft_hash_215`؛ حارس 205 يقبل +1 مع بصمة متغيرة بالضبط)، فاعتماد القراءة
+    السابقة للقواعد يُرفض `COST_POLICY_DRAFT_REVISION_CONFLICT`. trigger `zz_mfg_cost_policy_drafts_fg_hash_215` يبقي القواعد في البصمة بعد
+    أي تعديل 205 لاحق، وtrigger الإصدار يرفض قواعد خارج البصمة المعتمدة `MFG_FG_POLICY_RULES_NOT_IN_APPROVED_REVISION`. لم تُستبدل دوال 205.
+11. **المراجعة 5 — P1-2:** الإكمال يرفض `MFG_COMPLETE_UNCOSTED_ENTRY: <النوع> <المرحلة> <الشهر>` إن وُجد مدخل معتمد بلا حساب مرحّل لـ(مرحلته،
+    فترة تحميله): سجل إنتاج، مدخل عمالة أو ماكينة (مدخل `count` لا يقرؤه 209)، حركة مرحلة (المرحلتان)، عدّ فترة
+    (`mfg_uncosted_entries_215`). فترة التحميل هي ما كتبته 213 عند الاعتماد (والصف القديم بلا فترة: شهر التنفيذ). يجري تحت قفل الأمر نفسه الذي
+    تأخذه اعتمادات 206/209/213، فالتزامن مرتّب بالاتجاهين.
+12. **المراجعة 5 — P2:** كل إصدار سياسة تكلفة يُنشأ بعد 215 يُرفض بلا قواعد (`MFG_FG_POLICY_COMPANY_DEFAULT_REQUIRED`، والتحقق يشترط قاعدة
+    شركة واحدة). الاستثناء التاريخي محصور في جدول `mfg_fg_historical_versions_215` الذي يُملأ مرة واحدة عند التطبيق بكل الإصدارات القائمة، ثم
+    يُغلق (لا إدراج ولا تعديل ولا حذف ولا TRUNCATE). أمر مثبت على إصدار بلا قواعد ليس تاريخيًا يُرفض عند حدث التثبيت وفي التثبيت اللاحق
+    (`MFG_FG_POLICY_VERSION_WITHOUT_RULES`)؛ والتثبيت اللاحق بخيار صريح للإصدارات التاريخية وحدها. مسار 204 المباشر
+    (`rpc_create_mfg_cost_policy_version`) يُرفض بالقاعدة نفسها لأنه لا يحمل قواعد.
 5. **الفحص المؤجل للإكمال** يُصفّ فقط لصف يصبح `done` (`WHEN (normalize_mo_status(NEW.status) IS NOT DISTINCT FROM 'done')`)؛ القاعدة
    نفسها (الدالة تعيد قراءة الصف عند COMMIT) بلا حدث مؤجل لكل تحديث أمر عادي (كان يمنع `ALTER TABLE` لاحقًا في المعاملة نفسها).
 6. **كاتب SLE الاستلام يأخذ بوابة 214 بنفسه** (قابلة لإعادة الدخول)، فيعدّه تقرير القطع 214 كاتبًا محوّلًا؛ ويثبت ذلك postflight
@@ -63,7 +81,8 @@
 
 `scripts/ci/fresh-db/acceptance_215_fingerprints.sql` → `acceptance_215_fingerprints.expected` (148 سطرًا): كل دالة `_215` (38)، وكل دوال
 209 و213 و214، والناشر المسجّل المشترك، و`rpc_subledger_gl_reconciliation` (`5427c7dd…`)، و`rpc_create_journal_entry`، والإكمال القديم،
-و`upsert_stage_cost_core`. الـworkflow يثبت أن جسمًا واحدًا فقط من قبل 215 تغيّر: `wardah_internal.inventory_gl_recon_p2_214(uuid,date)`.
+و`upsert_stage_cost_core` (151 سطرًا بعد المراجعة 5: +3 دوال `_215`). الـworkflow يثبت أن جسمين فقط من قبل 215 تغيّرا:
+`wardah_internal.inventory_gl_recon_p2_214(uuid,date)` و`public.upsert_stage_cost_core(...)` (من `c3db48c8…` إلى الرفض المسمّى).
 
 ## 5) الجاهزية (`rpc_mfg_completion_readiness_215`)
 
@@ -77,7 +96,8 @@
 |---|---|---|
 | `acceptance_215_completion.sql` | كتالوج وامتيازات؛ W1–W7 (13,500 = 11,800 + 1,400 + 300، لا عدّ مزدوج)؛ N1–N5؛ A1–A7؛ R؛ M؛ D؛ C (`on_completion`)؛ مسارات done؛ الجاهزية | 305 فحوص |
 | `acceptance_215_fg_receipt_match.sql` | SQL-T1..T5، U1..U3، U2b على السياستين بحقن الأعطال داخل probe يُتراجع دائمًا، مع مقارنة البصمة والأجسام والفهرس؛ RED للجسمين المرفوضين (79/21 يمر و81 وحدة في bin) | 209 فحوص |
-| `acceptance_215_sessions.sh` | جلسات حقيقية: K1/K1s ترحيل الحساب نفسه، K2/K2s إكمال/إكمال، K3/K3r ترحيل/إكمال بالترتيبين؛ COMMIT فعلي: C1 done بلا إكمال، C2 (U2b) `INVENTORY_GL_POSTING_MISSING`، C3 TRUNCATE، C4 مطابقة متوازنة | OK |
+| `acceptance_215_sessions.sh` | جلسات حقيقية: K1/K1s ترحيل الحساب نفسه، K2/K2s إكمال/إكمال، K3/K3r ترحيل/إكمال بالترتيبين؛ K4/K4r اعتماد عمالة ديسمبر/إكمال بالترتيبين (K4: الإكمال ينتظر ثم `MFG_COMPLETE_UNCOSTED_ENTRY`؛ K4r: العمالة تنتظر ثم تُرفض أو تُسجل أثرًا متأخرًا مفتوحًا، لا تضيع)؛ COMMIT فعلي: C1 done بلا إكمال، C2 (U2b) `INVENTORY_GL_POSTING_MISSING`، C3 TRUNCATE، C4 مطابقة متوازنة | OK |
+| `acceptance_215_review5.sql` | المراجعة 5: D1–D4 (P1-1)، L0–L5 (P1-2، منها عمالة ديسمبر 500.00)، E1–E4 (P2)، S1–S4 (upsert القديمة)؛ كل حالة في معاملة فرعية يُتراجع عنها | 18 حالة؛ على 397befc يفشل 15 منها (خطوة CI «RED on 397befc») |
 | `acceptance_215_parity.py` | أرقام الحاسبة = الأرقام المثبتة في القبول (10 أرقام حتى الهللة) | OK |
 | `acceptance_215_regression_exceptions.sh` | §7 | OK محليًا عدا فرق ترتيب نصي في 209 (collation `C.UTF-8` محليًا) |
 
@@ -95,6 +115,12 @@ PG16) و195 (`auth_org_id`) على 214 و215 معًا — فرق بيئة لا �
 يشغّل `acceptance_215_regression_exceptions.sh` سكربت استثناءات 214 كما هو، ثم تزامن 206، على نسخة عُطّلت فيها هذه الثلاثة وحدها:
 `zz_manufacturing_orders_done_guard_215`، `zz_manufacturing_orders_done_commit_215`، `zz_mfg_stage_cost_calcs_209_posted_requires_215`؛
 كل كائنات 215 الأخرى مفعلة.
+
+**المراجعة 5 (P2):** الحزم السابقة لـ215 تعتمد إصدارات سياسة بلا قواعد استلام، وهو ما ترفضه 215 الآن عمدًا لكل إصدار جديد: حزم 205 و213
+(والمراجعة 3) و214 (صرف المواد، الحسابات الجديدة، الحسابات القابلة للترحيل، تقرير القطع، مراجعة إقفال التقريب، Backflush GL)، وسكربتا
+تزامن 211 و214 وجلسات 214. تجري دون تغيير على نسخة أعيد فيها سطر الرفض الوحيد في دالتي trigger الإصدار وحدث التثبيت إلى سلوك 397befc
+(`p2_patch`: استبدال جسم لا تعطيل trigger، لأن حزمة 213 تعيد تفعيل كل triggers المستخدم على الجدولين). وتُطبّق الرقعة كذلك على نسخة
+استثناءات 214 أعلاه.
 
 ## 8) قبل أي تطبيق (غير مفوّض)
 
