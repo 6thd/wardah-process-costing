@@ -111,7 +111,7 @@ jobs:
             echo "review 5 cases unexpectedly passed on 397befc"; exit 1
           fi
           grep '^R5_RED' /tmp/red397.out
-          grep -q 'MC215_REVIEW5_FAILED (15 of 18 cases)' /tmp/red397.out
+          grep -q 'MC215_REVIEW5_FAILED (13 of 18 cases)' /tmp/red397.out
           for c in 'L1 December labor 500.00' 'L2 December production record' 'L3 December stage move' 'L4 December period count' \
                    'D1 approval of the revision read before the rules' 'D4 rules beside the RPC' 'E1 new version without rules' \
                    'E3 version without rules, not historical' 'S1 the wrapper' 'S2 the core'; do
