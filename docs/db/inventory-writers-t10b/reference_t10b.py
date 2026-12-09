@@ -1216,5 +1216,102 @@ for seed in range(300):
 check("R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity", not broken,
       "largest rounding balance %s" % worst)
 
+# ---------------------------------------------------------------------------------------------------------------
+section("W two delivery writers on one bin, the writer named per row, the alignment row (owner 2026-12-09 15:24, D1/D2)")
+
+
+def out_pre214(v, qty, q):
+    """pre-214 helper: rate = v / qty (PostgreSQL division), cogs = q x rate, svd = round4(-cogs),
+    after = round4(GREATEST(v - cogs, 0))."""
+    cogs = q * pg_div(v, qty)
+    return r4(-cogs), r4(max(v - cogs, D(0))), cogs
+
+
+def out_214(v, qty, q):
+    """214 helper: svd = -round4(q x v / qty), the whole value on a full exit; after = v + svd."""
+    svd = -v if q == qty else -r4(q * v / qty)
+    return svd, v + svd, q * v / qty
+
+
+def name_writer(v, qty, q, rec_svd, rec_after):
+    """the single walk (inventory_gl_walk_216): which arithmetic reproduces the recorded row exactly; no tolerance."""
+    a, b = out_pre214(v, qty, q), out_214(v, qty, q)
+    fa, fb = (a[0], a[1]) == (rec_svd, rec_after), (b[0], b[1]) == (rec_svd, rec_after)
+    if fa and fb:
+        return "either"
+    return "pre_214" if fa else ("214" if fb else None)
+
+
+def resolve(writers):
+    """org-wide order (inventory_gl_rows_216): a pre_214 row after the first 214 row, or a 214 row before the last
+    pre_214 row, is an order conflict (writer None); 'either' takes the era it lies in, else stays 'either'."""
+    last_pre = max([i for i, w in enumerate(writers) if w == "pre_214"], default=-1)
+    first_214 = min([i for i, w in enumerate(writers) if w == "214"], default=len(writers))
+    out = []
+    for i, w in enumerate(writers):
+        if w == "pre_214" and i > first_214 or w == "214" and i < last_pre:
+            out.append(None)
+        elif w == "either":
+            out.append("pre_214" if i < last_pre else ("214" if i > first_214 else "either"))
+        else:
+            out.append(w)
+    return out
+
+
+# H1 (the owner's case): 2 kg at 995.00995 (svd 1990.0199), the pre-214 helper delivers 1 kg
+v, qty = r4(D(2) * D("995.00995")), D(2)
+s_pre, a_pre, _ = out_pre214(v, qty, D(1))
+s_214, a_214, _ = out_214(v, qty, D(1))
+check("W1 both arithmetics give svd -995.0100 but leave different bins: pre-214 995.0100, 214 995.0099",
+      s_pre == s_214 == D("-995.0100") and a_pre == D("995.0100") and a_214 == D("995.0099"), "%s %s %s" % (s_pre, a_pre, a_214))
+check("W2 the recorded stock_value names the writer: 995.0100 -> pre_214, 995.0099 -> 214",
+      name_writer(v, qty, D(1), s_pre, a_pre) == "pre_214" and name_writer(v, qty, D(1), s_214, a_214) == "214")
+check("W3 no tolerance: svd -995.0101 or bin 995.0101 fits neither writer (unexplained)",
+      name_writer(v, qty, D(1), D("-995.0101"), a_pre) is None and name_writer(v, qty, D(1), s_pre, D("995.0101")) is None)
+bin_v, sum_svd = a_pre, v + s_pre
+check("W4 the bin holds 995.0100, the sum of svd is 995.0099: a drift of 0.0001 left by the real writer",
+      bin_v - sum_svd == D("0.0001"), "%s %s" % (bin_v, sum_svd))
+# without / with the alignment row (qty 0, svd = drift), the SLE-sum consumers (get_stock_balance_at_date, the
+# subledger reconciliation) against the bin, before and after a later full issue (214: the whole value) and a receipt
+align = bin_v - sum_svd
+issue_svd = out_214(bin_v, D(1), D(1))[0]
+rows = {"cutover": (sum_svd, sum_svd + align), "full issue": (sum_svd + issue_svd, sum_svd + align + issue_svd),
+        "receipt 30": (sum_svd + issue_svd + 30, sum_svd + align + issue_svd + 30)}
+bins = {"cutover": bin_v, "full issue": bin_v + issue_svd, "receipt 30": bin_v + issue_svd + 30}
+red("W5 without the alignment row the SLE sum is not the bin (cutover / after full issue / after receipt)",
+    [str(rows[k][0]) for k in rows], [str(bins[k]) for k in bins])
+check("W6 with the alignment row every SLE-sum consumer equals the bin at the three points (995.0100, 0, 30)",
+      all(rows[k][1] == bins[k] for k in rows) and [bins[k] for k in bins] == [D("995.0100"), D("0.0000"), D("30.0000")],
+      str([str(rows[k][1]) for k in rows]))
+# H3/H4: the same bin then receives 1 kg at 994.0099 and the 214 helper delivers 1 kg (mixed history on one bin)
+v2, qty2 = a_pre + r4(D("994.0099")), D(2)
+s2, a2, _ = out_214(v2, qty2, D(1))
+check("W7 mixed history on one bin: row 1 pre_214, row 2 214; both explained, bin 994.5099",
+      resolve([name_writer(v, qty, D(1), s_pre, a_pre), name_writer(v2, qty2, D(1), s2, a2)]) == ["pre_214", "214"]
+      and a2 == D("994.5099"), str(a2))
+red("W8 the 214 bin replay (one arithmetic, the pre-214 order) rejects the same history (replay 994.5100)",
+    out_pre214(v2, qty2, D(1))[1] == a2, True)
+# H2: 3 kg at 3.33, deliver 1: both arithmetics identical -> 'either'; between the last pre-214 and the first 214 row
+v3 = D("9.9900")
+s3, a3, _ = out_pre214(v3, D(3), D(1))
+check("W9 a row both arithmetics reproduce is 'either'; between the eras it stays 'either'; after the first 214 row it is 214",
+      name_writer(v3, D(3), D(1), s3, a3) == "either"
+      and resolve(["pre_214", "either", "214"]) == ["pre_214", "either", "214"]
+      and resolve(["pre_214", "214", "either"]) == ["pre_214", "214", "214"])
+check("W10 order conflict: a pre_214 row after a 214 row names no writer for either row (not explained)",
+      resolve(["214", "pre_214"]) == [None, None])
+# the document replay uses the cogs of its rows' writer, so the document report and the bin drift agree
+_, _, cogs_pre = out_pre214(v, qty, D(1))
+_, _, cogs_214 = out_214(v, qty, D(1))
+check("W11 the delivery replay of a pre_214 row: posted -round2(round6(cogs)) = -995.01; item = -995.01 - (-995.0100) = 0",
+      -r2(cogs_pre.quantize(D("0.000001"), rounding=ROUND_HALF_UP)) == D("-995.01")
+      and -r2(cogs_pre.quantize(D("0.000001"), rounding=ROUND_HALF_UP)) - s_pre == 0)
+# D2: the WIP kinds keep 6dp (stage_wip_log.cost_material numeric(18,6)); the inventory kinds 4dp
+wip_diff = -(D("-3.3333") + D("3.333333"))
+check("W12 issue_value_difference -0.000033 kept at 6dp (4dp would lose it); inventory kinds refuse a 5th decimal",
+      wip_diff == D("-0.000033") and wip_diff == wip_diff.quantize(D("0.000001")) and r4(wip_diff) == 0
+      and D("0.00005") != r4(D("0.00005")))
+
+
 print(("ALL PASS" if FAILS == 0 else "FAILED %d" % FAILS) + " (%d checks)" % CHECKS)
 sys.exit(1 if FAILS else 0)

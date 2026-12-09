@@ -141,4 +141,17 @@ PASS P6 300 random cutovers (receipts and classified manual moves, positive and 
 RED  P6 components stored at 2dp (numeric(18,2)) no longer add up to the line (cutovers of 300): today=broken in 147 design=broken in 0
 == R random documents: recon and rounding identity after every document
 PASS R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity: largest rounding balance 0.06
-ALL PASS (130 checks)
+== W two delivery writers on one bin, the writer named per row, the alignment row (owner 2026-12-09 15:24, D1/D2)
+PASS W1 both arithmetics give svd -995.0100 but leave different bins: pre-214 995.0100, 214 995.0099: -995.0100 995.0100 995.0099
+PASS W2 the recorded stock_value names the writer: 995.0100 -> pre_214, 995.0099 -> 214
+PASS W3 no tolerance: svd -995.0101 or bin 995.0101 fits neither writer (unexplained)
+PASS W4 the bin holds 995.0100, the sum of svd is 995.0099: a drift of 0.0001 left by the real writer: 995.0100 995.0099
+RED  W5 without the alignment row the SLE sum is not the bin (cutover / after full issue / after receipt): today=['995.0099', '-0.0001', '29.9999'] design=['995.0100', '0.0000', '30.0000']
+PASS W6 with the alignment row every SLE-sum consumer equals the bin at the three points (995.0100, 0, 30): ['995.0100', '0.0000', '30.0000']
+PASS W7 mixed history on one bin: row 1 pre_214, row 2 214; both explained, bin 994.5099: 994.5099
+RED  W8 the 214 bin replay (one arithmetic, the pre-214 order) rejects the same history (replay 994.5100): today=False design=True
+PASS W9 a row both arithmetics reproduce is 'either'; between the eras it stays 'either'; after the first 214 row it is 214
+PASS W10 order conflict: a pre_214 row after a 214 row names no writer for either row (not explained)
+PASS W11 the delivery replay of a pre_214 row: posted -round2(round6(cogs)) = -995.01; item = -995.01 - (-995.0100) = 0
+PASS W12 issue_value_difference -0.000033 kept at 6dp (4dp would lose it); inventory kinds refuse a 5th decimal
+ALL PASS (142 checks)

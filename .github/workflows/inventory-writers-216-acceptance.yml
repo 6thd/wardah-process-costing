@@ -1,0 +1,219 @@
+name: Inventory Writers 216 Acceptance
+
+# Migration 216 (t10-b; design docs/db/INVENTORY_WRITERS_T10B_DESIGN.md finally approved at 295e0b8, owner conditions of
+# 2026-12-09 14:54Z and 15:24Z): the five remaining stock writers under P2 (goods receipt, delivery note, adjustment
+# submit/cancel, manual movement refused in p2), the cutover writing body (one cutover per transaction, rounding
+# components with created_xact enforced by the database, checks a/b/c/d, alignment rows), the single walk that names the
+# writer of each historical outgoing row (pre-214 or 214) for both the document replay and the bin drift. RED on 215,
+# GREEN after 216; re-apply refused; post-216 fingerprints; real sessions; the earlier suites stay green (documented
+# exceptions of runbook §7). Nothing here touches a hosted environment and no organization is cut over anywhere.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'sql/migrations/216_inventory_writers_p2.sql'
+      - 'scripts/ci/fresh-db/acceptance_216_*'
+      - 'docs/db/inventory-writers-t10b/**'
+      - 'docs/db/INVENTORY_WRITERS_*'
+      - 'scripts/ci/fresh-db/run_chain.sh'
+      - '.github/workflows/inventory-writers-216-acceptance.yml'
+      - 'sql/baseline/**'
+      - 'sql/migrations/**'
+  workflow_dispatch:
+
+jobs:
+  acceptance:
+    name: Inventory writers and cutover (216)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      PGHOST: localhost
+      PGUSER: postgres
+      PGPASSWORD: postgres
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Reference calculator (t10-b) reproduces its committed output
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 -I docs/db/inventory-writers-t10b/reference_t10b.py > /tmp/ref.out
+          tail -n 1 /tmp/ref.out | grep -q '^ALL PASS'
+          diff -u docs/db/inventory-writers-t10b/reference_t10b_output.txt /tmp/ref.out
+
+      - name: Resolve Baseline pair and the chain before 216
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 216)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          echo "BASELINE=$(pair_field BASELINE_PATH)" >> "$GITHUB_ENV"
+          echo "REFERENCE=$(pair_field REFERENCE_PATH)" >> "$GITHUB_ENV"
+          CUTOFF=$(pair_field BASELINE_CUTOFF)
+          CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/chain_order_full.txt
+          test "$(sed -n '/^215_manufacturing_completion.sql$/,$p' /tmp/chain_order_full.txt | head -n 2 | tr '\n' ' ')" \
+            = '215_manufacturing_completion.sql 216_inventory_writers_p2.sql '
+          sed '/^216_inventory_writers_p2.sql$/,$d' /tmp/chain_order_full.txt > /tmp/pre216_order.txt
+
+      - name: Build fresh database through 215
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb wardah_215
+          psql -v ON_ERROR_STOP=1 -d wardah_215 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_215 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_215 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_report_215.txt PGDATABASE=wardah_215 \
+            bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/pre216_order.txt
+
+      - name: RED on 215 (the defects 216 fixes are present; the 216 suites fail before 216)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_215 red_215
+          ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d red_215 -f acceptance_216_red_on_215.sql ) 2>&1 | tee /tmp/red215.out
+          grep -q 'ACCEPTANCE_216_RED_ON_215: ALL PASS (4 checks)' /tmp/red215.out
+          for f in acceptance_216_history.sql acceptance_216_cutover.sql acceptance_216_writers.sql; do
+            if ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d red_215 -f "$f" ) > "/tmp/red_$f.out" 2>&1; then
+              echo "$f unexpectedly passed before 216"; exit 1
+            fi
+            echo "refused before 216: $f ($(grep -m1 ERROR "/tmp/red_$f.out"))"
+          done
+
+      - name: Apply 216 in one runner-owned transaction; re-apply is refused
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_215 wardah_216
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d wardah_216 -f sql/migrations/216_inventory_writers_p2.sql
+          if psql -v ON_ERROR_STOP=1 --single-transaction -d wardah_216 \
+               -f sql/migrations/216_inventory_writers_p2.sql > /tmp/reapply.out 2>&1; then
+            echo "re-apply unexpectedly succeeded"; exit 1
+          fi
+          grep -q 'M216_ALREADY_APPLIED' /tmp/reapply.out
+
+      - name: Post-216 body fingerprints (runbook §4)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_216 -c 'SET search_path TO pg_catalog' \
+            -f scripts/ci/fresh-db/acceptance_216_fingerprints.sql > /tmp/fp_got.txt
+          diff -u scripts/ci/fresh-db/acceptance_216_fingerprints.expected /tmp/fp_got.txt
+          # exactly eight pre-216 bodies change: the five writers, the 214 report core, the 214 execute RPC (5 arguments)
+          # and the unconverted-writer scanner
+          psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_215 -c 'SET search_path TO pg_catalog' \
+            -f scripts/ci/fresh-db/acceptance_216_fingerprints.sql > /tmp/fp_215.txt
+          test "$(diff /tmp/fp_215.txt /tmp/fp_got.txt | grep '^<' | cut -d' ' -f2 | sort | tr '\n' ' ')" = \
+            'public.rpc_cancel_stock_adjustment(uuid,text) public.rpc_execute_inventory_gl_cutover_214(uuid,date,jsonb,jsonb,text) public.rpc_manual_stock_movement_v2(jsonb) public.rpc_post_delivery_note(jsonb) public.rpc_post_goods_receipt(jsonb) public.rpc_submit_stock_adjustment(uuid) wardah_internal.inventory_gl_cutover_report_core_214(uuid,date) wardah_internal.inventory_gl_unconverted_writers_214() '
+
+      - name: History (mixed pre-214/214 on one bin, writer per row, alignment rows) GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_216 acc_216_h
+          ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d acc_216_h -f acceptance_216_history.sql ) 2>&1 | tee /tmp/acc216h.out
+          grep -q 'ACCEPTANCE_216_HISTORY: ALL PASS (25 checks)' /tmp/acc216h.out
+
+      - name: Cutover execution, one per transaction, forgery of the components (checks a/b/c/d) GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_216 acc_216_c
+          ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d acc_216_c -f acceptance_216_cutover.sql ) 2>&1 | tee /tmp/acc216c.out
+          grep -q 'ACCEPTANCE_216_CUTOVER: ALL PASS (35 checks)' /tmp/acc216c.out
+
+      - name: The five writers (mode none = 215; p2 posting, replays, refusals, register) GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_216 acc_216_w
+          ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d acc_216_w -f acceptance_216_writers.sql ) 2>&1 | tee /tmp/acc216w.out
+          grep -q 'ACCEPTANCE_216_WRITERS: ALL PASS (27 checks)' /tmp/acc216w.out
+
+      - name: Real sessions and real COMMIT — S1–S4b
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_216 bash scripts/ci/fresh-db/acceptance_216_sessions.sh | tee /tmp/sess216.out
+          tail -n 1 /tmp/sess216.out | grep -qx 'INVENTORY_WRITERS_216_SESSIONS_OK'
+
+      - name: Existing suites unchanged by 216 (accounting, RBAC, stock, manufacturing, 215)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in acceptance_144_base_uom_guard.sql \
+                   acceptance_145_uom_stock_write_guard.sql \
+                   acceptance_146_trusted_product_insert_guard.sql \
+                   acceptance_146_uom_master_data_hardening.sql \
+                   acceptance_147_atomic_uom_purchase_order.sql \
+                   acceptance_148_uom_partial_receipts.sql \
+                   acceptance_166_current_permission_contract.sql \
+                   acceptance_167_current_allocation_contract.sql \
+                   acceptance_168_current_tenant_cancel_contract.sql \
+                   acceptance_170_tenant_isolation_and_permission_hardening.sql \
+                   acceptance_171_ai_usage_daily.sql \
+                   acceptance_172_has_permission_exact_key_match.sql \
+                   acceptance_173_has_permission_active_role_check.sql \
+                   acceptance_174_sensitive_permission_class.sql \
+                   acceptance_176_rbac_direct_write_closure.sql \
+                   acceptance_178_journal_rbac.sql \
+                   acceptance_180_legacy_journal_approval_retirement.sql \
+                   acceptance_183_financial_report_read_rbac.sql \
+                   acceptance_184_gl_posting_integrity.sql \
+                   acceptance_185_stock_write_surface_closure.sql \
+                   acceptance_191_reconciliation.sql \
+                   acceptance_195_legacy_mo_quarantine.sql \
+                   acceptance_200_gl_event_mapping_write_closure.sql \
+                   acceptance_201_manufacturing_settings_permissions.sql \
+                   acceptance_210_accounting_period_rbac.sql \
+                   acceptance_212_org_local_date.sql \
+                   acceptance_212_review_guards.sql \
+                   acceptance_212_public_date_defaults.sql \
+                   acceptance_215_completion.sql \
+                   acceptance_215_fg_receipt_match.sql \
+                   acceptance_215_review5.sql \
+                   acceptance_215_review6.sql \
+                   acceptance_215_codex1.sql \
+                   acceptance_reference_rbac.sql \
+                   acceptance_reference_uom.sql \
+                   acceptance_definer_guard_contract.sql; do
+            createdb -T wardah_216 "reg_${f%.sql}"
+            ( cd scripts/ci/fresh-db && psql -v ON_ERROR_STOP=1 -q -d "reg_${f%.sql}" -f "$f" ) > "/tmp/$f.out" 2>&1 \
+              || { echo "REGRESSION: $f"; tail -5 "/tmp/$f.out"; exit 1; }
+            echo "PASS $f"
+            dropdb "reg_${f%.sql}"
+          done
+          for c in 210:ACCOUNTING_PERIOD_RBAC_210_CONCURRENCY_OK 212:ORG_LOCAL_DATE_212_CONCURRENCY_OK; do
+            n=${c%%:*}; createdb -T wardah_216 "conc_$n"
+            PGDATABASE="conc_$n" bash "scripts/ci/fresh-db/acceptance_${n}_concurrency.sh" | tail -1 | grep -q "${c#*:}"
+            echo "PASS acceptance_${n}_concurrency.sh"
+            dropdb "conc_$n"
+          done
+          PGDATABASE=wardah_216 bash scripts/ci/fresh-db/acceptance_215_sessions.sh | tee /tmp/sess215.out
+          tail -n 1 /tmp/sess215.out | grep -qx 'MFG_COMPLETION_215_SESSIONS_OK'
+
+      - name: Suites with the documented exceptions under 216 (runbook §7)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PGDATABASE=wardah_216 bash scripts/ci/fresh-db/acceptance_216_regression_exceptions.sh | tee /tmp/exc216.out
+          tail -n 1 /tmp/exc216.out | grep -qx 'INVENTORY_WRITERS_216_REGRESSION_EXCEPTIONS_OK'
