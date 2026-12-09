@@ -40,6 +40,8 @@ INSERT INTO public.gl_accounts (id, org_id, code, name, category, subtype, norma
   ('52160216-0000-0000-0000-000000011340', :'H', '1340', 'WIP H', 'ASSET', 'inventory', 'DEBIT'),
   ('52160216-0000-0000-0000-000000011310', :'H', '1310', 'Inventory H', 'ASSET', 'inventory', 'DEBIT');
 INSERT INTO public.gl_event_mappings (org_id, event_code, debit_account_code, credit_account_code) VALUES (:'H', 'MATERIAL_ISSUE', '1340', '1310');
+INSERT INTO public.journals (id, org_id, code, name, journal_type, sequence_prefix, is_active)
+VALUES ('52160216-0000-0000-0000-0000000000d2', :'H', 'GL216-HJ', 'General H', 'general', 'H216', true) ON CONFLICT DO NOTHING;
 INSERT INTO public.accounting_periods (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status)
 SELECT :'H', to_char(d, 'YYYY-MM'), 'P ' || to_char(d, 'YYYY-MM'), 'month', d, (d + interval '1 month' - interval '1 day')::date,
        extract(year FROM d)::int, CASE WHEN d < current_setting('f.d')::date THEN 'closed' ELSE 'open' END
@@ -217,6 +219,8 @@ INSERT INTO public.gl_accounts (id, org_id, code, name, category, subtype, norma
   ('52160216-0000-0000-0000-000000011340', :'H', '1340', 'WIP H', 'ASSET', 'inventory', 'DEBIT'),
   ('52160216-0000-0000-0000-000000011310', :'H', '1310', 'Inventory H', 'ASSET', 'inventory', 'DEBIT');
 INSERT INTO public.gl_event_mappings (org_id, event_code, debit_account_code, credit_account_code) VALUES (:'H', 'MATERIAL_ISSUE', '1340', '1310');
+INSERT INTO public.journals (id, org_id, code, name, journal_type, sequence_prefix, is_active)
+VALUES ('52160216-0000-0000-0000-0000000000d2', :'H', 'GL216-HJ', 'General H', 'general', 'H216', true) ON CONFLICT DO NOTHING;
 INSERT INTO public.accounting_periods (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status)
 SELECT :'H', to_char(d, 'YYYY-MM'), 'P ' || to_char(d, 'YYYY-MM'), 'month', d, (d + interval '1 month' - interval '1 day')::date,
        extract(year FROM d)::int, CASE WHEN d < current_setting('f.d')::date THEN 'closed' ELSE 'open' END

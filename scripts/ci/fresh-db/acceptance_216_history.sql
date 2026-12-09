@@ -141,9 +141,9 @@ SELECT pg_temp.execute(current_setting('f.d')::date, :'cls'::jsonb) AS x0 \gset
 SELECT pg_temp.ok((:'x0'::jsonb->>'success')::boolean, 'AL2 the cutover executes', :'x0');
 SELECT pg_temp.ok((SELECT count(*) = 1 AND bool_and(actual_qty = 0 AND stock_value_difference = 0.0001 AND stock_value = 994.5099
                                                  AND gl_amount IS NULL AND entry_seq <= (:'x0'::jsonb->>'cutover_seq')::bigint
-                                                 AND posting_date = current_setting('f.l')::date)
+                                                 AND posting_date = current_setting('f.d')::date)
                    FROM public.stock_ledger_entries WHERE voucher_type = 'Inventory Cutover Alignment'),
-                  'AL3 one alignment row (P3): qty 0, svd 0.0001, no GL, historical, dated the bin''s last movement');
+                  'AL3 one alignment row (P3): qty 0, svd 0.0001, no GL, historical, dated the cutover date (the history precedes it, P1-2)');
 SELECT pg_temp.ok((SELECT c.sle_ids = ARRAY[(SELECT id FROM public.stock_ledger_entries WHERE voucher_type = 'Inventory Cutover Alignment')]
                    FROM wardah_internal.inventory_cutover_rounding_components_216 c WHERE c.kind = 'bin_drift'),
                   'AL4 the bin_drift component is sourced to its alignment row');
@@ -167,8 +167,9 @@ SELECT pg_temp.grn(:'WA', format('[{"product_id":"%s","qty_entered":3,"unit_cost
 SELECT pg_temp.ok((SELECT stock_value = 30 FROM public.get_stock_balance_at_date(:'P3', :'WA', current_setting('f.l')::date))
                   AND pg_temp.bin_value(:'P3') = 30 AND (pg_temp.recon()->>'all_zero')::boolean,
                   'AL9 after a later receipt: 30.0000 = the bin; the p2 reconciliation stays zero');
-SELECT pg_temp.ok((SELECT stock_value FROM public.get_stock_balance_at_date(:'P3', :'WA', current_setting('f.d')::date - 1)) IS NULL,
-                  'AL10 an as-of date before the history and the alignment reads nothing (the alignment is not back-dated)');
+SELECT pg_temp.ok((SELECT stock_value FROM public.get_stock_balance_at_date(:'P3', :'WA', current_setting('f.d')::date - 2)) IS NULL
+                  AND (SELECT stock_value FROM public.get_stock_balance_at_date(:'P3', :'WA', current_setting('f.d')::date - 1)) = 994.5098,
+                  'AL10 before the history nothing; on the history''s day 994.5098 (the alignment is dated the cutover date, not back-dated)');
 
 -- ============================================================================================================
 -- C: an order conflict (a pre-214 row written after a 214 row) is not reproduced, by the documents nor the bins.

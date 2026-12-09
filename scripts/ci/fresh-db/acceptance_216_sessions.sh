@@ -8,8 +8,9 @@
 #   S3  the cutover holds (after the drafts were posted); a goods receipt waits on the gate, then runs in p2: one posted
 #       entry, registered. Inside the cutover transaction lock_timeout is the caller's value again after the gate (7s).
 #   S3r the same cutover key retried after the commit replays the stored result (idempotent), nothing written.
-#   S4a ten sessions at once (goods receipts and deliveries, p2) in an organization without an active journal: entry
-#       numbers come from the MAX+1 fallback (pre-216) and may collide; every collision fails closed, nothing partial.
+#   S4a ten sessions at once (goods receipts and deliveries, p2) after the organization deactivated its journal (the
+#       cutover itself requires one): entry numbers come from the MAX+1 fallback (pre-216) and may collide; every
+#       collision fails closed, nothing partial.
 #   S4b the same with an active journal (sequence numbering): all ten commit, one entry and one register row each, no
 #       pending row left, the reconciliation is zero, and every bin equals the sum of its recorded values.
 # Usage: PGDATABASE=<db through 216> bash acceptance_216_sessions.sh   (creates and drops one database from it)
@@ -94,8 +95,17 @@ check "S2 then refused CUTOVER_DRAFT_CONTROL_ENTRIES (it saw the committed recei
   "$(grep -q 'CUTOVER_DRAFT_CONTROL_ENTRIES' "$OUT/S2.b" && echo 0 || echo 1)" "$(cat "$OUT/S2.b")"
 check "S2 no trace of the cutover" "$([ "$(cut_trace)" = 0/0/0/0 ] && echo 0 || echo 1)" "$(cut_trace)"
 
-# The owner posts the drafts (history), committed.
+# The owner posts the drafts (history), committed. The S1/S2 receipts are history too: like the fixture history they are
+# re-dated before the cutover date (review of 20:04Z, P1-2: no movement on or after the cutover date may precede it;
+# replica role skips the posted-entry guard of that one fixture statement).
 q "UPDATE public.gl_entries SET status = 'posted' WHERE org_id = '$ORG' AND status = 'draft'" > /dev/null
+psql -X -q -v ON_ERROR_STOP=1 -d "$DB" > /dev/null <<SQL
+BEGIN;
+UPDATE public.stock_ledger_entries SET posting_date = '$D'::date - 1 WHERE org_id = '$ORG' AND posting_date >= '$D'::date;
+SET LOCAL session_replication_role = replica;
+UPDATE public.gl_entries SET entry_date = '$D'::date - 1 WHERE org_id = '$ORG' AND entry_date >= '$D'::date;
+COMMIT;
+SQL
 
 # S3: the cutover holds; the receipt waits on the gate, then runs in p2.
 race S3 "$(cut_sql s3-cut 5000); SHOW lock_timeout" "$(grn_sql "$P3" 3 1.00333 s3-grn)" "$CUTTER" "$BUYER"
@@ -132,10 +142,11 @@ consistent() { q "SELECT concat_ws('/', (SELECT count(*) FROM wardah_internal.in
              AND NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_doc_postings_216 r WHERE s.id = ANY (r.sle_ids))))"; }
 docs() { q "SELECT count(*) FROM wardah_internal.inventory_doc_postings_216 WHERE entry_id IS NOT NULL"; }
 
-# S4a: G has no active journal, so rpc_create_journal_entry numbers its entries by the MAX+1 fallback of
-# generate_entry_number(org, date) (pre-216, unchanged): concurrent documents can collide on gl_entries_org_number_unique.
-# Finding reported to the owner. Proven here: whatever collides fails closed (the whole document rolls back) and leaves
-# no trace; what commits is complete.
+# S4a: the cutover requires a valid active journal (owner decision 2, 20:04Z); if the organization deactivates it
+# afterwards, rpc_create_journal_entry numbers its entries by the MAX+1 fallback of generate_entry_number(org, date)
+# (pre-216, unchanged): concurrent documents can collide on gl_entries_org_number_unique. Proven here: whatever
+# collides fails closed (the whole document rolls back) and leaves no trace; what commits is complete.
+q "UPDATE public.journals SET is_active = false WHERE org_id = '$ORG'" > /dev/null
 d0=$(docs)
 load S4a s4a
 ok=0; bad=0; for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -146,8 +157,8 @@ check "S4a one register row per committed document ($ok)" "$([ "$(( $(docs) - d0
 check "S4a no pending row, reconciliation zero, bins = sum of svd, entries posted, no unregistered p2 row" \
   "$([ "$(consistent)" = 0/true/0/0/0 ] && echo 0 || echo 1)" "$(consistent)"
 
-# S4b: with an active journal (as onboarding creates), numbering is by sequence: all ten commit.
-q "INSERT INTO public.journals (org_id, code, name, journal_type, sequence_prefix) VALUES ('$ORG', 'GL216J', 'General', 'general', 'GL216J')" > /dev/null
+# S4b: with the active journal again (as onboarding creates it), numbering is by sequence: all ten commit.
+q "UPDATE public.journals SET is_active = true WHERE org_id = '$ORG'" > /dev/null
 d0=$(docs)
 load S4b s4b
 bad=0; for i in 1 2 3 4 5 6 7 8 9 10; do ok_out "$OUT/S4b.$i" || bad=$((bad + 1)); done

@@ -31,6 +31,9 @@ INSERT INTO public.gl_event_mappings (org_id, event_code, debit_account_code, cr
   ('52140214-0000-0000-0000-0000000000a1', 'ROUNDING_DIFFERENCE', '5990', '5990');
 INSERT INTO public.role_permissions (role_id, permission_id)
 SELECT '52140214-0000-0000-0000-0000000000c5', id FROM public.permissions WHERE permission_key = 'accounting.inventory_cutover.execute';
+-- the active journal that numbers G's entries (owner decision of 2026-12-09 20:04Z: a cutover needs one)
+INSERT INTO public.journals (id, org_id, code, name, journal_type, sequence_prefix, is_active) VALUES
+  ('52160216-0000-0000-0000-0000000000d1', '52140214-0000-0000-0000-0000000000a1', 'GL216-GJ', 'General G', 'general', 'G216', true);
 
 INSERT INTO public.vendors (id, org_id, code, name) VALUES
   ('52160216-0000-0000-0000-0000000000b1', '52140214-0000-0000-0000-0000000000a1', 'V216', 'Vendor 216');
@@ -247,9 +250,22 @@ BEGIN
   RAISE NOTICE '%: ALL PASS (% checks)', p_name, v_n;
 END
 $fn$;
--- history written in this transaction is checked as committed history (the deferred 184/214 checks fire in mode none)
+-- history written in this transaction is checked as committed history (the deferred 184/214 checks fire in mode none).
+-- The history is a past: the old writers date their rows by the document (today by default) and their entries by
+-- today, and the cutover refuses any movement or entry dated on or after its date (P1-2, CUTOVER_HISTORY_AFTER_CUTOVER_DATE).
+-- So every history row and entry dated in the cutover month is moved to the day before the cutover (f.d - 1), as if
+-- written then, before its drafts are posted and the earlier periods closed. Suites that test the date rule itself
+-- write their late history after this call.
 CREATE FUNCTION pg_temp.history_done() RETURNS void LANGUAGE plpgsql AS $fn$
 BEGIN
+  UPDATE public.stock_ledger_entries SET posting_date = current_setting('f.d')::date - 1
+  WHERE org_id = '52140214-0000-0000-0000-0000000000a1' AND posting_date >= current_setting('f.d')::date;
+  -- (the posted-entry guard of the history is set aside for this one fixture statement: the entries are re-dated, not
+  -- changed; replica role skips the ordinary triggers of that statement only)
+  PERFORM set_config('session_replication_role', 'replica', true);
+  UPDATE public.gl_entries SET entry_date = current_setting('f.d')::date - 1
+  WHERE org_id = '52140214-0000-0000-0000-0000000000a1' AND entry_date >= current_setting('f.d')::date;
+  PERFORM set_config('session_replication_role', 'origin', true);
   PERFORM pg_temp.post_drafts();
   PERFORM pg_temp.close_earlier();
   SET CONSTRAINTS ALL IMMEDIATE;

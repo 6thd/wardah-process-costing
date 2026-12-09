@@ -36,10 +36,16 @@ Owner review 5 (2026-12-09):
 Owner review 4 (2026-12-09):
   * Q: the final check compares the stored components with the components rebuilt from the original sources, both
     ways with repetition (EXCEPT ALL), and keeps the sum check apart; a refusal rolls the whole cutover back.
+Owner review of 2026-12-09 20:04Z on abf1813 (section X): an 'either' delivery is explained automatically only when
+both writers give the same document result; history on or after the cutover date blocks; a document on two accounts
+is explained per account; rows no writer reproduces block whatever their net; a PO receipt replays at the receipt
+line snapshot; the request fingerprint; an opening posted by a named entry (decision 1); 2dp only (decision 3).
 RED rows show what today's bodies produce on the same data (one event-mapping account, one net line, draft entries).
 Usage: python3 -I docs/db/inventory-writers-t10b/reference_t10b.py   (last line ALL PASS (n checks))
 """
 import copy
+import hashlib
+import json
 from decimal import Decimal as D, ROUND_HALF_UP, getcontext
 import sys
 
@@ -1311,6 +1317,128 @@ wip_diff = -(D("-3.3333") + D("3.333333"))
 check("W12 issue_value_difference -0.000033 kept at 6dp (4dp would lose it); inventory kinds refuse a 5th decimal",
       wip_diff == D("-0.000033") and wip_diff == wip_diff.quantize(D("0.000001")) and r4(wip_diff) == 0
       and D("0.00005") != r4(D("0.00005")))
+
+
+section("X owner review of 2026-12-09 20:04Z on abf1813 (P1-1..P2-3) and decisions 1-3")
+
+
+def r6(x):
+    return x.quantize(D("0.000001"), rounding=ROUND_HALF_UP)
+
+
+def doc_replay_delivery(v, qty, q):
+    """the posted inventory line each writer would have written for one delivered row (signed, credit -):
+    pre-214 = -round2(round6(q x rate)); 214 = round2 of its own svd row (gl_amount, P2)."""
+    s_pre, a_pre, cogs_pre = out_pre214(v, qty, q)
+    s_214, a_214, _ = out_214(v, qty, q)
+    return (s_pre, a_pre, -r2(r6(cogs_pre))), (s_214, a_214, r2(s_214))
+
+
+def classify_either(posted, pre, b214, attested=None):
+    """review rule: automatic only when both writers give the same document result; otherwise ambiguous until an
+    attestation names the writer, and the named writer must give the posted amount (never chosen by the entry)."""
+    if pre[2] == b214[2]:
+        return "historical_rounding" if posted == pre[2] else "unexplained"
+    if attested is None:
+        return "writer_ambiguous"
+    chosen = pre if attested == "pre_214" else b214
+    return "historical_rounding" if posted == chosen[2] else "unexplained"
+
+
+def old_classify_either(posted, pre, b214):
+    """abf1813: the posted entry picked the formula (accepted whichever writer matched it)."""
+    return "historical_rounding" if posted in (pre[2], b214[2]) else "unexplained"
+
+
+# P1-1: 3 units worth 3.0149, deliver 1: both writers record svd -1.0050 and bin 2.0099; the entry is -1.00 or -1.01
+pre, b214 = doc_replay_delivery(D("3.0149"), D(3), D(1))
+check("X1 P1-1 both writers reproduce the row (svd -1.0050, bin 2.0099); their entries differ (-1.00 / -1.01)",
+      (pre[0], pre[1], b214[0], b214[1]) == (D("-1.0050"), D("2.0099"), D("-1.0050"), D("2.0099"))
+      and (pre[2], b214[2]) == (D("-1.00"), D("-1.01")), str((pre, b214)))
+red("X2 P1-1 on abf1813 the entry under audit chose the formula: both -1.00 and -1.01 were accepted",
+    [old_classify_either(D("-1.00"), pre, b214), old_classify_either(D("-1.01"), pre, b214)],
+    [classify_either(D("-1.00"), pre, b214), classify_either(D("-1.01"), pre, b214)])
+check("X3 P1-1 neither entry is accepted by itself: writer_ambiguous (blocking) for -1.00 and for -1.01",
+      classify_either(D("-1.00"), pre, b214) == classify_either(D("-1.01"), pre, b214) == "writer_ambiguous")
+pre2, b2142 = doc_replay_delivery(D("3.0149"), D(3), D(2))
+check("X4 P1-1 2 of 3: both writers give -2.01: the whole document result agrees, explained automatically",
+      pre2[2] == b2142[2] == D("-2.01") and classify_either(D("-2.01"), pre2, b2142) == "historical_rounding")
+check("X5 P1-1 with an attestation the named writer must give the entry: pre_214 + -1.00 explained, 214 + -1.00 not",
+      classify_either(D("-1.00"), pre, b214, "pre_214") == "historical_rounding"
+      and classify_either(D("-1.00"), pre, b214, "214") == "unexplained")
+
+# P1-2: cutover on day 1, receipt of 6.00 on day 10, execution on day 15
+sle = {1: D("10.0000"), 5: D("10.0000"), 10: D("16.0000"), 15: D("16.0000")}   # true balance at end of day
+
+
+def gl_at(day, opening, receipt_entry_day=None, receipt=D("0")):
+    return opening + (receipt if receipt_entry_day is not None and day >= receipt_entry_day else 0)
+
+
+loaded = {d: gl_at(d, r2(sle[15])) for d in sle}            # the later receipt folded into the earlier opening
+red("X6 P1-2 on abf1813 an opening on day 1 carrying the day-10 receipt: GL 16.00 on days 1 and 5 against SLE 10",
+    [str(loaded[d] - r2(sle[d])) for d in (1, 5)], ["0.00", "0.00"])
+history_dates = [D(10)]
+check("X7 P1-2 any movement dated on or after the cutover date blocks (CUTOVER_HISTORY_AFTER_CUTOVER_DATE)",
+      any(d >= 1 for d in history_dates))
+valid = {d: gl_at(d, r2(sle[1]), 10, D("6.00")) for d in sle}  # cutover before the receipt, receipt posted in p2
+check("X8 P1-2 valid order (cutover, then the receipt in p2): GL = SLE on days 1, 5, 10 and 15",
+      all(valid[d] == r2(sle[d]) for d in sle), str(valid))
+
+# P1-3: an adjustment with rows on two accounts: per-account halala shares, the last account takes the rest
+rows = [("1310", D("1.0000")), ("1320", D("2.6666"))]
+posted = D("3.67")
+shares = [r2(v) for _, v in rows[:-1]]
+shares.append(posted - sum(shares))
+check("X9 P1-3 two accounts: shares 1.00 and 2.67 = the entry 3.67; item 0.0034 sourced to both rows",
+      shares == [D("1.00"), D("2.67")] and posted - sum(v for _, v in rows) == D("0.0034"))
+
+
+def manual_block(unreplayed_rows, old=False):
+    """P2-3: rows no writer reproduces block whatever their net; abf1813 looked only when bin value <> sum svd."""
+    if old:
+        return sum(unreplayed_rows) != 0
+    return len(unreplayed_rows) > 0
+
+
+red("X10 P2-3 two offsetting rows (+0.5000 / -0.5000) net zero: abf1813 let them pass",
+    manual_block([D("0.5"), D("-0.5")], old=True), manual_block([D("0.5"), D("-0.5")]))
+check("X11 P2-3 an account residual equal to the group's sum does not lift the block (the rows stay blocking)",
+      manual_block([D("0.5"), D("-0.5")]) and manual_block([D("1.0050")]))
+
+# decision 1: opening stock posted by a named manual entry (11.01) for rows of 11.0050
+opening_rows, entry_net = [D("5.0025"), D("6.0025")], D("11.01")
+amount = r2(sum(opening_rows))
+check("X12 decision 1: amount = round2(rows) = the entry's net on the account (11.01); remainder 0.0050 on the rows",
+      amount == entry_net and amount - sum(opening_rows) == D("0.0050"))
+check("X13 decision 3: 2dp only, no tolerance: 11.0050 is not a halala amount, 11.02 is not the rows' amount",
+      D("11.0050") != r2(D("11.0050")) and D("11.02") != amount)
+
+# P2-1: a PO receipt replays at the snapshot the writer copied to the receipt line (4dp), not the live PO price
+snap, qty = D("1.0050"), D(3)
+red("X14 P2-1 on abf1813 an order price edit after the receipt (1.0050 -> 2.0000) changed the replay (3.02 -> 6.00)",
+    r2(qty * D("2.0000")), r2(qty * snap))
+check("X15 P2-1 the replay from the receipt line stays 3.02 after the edit; non-PO lines keep H7 (round6 / factor)",
+      r2(qty * snap) == D("3.02") and r6(D("1.004967") / D(1)) == D("1.004967"))
+
+
+def canon(xs):
+    """inventory_cutover_canon_216: elements in a fixed order, keys sorted."""
+    return sorted(json.dumps(x, sort_keys=True) for x in xs)
+
+
+def fingerprint(date, cls, drift):
+    """request_hash: a fingerprint of the financial request (not a security hash)."""
+    return hashlib.sha256(json.dumps([date, canon(cls), canon(drift)]).encode()).hexdigest()
+
+
+a = {"kind": "account_residual", "control_account_id": "1310", "amount": "1.00", "reason": "r"}
+b = {"kind": "manual_movement", "control_account_id": "1320", "amount": "0.50", "reason": "m"}
+check("X16 P2-2 the request fingerprint: same request in another order = same; other date / amount / reason = other",
+      fingerprint("2026-12-01", [a, b], []) == fingerprint("2026-12-01", [b, a], [])
+      and len({fingerprint("2026-12-01", [a], []), fingerprint("2026-12-02", [a], []),
+               fingerprint("2026-12-01", [dict(a, amount="1.01")], []),
+               fingerprint("2026-12-01", [dict(a, reason="s")], [])}) == 4)
 
 
 print(("ALL PASS" if FAILS == 0 else "FAILED %d" % FAILS) + " (%d checks)" % CHECKS)

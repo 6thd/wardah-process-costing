@@ -6,7 +6,7 @@ name: Inventory Writers 216 Acceptance
 # components with created_xact enforced by the database, checks a/b/c/d, alignment rows), the single walk that names the
 # writer of each historical outgoing row (pre-214 or 214) for both the document replay and the bin drift. RED on 215,
 # GREEN after 216; re-apply refused; post-216 fingerprints; real sessions; the earlier suites stay green (documented
-# exceptions of runbook §7). Nothing here touches a hosted environment and no organization is cut over anywhere.
+# exceptions of runbook §7); the owner review of 2026-12-09 20:04Z (GREEN here, RED on abf1813). Nothing here touches a hosted environment and no organization is cut over anywhere.
 
 on:
   pull_request:
@@ -148,6 +148,30 @@ jobs:
           createdb -T wardah_216 acc_216_w
           ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d acc_216_w -f acceptance_216_writers.sql ) 2>&1 | tee /tmp/acc216w.out
           grep -q 'ACCEPTANCE_216_WRITERS: ALL PASS (27 checks)' /tmp/acc216w.out
+
+      - name: Owner review of 20:04Z on abf1813 (P1-1..P2-3, decisions 1-3) GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_216 acc_216_r1
+          ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d acc_216_r1 -f acceptance_216_review1.sql ) 2>&1 | tee /tmp/acc216r1.out
+          grep -q 'ACCEPTANCE_216_REVIEW1: ALL PASS (34 checks)' /tmp/acc216r1.out
+
+      - name: RED on abf1813 (the same review cases on the 216 body of that commit)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin abf181350f6a2cf9312eeb4c08c208acdd720454
+          git show abf181350f6a2cf9312eeb4c08c208acdd720454:sql/migrations/216_inventory_writers_p2.sql > /tmp/216_abf1813.sql
+          createdb -T wardah_215 red_abf1813
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_abf1813 -f /tmp/216_abf1813.sql
+          if ( cd scripts/ci/fresh-db && psql -X -v ON_ERROR_STOP=1 -d red_abf1813 -f acceptance_216_review1.sql ) > /tmp/red_r1.out 2>&1; then
+            echo "the review suite unexpectedly passed on abf1813"; exit 1
+          fi
+          grep -E 'NOTICE:  (PASS|FAIL) ' /tmp/red_r1.out | sed 's/^.*NOTICE:  //'
+          grep -q 'ACCEPTANCE_216_REVIEW1_FAIL (27 of 34 checks)' /tmp/red_r1.out
+          # the seven checks that hold on abf1813 are guards that already existed (kept as tests, no change needed)
+          test "$(grep -oE 'NOTICE:  PASS [A-G][0-9]+' /tmp/red_r1.out | awk '{print $3}' | tr '\n' ' ')" = 'B4 C5 C10 D1 E2 F2 G1 '
 
       - name: Real sessions and real COMMIT — S1–S4b
         shell: bash

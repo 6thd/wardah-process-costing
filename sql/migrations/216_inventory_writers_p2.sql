@@ -178,6 +178,9 @@ CREATE TABLE wardah_internal.inventory_cutover_runs_216 (
   cutover_seq     bigint,
   entry_id        uuid REFERENCES public.gl_entries(id) DEFERRABLE INITIALLY DEFERRED,
   idempotency_key text NOT NULL,
+  -- the fingerprint of the financial request (date, classifications with their amounts and sources): the same key
+  -- replays only the same request (owner review of 2026-12-09 20:04Z, P2-2)
+  request_hash    text NOT NULL CHECK (request_hash ~ '^[0-9a-f]{32}$'),
   lock_wait_ms    integer NOT NULL CHECK (lock_wait_ms BETWEEN 1 AND 30000),
   result          jsonb NOT NULL DEFAULT '{}'::jsonb,
   executed_by     uuid,
@@ -194,7 +197,8 @@ CREATE TABLE wardah_internal.inventory_cutover_rounding_components_216 (
   cutover_id   uuid NOT NULL,
   entry_id     uuid REFERENCES public.gl_entries(id) DEFERRABLE INITIALLY DEFERRED,
   kind         text NOT NULL CHECK (kind IN ('opening_rounding', 'historical_document', 'manual_remainder',
-                                             'wip_opening_rounding', 'bin_drift', 'issue_value_difference')),
+                                             'wip_opening_rounding', 'bin_drift', 'issue_value_difference',
+                                             'opening_entry_remainder')),
   source_ref   text NOT NULL CHECK (length(btrim(source_ref)) > 0),
   sle_ids      uuid[] NOT NULL DEFAULT '{}',
   -- 4dp for the inventory kinds (bins.stock_value and stock_value_difference are numeric(20,4)); 6dp for the two WIP
@@ -227,7 +231,36 @@ CREATE TABLE wardah_internal.inventory_cutover_manual_classifications_216 (
   created_at         timestamptz NOT NULL DEFAULT now()
 );
 
--- The four tables are append-only through their own guard (the 214 message, so callers see one code), ENABLE ALWAYS:
+-- 2.4a Attestations (owner decisions of 2026-12-09 20:04Z): evidence that explains historical rows without a line on
+-- another account.
+--   opening_entry:   rows with no replayed source (e.g. 'Opening Stock') whose value an earlier posted entry, named here,
+--                    already carried to their control account; an entry carries one attestation (UNIQUE entry_id);
+--   document_writer: the writer of a historical delivery whose rows both writer arithmetics reproduce while the entry
+--                    amounts differ (P1-1), named with independent evidence; never chosen by the entry under audit.
+CREATE TABLE wardah_internal.inventory_cutover_attestations_216 (
+  id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  org_id             uuid NOT NULL REFERENCES public.organizations(id),
+  cutover_id         uuid NOT NULL REFERENCES wardah_internal.inventory_cutover_runs_216(id) DEFERRABLE INITIALLY DEFERRED,
+  kind               text NOT NULL CHECK (kind IN ('opening_entry', 'document_writer')),
+  control_account_id uuid REFERENCES public.gl_accounts(id),
+  entry_id           uuid UNIQUE REFERENCES public.gl_entries(id),
+  amount             numeric(18,2),
+  sle_ids            uuid[] NOT NULL DEFAULT '{}',
+  source             text,
+  doc_id             uuid,
+  writer             text CHECK (writer IS NULL OR writer IN ('pre_214', '214')),
+  evidence           text,
+  reason             text NOT NULL CHECK (length(btrim(reason)) > 0),
+  approved_by        uuid,
+  created_at         timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (org_id, source, doc_id),
+  CHECK ((kind = 'opening_entry' AND entry_id IS NOT NULL AND control_account_id IS NOT NULL AND amount IS NOT NULL
+          AND cardinality(sle_ids) > 0)
+         OR (kind = 'document_writer' AND source = 'delivery_note' AND doc_id IS NOT NULL AND writer IS NOT NULL
+             AND length(btrim(COALESCE(evidence, ''))) > 0))
+);
+
+-- The five tables are append-only through their own guard (the 214 message, so callers see one code), ENABLE ALWAYS:
 -- session_replication_role does not switch them off. A 216 function, so the 214 guard triggers stay as 214 left them.
 CREATE FUNCTION wardah_internal.inventory_append_only_guard_216()
 RETURNS trigger
@@ -267,6 +300,13 @@ CREATE TRIGGER inventory_cutover_manual_classifications_216_no_truncate BEFORE T
 ALTER TABLE wardah_internal.inventory_cutover_manual_classifications_216 ENABLE ALWAYS TRIGGER inventory_cutover_manual_classifications_216_append_only;
 ALTER TABLE wardah_internal.inventory_cutover_manual_classifications_216 ENABLE ALWAYS TRIGGER inventory_cutover_manual_classifications_216_no_truncate;
 REVOKE ALL ON wardah_internal.inventory_cutover_manual_classifications_216 FROM PUBLIC, anon, authenticated, service_role;
+CREATE TRIGGER inventory_cutover_attestations_216_append_only BEFORE UPDATE OR DELETE ON wardah_internal.inventory_cutover_attestations_216
+  FOR EACH ROW EXECUTE FUNCTION wardah_internal.inventory_append_only_guard_216();
+CREATE TRIGGER inventory_cutover_attestations_216_no_truncate BEFORE TRUNCATE ON wardah_internal.inventory_cutover_attestations_216
+  FOR EACH STATEMENT EXECUTE FUNCTION wardah_internal.inventory_append_only_guard_216();
+ALTER TABLE wardah_internal.inventory_cutover_attestations_216 ENABLE ALWAYS TRIGGER inventory_cutover_attestations_216_append_only;
+ALTER TABLE wardah_internal.inventory_cutover_attestations_216 ENABLE ALWAYS TRIGGER inventory_cutover_attestations_216_no_truncate;
+REVOKE ALL ON wardah_internal.inventory_cutover_attestations_216 FROM PUBLIC, anon, authenticated, service_role;
 
 -- 2.5 created_xact is the writing transaction, enforced by the database (owner 2026-12-09), not by its default alone.
 -- An AFTER ROW trigger sees the row as finally written, after every BEFORE trigger (a test trigger or any other); a
@@ -828,7 +868,7 @@ REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_history_rows_216(uuid, boole
 CREATE FUNCTION wardah_internal.inventory_gl_walk_216(p_org uuid, p_has_cutover boolean, p_cutover_seq bigint)
 RETURNS TABLE(id uuid, warehouse_id uuid, product_id uuid, voucher_type text, voucher_id uuid, entry_seq bigint,
               walk_no bigint, qty numeric, svd numeric, recorded_value numeric, acc uuid, matched text,
-              cogs_pre numeric, cogs_214 numeric, replay_after numeric)
+              cogs_pre numeric, cogs_214 numeric, replay_after numeric, exp_pre numeric, exp_214 numeric)
 LANGUAGE plpgsql
 STABLE
 SET search_path TO ''
@@ -871,6 +911,7 @@ BEGIN
     id := v_r.id; warehouse_id := v_r.warehouse_id; product_id := v_r.product_id; voucher_type := v_r.voucher_type;
     voucher_id := v_r.voucher_id; entry_seq := v_r.entry_seq; walk_no := v_n; qty := v_r.qty; svd := v_r.svd;
     recorded_value := v_r.sv; acc := v_r.acc; matched := NULL; cogs_pre := NULL; cogs_214 := NULL;
+    exp_pre := NULL; exp_214 := NULL;
     IF v_r.voucher_id IS NOT NULL AND v_r.voucher_type = 'Stock Adjustment' AND NOT v_before ? v_r.voucher_id::text THEN
       v_before := v_before || jsonb_build_object(v_r.voucher_id::text, jsonb_build_array(v_q, v_v));
     END IF;
@@ -904,6 +945,8 @@ BEGIN
       END IF;
       cogs_pre := round(v_cogs, 6);
       cogs_214 := -v_r.svd;
+      exp_pre := v_pre;
+      exp_214 := v_new;
       IF v_ok_pre AND v_ok_new THEN
         matched := 'either';
         v_v := v_after_pre;
@@ -940,7 +983,8 @@ REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_walk_216(uuid, boolean, bigi
 CREATE FUNCTION wardah_internal.inventory_gl_rows_216(p_org uuid, p_has_cutover boolean, p_cutover_seq bigint)
 RETURNS TABLE(id uuid, warehouse_id uuid, product_id uuid, voucher_type text, voucher_id uuid, entry_seq bigint,
               walk_no bigint, qty numeric, svd numeric, recorded_value numeric, acc uuid, matched text, writer text,
-              order_conflict boolean, cogs_pre numeric, cogs_214 numeric, replay_after numeric)
+              order_conflict boolean, cogs_pre numeric, cogs_214 numeric, replay_after numeric,
+              exp_pre numeric, exp_214 numeric)
 LANGUAGE sql
 STABLE
 SET search_path TO ''
@@ -966,7 +1010,7 @@ SELECT x.id, x.warehouse_id, x.product_id, x.voucher_type, x.voucher_id, x.entry
             WHEN x.matched = 'either' AND (x.entry_seq IS NULL OR x.entry_seq < x.last_pre) THEN 'pre_214'
             WHEN x.matched = 'either' AND x.entry_seq > x.first_214 THEN '214'
             ELSE x.matched END,
-       x.conflict, x.cogs_pre, x.cogs_214, x.replay_after
+       x.conflict, x.cogs_pre, x.cogs_214, x.replay_after, x.exp_pre, x.exp_214
 FROM x
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_rows_216(uuid, boolean, bigint) FROM PUBLIC, anon, authenticated, service_role;
@@ -974,39 +1018,75 @@ REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_rows_216(uuid, boolean, bigi
 -- 6.2 The historical documents with their posted entry and the replay of the old writer (design §4.2, signed: debit +,
 -- credit -). posted = the posted line(s) of the document's own entry on its inventory-side account (posted_account);
 -- replay = the old writer's formula from the exact document value; item = posted - sum svd. Explained
--- ('historical_rounding') only when every row is reproduced and posted = replay exactly, and the rows sit on one
--- account (reclassified to it in the cutover entry when the entry used another account).
-CREATE FUNCTION wardah_internal.inventory_gl_document_replay_216(p_org uuid, p_has_cutover boolean, p_cutover_seq bigint)
+-- ('historical_rounding') only when every row is reproduced and posted = replay exactly. Owner review of
+-- 2026-12-09 20:04Z:
+--   P1-1 a delivery whose outgoing rows both writers reproduce ('either', no other row of the organization naming the
+--        writer by order) is replayed automatically only when both writers give the same entry amount; otherwise it is
+--        'writer_ambiguous' (blocking) unless p_writers names its writer (an attestation with independent evidence).
+--        The posted amount never chooses the formula that proves it;
+--   P1-3 the rows of a document may sit on several in-force accounts (an adjustment with lines in two warehouses): the
+--        replayed total is split per account (parts: each account's share round2 of its rows, the last account by id
+--        takes the rest), each share reclassified to its account in the cutover entry;
+--   P2-1 a receipt line of a purchase order is replayed at goods_receipt_lines.unit_cost, the price the writer copied
+--        from the order line at receipt (both numeric(.,4): the writer's own precision), never the live order price;
+--        a line without an order keeps H7 (round6(unit_cost_entered / factor)). diagnosis names an order line whose
+--        price changed after the receipt.
+CREATE FUNCTION wardah_internal.inventory_gl_document_replay_216(p_org uuid, p_has_cutover boolean, p_cutover_seq bigint,
+                                                                p_writers jsonb DEFAULT '[]'::jsonb)
 RETURNS TABLE(source text, doc_id uuid, sle_ids uuid[], svd_sum numeric, row_account uuid, posted_account uuid,
-              posted numeric, replay numeric, entry_id uuid, entry_status text, outgoing_order text, status text, item numeric)
+              posted numeric, replay numeric, entry_id uuid, entry_status text, outgoing_order text, status text, item numeric,
+              candidates jsonb, attested_writer text, parts jsonb, diagnosis jsonb)
 LANGUAGE sql
 STABLE
 SET search_path TO ''
 AS $fn$
 WITH r AS MATERIALIZED (
   SELECT * FROM wardah_internal.inventory_gl_rows_216(p_org, p_has_cutover, p_cutover_seq)
-), d AS (
-  SELECT CASE r.voucher_type WHEN 'Goods Receipt' THEN 'goods_receipt' WHEN 'Delivery Note' THEN 'delivery_note'
-                             WHEN 'Stock Adjustment' THEN 'stock_adjustment' ELSE 'stock_adjustment_cancel' END AS source,
-         r.voucher_id AS doc_id, array_agg(r.id ORDER BY r.id) AS sle_ids, sum(r.svd) AS s,
-         count(DISTINCT r.acc) AS nacc, (array_agg(r.acc))[1] AS acc,
-         bool_and(r.writer IS NOT NULL) AS rows_ok,
-         -- a row whose writer is NULL (not reproduced) makes the document not replayable (COALESCE: bool_and skips NULLs)
-         bool_and(r.qty >= 0 OR COALESCE(r.writer IN ('pre_214', '214', 'either'), false)) AS out_ok,
-         bool_and(COALESCE(r.writer = 'reversal', false)) AS rev_ok,
-         sum(r.cogs_pre) FILTER (WHERE r.qty < 0) AS cogs_pre,
-         sum(r.cogs_214) FILTER (WHERE r.qty < 0) AS cogs_214,
-         -- one document is written by one writer in one transaction: its outgoing rows share one arithmetic
-         CASE WHEN bool_or(r.qty < 0 AND r.writer = 'pre_214') AND bool_or(r.qty < 0 AND r.writer = '214') THEN 'mixed'
-              WHEN bool_or(r.qty < 0 AND r.writer = 'pre_214') THEN 'pre_214'
-              WHEN bool_or(r.qty < 0 AND r.writer = '214') THEN '214'
-              WHEN bool_or(r.qty < 0) THEN 'either' END AS orders
+), rd AS (
+  SELECT r.*, CASE r.voucher_type WHEN 'Goods Receipt' THEN 'goods_receipt' WHEN 'Delivery Note' THEN 'delivery_note'
+                                  WHEN 'Stock Adjustment' THEN 'stock_adjustment' ELSE 'stock_adjustment_cancel' END AS source
   FROM r
   WHERE r.voucher_type IN ('Goods Receipt', 'Delivery Note', 'Stock Adjustment', 'Stock Adjustment Reversal')
     AND r.voucher_id IS NOT NULL
+), d AS (
+  SELECT rd.source, rd.voucher_id AS doc_id, array_agg(rd.id ORDER BY rd.id) AS sle_ids, sum(rd.svd) AS s,
+         count(DISTINCT rd.acc) AS nacc, min(rd.acc::text)::uuid AS acc,
+         bool_and(rd.writer IS NOT NULL) AS rows_ok,
+         -- a row whose writer is NULL (not reproduced) makes the document not replayable (COALESCE: bool_and skips NULLs)
+         bool_and(rd.qty >= 0 OR COALESCE(rd.writer IN ('pre_214', '214', 'either'), false)) AS out_ok,
+         bool_and(COALESCE(rd.writer = 'reversal', false)) AS rev_ok,
+         sum(rd.cogs_pre) FILTER (WHERE rd.qty < 0) AS cogs_pre,
+         sum(rd.cogs_214) FILTER (WHERE rd.qty < 0) AS cogs_214,
+         -- one document is written by one writer in one transaction: its outgoing rows share one arithmetic
+         CASE WHEN bool_or(rd.qty < 0 AND rd.writer = 'pre_214') AND bool_or(rd.qty < 0 AND rd.writer = '214') THEN 'mixed'
+              WHEN bool_or(rd.qty < 0 AND rd.writer = 'pre_214') THEN 'pre_214'
+              WHEN bool_or(rd.qty < 0 AND rd.writer = '214') THEN '214'
+              WHEN bool_or(rd.qty < 0) THEN 'either' END AS orders,
+         COALESCE(jsonb_agg(jsonb_build_object('sle_id', rd.id, 'qty', rd.qty, 'recorded', rd.svd, 'matched', rd.matched,
+                                               'order_conflict', rd.order_conflict, 'expected_pre_214', rd.exp_pre,
+                                               'expected_214', rd.exp_214) ORDER BY rd.walk_no)
+                  FILTER (WHERE rd.writer IS NULL), '[]'::jsonb) AS rows_not_reproduced
+  FROM rd
   GROUP BY 1, 2
+), da AS (
+  SELECT rd.source, rd.voucher_id AS doc_id, rd.acc, sum(rd.svd) AS s
+  FROM rd GROUP BY 1, 2, 3
+), gl AS MATERIALIZED (
+  -- the receipt lines as the writer valued them (P2-1)
+  SELECT l.goods_receipt_id AS doc_id, l.id AS line_id, l.product_id, l.received_quantity AS q,
+         CASE WHEN l.purchase_order_line_id IS NOT NULL THEN l.unit_cost
+              ELSE round(l.unit_cost_entered / l.conversion_factor_snapshot, 6) END AS cost,
+         l.purchase_order_line_id IS NOT NULL AND pol.unit_price IS DISTINCT FROM l.unit_cost AS price_changed
+  FROM public.goods_receipt_lines l
+  LEFT JOIN public.purchase_order_lines pol ON pol.id = l.purchase_order_line_id
+  WHERE l.org_id = p_org AND l.quality_status = 'accepted' AND l.received_quantity > 0
+    AND l.goods_receipt_id IN (SELECT d.doc_id FROM d WHERE d.source = 'goods_receipt')
+), w AS (
+  SELECT x->>'source' AS source, (x->>'doc_id')::uuid AS doc_id, x->>'writer' AS writer
+  FROM jsonb_array_elements(COALESCE(p_writers, '[]'::jsonb)) x
+  WHERE jsonb_typeof(x) = 'object' AND pg_input_is_valid(COALESCE(x->>'doc_id', ''), 'uuid')
 ), e AS (
-  SELECT d.*, x.entry_id, g.status::text AS entry_status,
+  SELECT d.*, x.entry_id, g.status::text AS entry_status, w.writer AS attested,
          CASE d.source
            WHEN 'goods_receipt' THEN (SELECT l.account_id FROM public.gl_entry_lines l WHERE l.entry_id = x.entry_id AND l.line_number = 1)
            WHEN 'delivery_note' THEN (SELECT l.account_id FROM public.gl_entry_lines l WHERE l.entry_id = x.entry_id AND l.line_number = 2)
@@ -1018,48 +1098,35 @@ WITH r AS MATERIALIZED (
       WHEN 'stock_adjustment' THEN (SELECT a.canonical_gl_entry_id FROM public.stock_adjustments a WHERE a.id = d.doc_id)
       ELSE (SELECT a.canonical_reversal_gl_entry_id FROM public.stock_adjustments a WHERE a.id = d.doc_id) END AS entry_id) x
   LEFT JOIN public.gl_entries g ON g.id = x.entry_id
+  LEFT JOIN w ON w.source = d.source AND w.doc_id = d.doc_id
 ), p AS (
   SELECT e.*,
          CASE WHEN e.entry_status = 'posted'
               THEN COALESCE((SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l
                              WHERE l.entry_id = e.entry_id AND l.account_id = e.x_acc), 0)
               ELSE 0 END AS posted,
+         CASE WHEN e.source = 'delivery_note' AND e.out_ok AND e.cogs_pre IS NOT NULL
+              THEN jsonb_build_object('pre_214', -round(e.cogs_pre, 2), '214', -round(e.cogs_214, 2)) END AS candidates,
          CASE e.source
            WHEN 'goods_receipt' THEN
              CASE WHEN NOT EXISTS (
                     (SELECT s.product_id, s.actual_qty, s.stock_value_difference FROM public.stock_ledger_entries s
                      WHERE s.id = ANY (e.sle_ids)
                      EXCEPT ALL
-                     SELECT l.product_id, l.received_quantity, round(l.received_quantity * c.cost, 4)
-                     FROM public.goods_receipt_lines l
-                     LEFT JOIN public.purchase_order_lines pol ON pol.id = l.purchase_order_line_id
-                     CROSS JOIN LATERAL (SELECT CASE WHEN l.purchase_order_line_id IS NOT NULL THEN pol.unit_price
-                                                     ELSE round(l.unit_cost_entered / l.conversion_factor_snapshot, 6) END AS cost) c
-                     WHERE l.goods_receipt_id = e.doc_id AND l.quality_status = 'accepted' AND l.received_quantity > 0)
+                     SELECT gl.product_id, gl.q, round(gl.q * gl.cost, 4) FROM gl WHERE gl.doc_id = e.doc_id)
                     UNION ALL
-                    (SELECT l.product_id, l.received_quantity, round(l.received_quantity * c.cost, 4)
-                     FROM public.goods_receipt_lines l
-                     LEFT JOIN public.purchase_order_lines pol ON pol.id = l.purchase_order_line_id
-                     CROSS JOIN LATERAL (SELECT CASE WHEN l.purchase_order_line_id IS NOT NULL THEN pol.unit_price
-                                                     ELSE round(l.unit_cost_entered / l.conversion_factor_snapshot, 6) END AS cost) c
-                     WHERE l.goods_receipt_id = e.doc_id AND l.quality_status = 'accepted' AND l.received_quantity > 0
+                    (SELECT gl.product_id, gl.q, round(gl.q * gl.cost, 4) FROM gl WHERE gl.doc_id = e.doc_id
                      EXCEPT ALL
                      SELECT s.product_id, s.actual_qty, s.stock_value_difference FROM public.stock_ledger_entries s
                      WHERE s.id = ANY (e.sle_ids)))
-                  THEN (SELECT round(sum(l.received_quantity * CASE WHEN l.purchase_order_line_id IS NOT NULL THEN pol.unit_price
-                                         ELSE round(l.unit_cost_entered / l.conversion_factor_snapshot, 6) END), 2)
-                        FROM public.goods_receipt_lines l
-                        LEFT JOIN public.purchase_order_lines pol ON pol.id = l.purchase_order_line_id
-                        WHERE l.goods_receipt_id = e.doc_id AND l.quality_status = 'accepted' AND l.received_quantity > 0) END
+                  THEN (SELECT round(sum(gl.q * gl.cost), 2) FROM gl WHERE gl.doc_id = e.doc_id) END
            WHEN 'delivery_note' THEN CASE WHEN NOT e.out_ok OR e.cogs_pre IS NULL THEN NULL
                                           WHEN e.orders = 'pre_214' THEN -round(e.cogs_pre, 2)
                                           WHEN e.orders = '214' THEN -round(e.cogs_214, 2)
-                                          -- no row names the writer: the posted amount must equal one of the two exactly
-                                          WHEN e.orders = 'either' AND e.entry_status = 'posted'
-                                               AND COALESCE((SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l
-                                                             WHERE l.entry_id = e.entry_id AND l.account_id = e.x_acc), 0)
-                                                   = -round(e.cogs_214, 2) THEN -round(e.cogs_214, 2)
-                                          WHEN e.orders = 'either' THEN -round(e.cogs_pre, 2) END
+                                          -- 'either': automatic only when both writers give the same amount (P1-1)
+                                          WHEN e.orders = 'either' AND round(e.cogs_pre, 2) = round(e.cogs_214, 2) THEN -round(e.cogs_pre, 2)
+                                          WHEN e.orders = 'either' AND e.attested = 'pre_214' THEN -round(e.cogs_pre, 2)
+                                          WHEN e.orders = 'either' AND e.attested = '214' THEN -round(e.cogs_214, 2) END
            WHEN 'stock_adjustment' THEN CASE WHEN e.out_ok AND e.orders IS DISTINCT FROM 'mixed' THEN sign(e.s) * round(abs(e.s), 2) END
            ELSE CASE WHEN e.rev_ok THEN
              -(SELECT COALESCE(sum(l.debit - l.credit), 0) FROM public.stock_adjustments a
@@ -1068,18 +1135,38 @@ WITH r AS MATERIALIZED (
                WHERE a.id = e.doc_id) END
          END AS replay
   FROM e
+), q AS (
+  SELECT p.*,
+         CASE WHEN p.entry_status IS NOT NULL AND p.entry_status <> 'posted' THEN 'entry_not_posted'
+              WHEN NOT p.rows_ok THEN 'not_replayable'
+              WHEN p.replay IS NULL AND p.source = 'delivery_note' AND p.orders = 'either' AND p.candidates IS NOT NULL
+                THEN 'writer_ambiguous'
+              WHEN p.replay IS NULL THEN 'not_replayable'
+              WHEN p.posted <> p.replay THEN 'unexplained'
+              ELSE 'historical_rounding' END AS st
+  FROM p
 )
-SELECT p.source, p.doc_id, p.sle_ids, p.s, CASE WHEN p.nacc = 1 THEN p.acc END, p.x_acc, p.posted, p.replay, p.entry_id,
-       p.entry_status, p.orders,
-       CASE WHEN p.entry_status IS NOT NULL AND p.entry_status <> 'posted' THEN 'entry_not_posted'
-            WHEN p.replay IS NULL OR NOT p.rows_ok THEN 'not_replayable'
-            WHEN p.posted <> p.replay THEN 'unexplained'
-            WHEN p.nacc <> 1 THEN 'unexplained_accounts'
-            ELSE 'historical_rounding' END,
-       p.posted - p.s
-FROM p
+SELECT q.source, q.doc_id, q.sle_ids, q.s, CASE WHEN q.nacc = 1 THEN q.acc END, q.x_acc, q.posted, q.replay, q.entry_id,
+       q.entry_status, q.orders, q.st, q.posted - q.s, q.candidates, q.attested,
+       -- the posted amount per row account: round2 of the account's rows, the last account (by id) takes the rest
+       CASE WHEN q.st = 'historical_rounding' THEN
+         (SELECT jsonb_agg(jsonb_build_object('account_id', y.acc, 'svd_sum', y.s,
+                   'share', CASE WHEN y.rn = y.n THEN q.posted - COALESCE(y.before, 0) ELSE y.r2 END) ORDER BY y.acc::text)
+          FROM (SELECT da.acc, da.s, sign(da.s) * round(abs(da.s), 2) AS r2,
+                       row_number() OVER (ORDER BY da.acc::text) AS rn, count(*) OVER () AS n,
+                       sum(sign(da.s) * round(abs(da.s), 2)) OVER (ORDER BY da.acc::text ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS before
+                FROM da WHERE da.source = q.source AND da.doc_id = q.doc_id) y) END,
+       jsonb_strip_nulls(jsonb_build_object(
+         'entry', CASE WHEN q.entry_id IS NULL THEN 'missing' WHEN q.entry_status <> 'posted' THEN q.entry_status END,
+         'rows_not_reproduced', NULLIF(q.rows_not_reproduced, '[]'::jsonb),
+         'receipt_lines_not_matching_rows', CASE WHEN q.source = 'goods_receipt' AND q.replay IS NULL THEN true END,
+         'order_price_changed_after_receipt',
+           (SELECT NULLIF(jsonb_agg(gl.line_id ORDER BY gl.line_id), '[]'::jsonb) FROM gl WHERE gl.doc_id = q.doc_id AND gl.price_changed),
+         'writer_candidates', CASE WHEN q.st = 'writer_ambiguous' THEN q.candidates END,
+         'posted_vs_replay', CASE WHEN q.st = 'unexplained' THEN jsonb_build_object('posted', q.posted, 'replay', q.replay) END))
+FROM q
 $fn$;
-REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_document_replay_216(uuid, boolean, bigint) FROM PUBLIC, anon, authenticated, service_role;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_document_replay_216(uuid, boolean, bigint, jsonb) FROM PUBLIC, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- 7. The cutover state: one computation for the report (before and after 216's execution) and for the execution
@@ -1111,6 +1198,12 @@ DECLARE
   v_errors text[] := '{}';
   v_period record;
   v_writers jsonb;
+  v_journal record;
+  v_late jsonb;
+  v_unreplayed jsonb;
+  v_openings jsonb := '[]'::jsonb;
+  v_named uuid[] := '{}';
+  v_attested jsonb;
   v_sources jsonb;
   v_no_account jsonb;
   v_union uuid[];
@@ -1176,9 +1269,81 @@ BEGIN
   END IF;
   SELECT COALESCE(array_agg(u ORDER BY u), '{}'::uuid[]) INTO v_union FROM wardah_internal.inventory_gl_union_accounts_214(p_org) u;
 
+  -- owner decision of 2026-12-09 20:04Z: the cutover entry is numbered by a valid active journal, the one
+  -- rpc_create_journal_entry takes (the oldest active journal of the organization) and the execution names: active with
+  -- a sequence prefix (generate_entry_number). Without one the numbering falls back to MAX+1 and collides under
+  -- concurrency (finding of the implementation, sessions S4a).
+  SELECT j.id, j.code, j.sequence_prefix INTO v_journal FROM public.journals j
+  WHERE j.org_id = p_org AND j.is_active IS TRUE ORDER BY j.created_at, j.id LIMIT 1;
+  IF v_journal.id IS NULL OR NULLIF(btrim(COALESCE(v_journal.sequence_prefix, '')), '') IS NULL THEN
+    v_blocking := v_blocking || 'CUTOVER_JOURNAL_NOT_READY'::text;
+  END IF;
+
+  -- P1-2 (owner review of 2026-12-09 20:04Z): the opening is dated the cutover date, so every historical movement and
+  -- every posted entry on a control account must be dated before it. A movement or an entry dated on or after the
+  -- cutover date (history written in the cutover period before the execution, or an old writer's entry dated its
+  -- writing day) would be carried into an opening dated earlier than itself: refused, listed, never loaded.
+  SELECT jsonb_build_object(
+           'rows', COALESCE((SELECT jsonb_agg(jsonb_build_object('sle_id', s.id, 'voucher_type', s.voucher_type, 'voucher_id', s.voucher_id,
+                                                                 'posting_date', s.posting_date) ORDER BY s.posting_date, s.id)
+                             FROM public.stock_ledger_entries s
+                             JOIN wardah_internal.inventory_gl_history_rows_216(p_org, v_has, v_cut.cutover_seq) h ON h.id = s.id
+                             WHERE s.posting_date >= v_date), '[]'::jsonb),
+           'entries', COALESCE((SELECT jsonb_agg(jsonb_build_object('entry_id', g.id, 'entry_number', g.entry_number,
+                                                                    'entry_date', g.entry_date, 'idempotency_key', g.idempotency_key)
+                                                 ORDER BY g.entry_date, g.id)
+                                FROM public.gl_entries g
+                                WHERE g.org_id = p_org AND g.status = 'posted' AND g.entry_date >= v_date
+                                  AND NOT EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_cutover_214 c WHERE c.entry_id = g.id)
+                                  AND EXISTS (SELECT 1 FROM public.gl_entry_lines l WHERE l.entry_id = g.id
+                                              AND (l.account_id = ANY (v_union) OR l.account_id = v_wip_acc))), '[]'::jsonb))
+  INTO v_late;
+  IF NOT v_has AND (jsonb_array_length(v_late->'rows') > 0 OR jsonb_array_length(v_late->'entries') > 0) THEN
+    v_blocking := v_blocking || 'CUTOVER_HISTORY_AFTER_CUTOVER_DATE'::text;
+  END IF;
+
+  -- P1-3: every historical row of a Weighted Average product that no writer arithmetic reproduces (or whose writer
+  -- contradicts the order of the eras) is unproven: blocking whatever its amount, unless its bin's drift carries an
+  -- explicit drift classification (that bin, its rows listed). FIFO/LIFO rows are never reproduced (OPEN-t-1): they
+  -- block as well. The diagnosis names each row with what each writer would have recorded.
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('sle_id', r.id, 'voucher_type', r.voucher_type, 'voucher_id', r.voucher_id,
+           'entry_seq', r.entry_seq, 'qty', r.qty, 'recorded_svd', r.svd, 'expected_pre_214', r.exp_pre,
+           'expected_214', r.exp_214, 'order_conflict', r.order_conflict,
+           'valuation_method', (SELECT p.valuation_method::text FROM public.products p WHERE p.id = r.product_id)) ORDER BY r.walk_no),
+         '[]'::jsonb)
+  INTO v_unreplayed
+  FROM wardah_internal.inventory_gl_rows_216(p_org, v_has, v_cut.cutover_seq) r
+  WHERE r.writer IS NULL
+    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_dcls) x JOIN public.bins b ON b.id::text = x->>'bin_id'
+                    WHERE b.org_id = p_org AND b.warehouse_id = r.warehouse_id AND b.product_id = r.product_id);
+  IF jsonb_array_length(v_unreplayed) > 0 THEN
+    v_blocking := v_blocking || 'CUTOVER_ROWS_NOT_REPLAYED'::text;
+  END IF;
+
   -- §4.2: historical documents, replayed
+  SELECT COALESCE(jsonb_agg(x.value), '[]'::jsonb) INTO v_attested
+  FROM jsonb_array_elements(v_cls) x WHERE jsonb_typeof(x.value) = 'object' AND x.value->>'kind' = 'document_writer';
   SELECT COALESCE(jsonb_agg(to_jsonb(d) ORDER BY d.source, d.doc_id), '[]'::jsonb) INTO v_docs
-  FROM wardah_internal.inventory_gl_document_replay_216(p_org, v_has, v_cut.cutover_seq) d;
+  FROM wardah_internal.inventory_gl_document_replay_216(p_org, v_has, v_cut.cutover_seq, v_attested) d;
+  -- P1-1/P1-3: a document is explained by its own replay or it blocks, whatever the amount; an account residual never
+  -- covers it (no aggregate classification of an unproven document)
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_docs) d WHERE d->>'status' = 'writer_ambiguous') THEN
+    v_blocking := v_blocking || 'CUTOVER_DOCUMENT_WRITER_AMBIGUOUS'::text;
+  END IF;
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_docs) d
+             WHERE d->>'status' IN ('not_replayable', 'unexplained', 'entry_not_posted')) THEN
+    v_blocking := v_blocking || 'CUTOVER_DOCUMENT_UNEXPLAINED'::text;
+  END IF;
+  FOR v_c IN SELECT x FROM jsonb_array_elements(v_attested) x LOOP
+    IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_docs) d
+                   WHERE d->>'source' = v_c->>'source' AND d->>'doc_id' = v_c->>'doc_id' AND d->>'outgoing_order' = 'either'
+                     AND d->'candidates' IS NOT NULL AND d->'candidates' <> 'null'::jsonb
+                     AND d->'candidates'->'pre_214' <> d->'candidates'->'214')
+       OR COALESCE(v_c->>'writer', '') NOT IN ('pre_214', '214')
+       OR NULLIF(btrim(COALESCE(v_c->>'evidence', '')), '') IS NULL OR NULLIF(btrim(COALESCE(v_c->>'reason', '')), '') IS NULL THEN
+      v_errors := v_errors || 'CUTOVER_DOCUMENT_WRITER_INVALID'::text;
+    END IF;
+  END LOOP;
 
   -- §4.3أ: historical manual movements per in-force account; every row must be reproduced by the bin replay.
   -- Implementation finding (2026-12-09): a historical row with no replayed source at all (a voucher type that no 216
@@ -1186,18 +1351,92 @@ BEGIN
   -- 'Opening Stock' row written by an older path) is in the same position as a manual movement: no entry can be found
   -- for it, and its sub-halala part could never be classified (classifications are at the halala). Such rows join the
   -- manual group of their account under the same rule (exact SLE ids, amount round2, remainder sourced to the rows).
+  -- Owner decision of 2026-12-09 20:04Z: rows of this kind whose value an earlier posted entry already carried to their
+  -- control account (an opening stock posted by a manual journal) are explained by that entry, named in an
+  -- 'opening_entry' attestation {kind, control_account_id, entry_id, sle_ids, amount, reason}: an entry of this
+  -- organization, posted, dated before the cutover, neither a system entry nor a document's own entry, whose net on the
+  -- control account = amount = round2 of the named rows (2dp, no tolerance), used once (distinct entries, disjoint
+  -- rows). Its rows leave the manual group; the rest (entry - rows, below the halala) is an 'opening_entry_remainder'
+  -- component sourced to the rows. No line on another account: no offsetting lines.
+  SELECT COALESCE(jsonb_agg(jsonb_build_object('id', r.id, 'acc', r.acc, 'svd', r.svd, 'ok', r.writer IS NOT NULL,
+                                               'voucher_type', r.voucher_type)), '[]'::jsonb)
+  INTO v_c
+  FROM wardah_internal.inventory_gl_rows_216(p_org, v_has, v_cut.cutover_seq) r
+  WHERE r.voucher_type IS NULL
+     OR r.voucher_type NOT IN ('Goods Receipt', 'Delivery Note', 'Stock Adjustment', 'Stock Adjustment Reversal',
+                               'Material Consumption', 'Material Return')
+     OR (r.voucher_id IS NULL AND r.voucher_type IN ('Goods Receipt', 'Delivery Note', 'Stock Adjustment',
+                                                     'Stock Adjustment Reversal'));
+  SELECT COALESCE(jsonb_agg(x.value || jsonb_build_object(
+           'svd_sum', o.s, 'rows_found', o.n,
+           'entry_net', (SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l
+                         WHERE l.entry_id::text = x.value->>'entry_id' AND l.account_id::text = x.value->>'control_account_id'),
+           'status', CASE
+             WHEN NOT pg_input_is_valid(COALESCE(x.value->>'entry_id', ''), 'uuid')
+                  OR NOT pg_input_is_valid(COALESCE(x.value->>'control_account_id', ''), 'uuid')
+                  OR NOT pg_input_is_valid(COALESCE(x.value->>'amount', ''), 'numeric')
+                  OR jsonb_typeof(x.value->'sle_ids') IS DISTINCT FROM 'array'
+                  OR NULLIF(btrim(COALESCE(x.value->>'reason', '')), '') IS NULL
+               THEN 'CUTOVER_OPENING_ENTRY_INVALID'
+             WHEN NOT EXISTS (SELECT 1 FROM public.gl_entries g
+                              WHERE g.id = (x.value->>'entry_id')::uuid AND g.org_id = p_org AND g.status = 'posted'
+                                AND g.entry_date < v_date)
+                  OR EXISTS (SELECT 1 FROM wardah_internal.inventory_gl_system_entries_214 se WHERE se.entry_id = (x.value->>'entry_id')::uuid)
+                  OR EXISTS (SELECT 1 FROM public.gl_entries g WHERE g.id = (x.value->>'entry_id')::uuid
+                             AND (g.idempotency_key LIKE 'GR\_RECEIPT:%' OR g.idempotency_key LIKE 'COGS\_DELIVERY:%'
+                                  OR g.idempotency_key LIKE 'MATERIAL\_ISSUE:%' OR g.idempotency_key LIKE 'INVENTORY\_CUTOVER:%'))
+                  OR EXISTS (SELECT 1 FROM public.stock_adjustments a
+                             WHERE a.canonical_gl_entry_id = (x.value->>'entry_id')::uuid
+                                OR a.canonical_reversal_gl_entry_id = (x.value->>'entry_id')::uuid)
+                  OR EXISTS (SELECT 1 FROM wardah_internal.inventory_doc_postings_216 dp WHERE dp.entry_id = (x.value->>'entry_id')::uuid)
+               THEN 'CUTOVER_OPENING_ENTRY_INVALID'
+             WHEN (SELECT count(*) FROM jsonb_array_elements(v_cls) y
+                   WHERE y.value->>'kind' = 'opening_entry' AND y.value->>'entry_id' = x.value->>'entry_id') > 1
+                  -- used by an earlier cutover (the rows this cutover's own transaction wrote are its evidence)
+                  OR EXISTS (SELECT 1 FROM wardah_internal.inventory_cutover_attestations_216 at
+                             JOIN wardah_internal.inventory_cutover_runs_216 r ON r.id = at.cutover_id
+                             WHERE at.entry_id::text = x.value->>'entry_id'
+                               AND r.xact IS DISTINCT FROM pg_catalog.pg_current_xact_id_if_assigned())
+                  OR EXISTS (SELECT 1 FROM jsonb_array_elements(v_cls) y, jsonb_array_elements_text(y.value->'sle_ids') yi,
+                                           jsonb_array_elements_text(x.value->'sle_ids') xi
+                             WHERE y.value->>'kind' IN ('opening_entry', 'manual_movement') AND y.value <> x.value AND yi = xi
+                               AND NOT (y.value->>'kind' = 'manual_movement'
+                                        AND y.value->>'control_account_id' <> x.value->>'control_account_id'))
+               THEN 'CUTOVER_OPENING_ENTRY_REUSED'
+             WHEN jsonb_array_length(x.value->'sle_ids') = 0
+                  OR o.n <> jsonb_array_length(x.value->'sle_ids')
+                  OR (SELECT count(DISTINCT i) FROM jsonb_array_elements_text(x.value->'sle_ids') i) <> jsonb_array_length(x.value->'sle_ids')
+               THEN 'CUTOVER_OPENING_ENTRY_SOURCE_MISMATCH'
+             WHEN (x.value->>'amount')::numeric <> round((x.value->>'amount')::numeric, 2)
+               THEN 'CUTOVER_CLASSIFICATION_NOT_HALALA'
+             WHEN (x.value->>'amount')::numeric <> round(o.s, 2)
+                  OR (SELECT COALESCE(sum(l.debit - l.credit), 0) FROM public.gl_entry_lines l
+                      WHERE l.entry_id = (x.value->>'entry_id')::uuid AND l.account_id = (x.value->>'control_account_id')::uuid)
+                     <> (x.value->>'amount')::numeric
+               THEN 'CUTOVER_OPENING_ENTRY_AMOUNT_MISMATCH'
+             ELSE 'attested' END) ORDER BY x.value->>'entry_id'), '[]'::jsonb)
+  INTO v_openings
+  FROM jsonb_array_elements(v_cls) x
+  -- the named rows that are rows of this kind, on the named control account, reproduced
+  CROSS JOIN LATERAL (SELECT count(*) AS n, sum((c->>'svd')::numeric) AS s
+                      FROM jsonb_array_elements(v_c) c
+                      WHERE jsonb_typeof(x.value->'sle_ids') = 'array'
+                        AND c->>'id' IN (SELECT jsonb_array_elements_text(x.value->'sle_ids'))
+                        AND c->>'acc' = x.value->>'control_account_id' AND (c->>'ok')::boolean) o
+  WHERE jsonb_typeof(x.value) = 'object' AND x.value->>'kind' = 'opening_entry';
+  SELECT v_errors || COALESCE(array_agg(DISTINCT o->>'status'), '{}') INTO v_errors
+  FROM jsonb_array_elements(v_openings) o WHERE o->>'status' <> 'attested';
+  SELECT COALESCE(array_agg(DISTINCT i::uuid), '{}') INTO v_named
+  FROM jsonb_array_elements(v_openings) o, jsonb_array_elements_text(o->'sle_ids') i WHERE o->>'status' = 'attested';
   SELECT COALESCE(jsonb_agg(jsonb_build_object('control_account_id', g.acc, 'sle_ids', to_jsonb(g.ids), 'svd_sum', g.s,
            'rows_ok', g.ok, 'amount', round(g.s, 2), 'voucher_types', to_jsonb(g.types)) ORDER BY g.acc), '[]'::jsonb)
   INTO v_manual
-  FROM (SELECT r.acc, array_agg(r.id ORDER BY r.id) AS ids, sum(r.svd) AS s, bool_and(r.writer IS NOT NULL) AS ok,
-               array_agg(DISTINCT r.voucher_type ORDER BY r.voucher_type) AS types
-        FROM wardah_internal.inventory_gl_rows_216(p_org, v_has, v_cut.cutover_seq) r
-        WHERE r.voucher_type IS NULL
-           OR r.voucher_type NOT IN ('Goods Receipt', 'Delivery Note', 'Stock Adjustment', 'Stock Adjustment Reversal',
-                                     'Material Consumption', 'Material Return')
-           OR (r.voucher_id IS NULL AND r.voucher_type IN ('Goods Receipt', 'Delivery Note', 'Stock Adjustment',
-                                                           'Stock Adjustment Reversal'))
-        GROUP BY r.acc) g;
+  FROM (SELECT (c->>'acc')::uuid AS acc, array_agg((c->>'id')::uuid ORDER BY (c->>'id')::uuid) AS ids,
+               sum((c->>'svd')::numeric) AS s, bool_and((c->>'ok')::boolean) AS ok,
+               array_agg(DISTINCT c->>'voucher_type' ORDER BY c->>'voucher_type') AS types
+        FROM jsonb_array_elements(v_c) c
+        WHERE NOT ((c->>'id')::uuid = ANY (v_named))
+        GROUP BY (c->>'acc')::uuid) g;
   -- classify: the classification names exactly the group's rows and round2 of their sum
   SELECT COALESCE(jsonb_agg(m || jsonb_build_object(
            'classification', c.value,
@@ -1211,6 +1450,11 @@ BEGIN
                        AND x.value->>'control_account_id' = m->>'control_account_id' LIMIT 1) c ON true;
   IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_manual) m WHERE m->>'status' = 'CUTOVER_MANUAL_MOVEMENT_UNCLASSIFIED') THEN
     v_blocking := v_blocking || 'CUTOVER_MANUAL_MOVEMENT_UNCLASSIFIED'::text;
+  END IF;
+  -- P2-3: a group with a row no writer reproduces blocks whatever its sum (two offsetting rows of net zero included)
+  -- and whatever account residual is offered; it is never left out of the reconciliation silently
+  IF EXISTS (SELECT 1 FROM jsonb_array_elements(v_manual) m WHERE m->>'status' = 'rows_not_replayable') THEN
+    v_blocking := v_blocking || 'CUTOVER_MANUAL_ROWS_NOT_REPLAYABLE'::text;
   END IF;
   FOR v_c IN SELECT x.value FROM jsonb_array_elements(v_cls) x WHERE x.value->>'kind' = 'manual_movement' LOOP
     IF NOT EXISTS (SELECT 1 FROM jsonb_array_elements(v_manual) m
@@ -1306,9 +1550,12 @@ BEGIN
   -- per account (t8-b, t8-z): the 214 items, then the 216 items
   WITH hrows AS MATERIALIZED (
     SELECT * FROM wardah_internal.inventory_gl_history_rows_216(p_org, v_has, v_cut.cutover_seq)
-  ), docs AS (
-    SELECT * FROM jsonb_to_recordset(v_docs) AS t(source text, doc_id uuid, svd_sum numeric, row_account uuid,
-                                                   posted_account uuid, posted numeric, status text)
+  ), dparts AS (
+    -- the explained documents per row account (P1-3: a document on several accounts)
+    SELECT d->>'source' AS source, (d->>'doc_id')::uuid AS doc_id, (d->>'posted_account')::uuid AS posted_account,
+           (pt->>'account_id')::uuid AS acc, (pt->>'svd_sum')::numeric AS s, (pt->>'share')::numeric AS share
+    FROM jsonb_array_elements(v_docs) d, jsonb_array_elements(d->'parts') pt
+    WHERE d->>'status' = 'historical_rounding'
   ), accts AS (
     SELECT u AS account_id FROM unnest(v_union) u
   ), bins AS (
@@ -1328,14 +1575,13 @@ BEGIN
       COALESCE((SELECT sum(l.debit - l.credit) FROM public.gl_entry_lines l JOIN public.gl_entries g ON g.id = l.entry_id
                 WHERE g.org_id = p_org AND g.status = 'posted' AND l.account_id = a.account_id
                   AND g.idempotency_key LIKE 'MATERIAL\_ISSUE:%'), 0) AS legacy,
-      COALESCE((SELECT sum(d.svd_sum - d.posted) FROM docs d
-                WHERE d.status = 'historical_rounding' AND d.row_account = a.account_id), 0) AS hist_docs,
-      COALESCE((SELECT sum(d.posted) FROM docs d
-                WHERE d.status = 'historical_rounding' AND d.row_account = a.account_id
-                  AND d.posted_account IS DISTINCT FROM d.row_account), 0)
-      - COALESCE((SELECT sum(d.posted) FROM docs d
-                  WHERE d.status = 'historical_rounding' AND d.posted_account = a.account_id
-                    AND d.posted_account IS DISTINCT FROM d.row_account), 0) AS doc_reclass,
+      COALESCE((SELECT sum(dp.s - dp.share) FROM dparts dp WHERE dp.acc = a.account_id), 0) AS hist_docs,
+      COALESCE((SELECT sum(dp.share) FROM dparts dp
+                WHERE dp.acc = a.account_id AND dp.posted_account IS DISTINCT FROM dp.acc), 0)
+      - COALESCE((SELECT sum(dp.share) FROM dparts dp
+                  WHERE dp.posted_account = a.account_id AND dp.posted_account IS DISTINCT FROM dp.acc), 0) AS doc_reclass,
+      COALESCE((SELECT sum((o->>'svd_sum')::numeric - (o->>'amount')::numeric) FROM jsonb_array_elements(v_openings) o
+                WHERE o->>'status' = 'attested' AND (o->>'control_account_id')::uuid = a.account_id), 0) AS opening_entries,
       COALESCE((SELECT sum((m->>'svd_sum')::numeric) FROM jsonb_array_elements(v_manual) m
                 WHERE (m->>'rows_ok')::boolean AND (m->>'control_account_id')::uuid = a.account_id), 0) AS manual,
       wardah_internal.inventory_gl_account_historical_214(p_org, a.account_id) AS historical,
@@ -1345,7 +1591,8 @@ BEGIN
     SELECT c.*, c.opening - c.bins_value AS bin_rounding, c.bins_value - c.svd_current AS bin_drift,
            c.svd_current - c.svd_in_force AS remap_transfer, c.issues - c.legacy AS unposted_issues,
            (c.opening - c.ledger) - ((c.opening - c.bins_value) + (c.bins_value - c.svd_current) + (c.svd_current - c.svd_in_force)
-                                     + (c.issues - c.legacy) + c.hist_docs + c.doc_reclass + c.manual) AS unexplained,
+                                     + (c.issues - c.legacy) + c.hist_docs + c.doc_reclass + c.manual
+                                     + c.opening_entries) AS unexplained,
            (SELECT x.value FROM jsonb_array_elements(v_cls) x
             WHERE COALESCE(x.value->>'kind', 'account_residual') = 'account_residual'
               AND x.value->>'control_account_id' = c.account_id::text LIMIT 1) AS cls
@@ -1357,7 +1604,8 @@ BEGIN
            'items', jsonb_build_object('bin_rounding', i.bin_rounding, 'bin_drift', i.bin_drift,
                                        'remap_transfer', i.remap_transfer, 'unposted_issues', i.unposted_issues,
                                        'legacy_completion_posted', i.legacy, 'historical_documents', i.hist_docs,
-                                       'document_reclass', i.doc_reclass, 'manual_movements', i.manual),
+                                       'document_reclass', i.doc_reclass, 'manual_movements', i.manual,
+                                       'opening_entries', i.opening_entries),
            'unexplained', i.unexplained, 'classification', i.cls,
            'historical', i.historical, 'has_opening', i.has_opening,
            'status', CASE WHEN v_mode = 'p2' AND NOT i.has_opening AND i.historical THEN 'CUTOVER_OPENING_MISSING'
@@ -1430,7 +1678,9 @@ BEGIN
   END IF;
 
   -- classifications (t8-b): exact halala amounts, never on a control or rounding account, one per account
-  FOR v_c IN SELECT x.value FROM jsonb_array_elements(v_cls || v_dcls) x LOOP
+  -- (the two attestation kinds are checked above, against their own evidence)
+  FOR v_c IN SELECT x.value FROM jsonb_array_elements(v_cls || v_dcls) x
+             WHERE jsonb_typeof(x.value) <> 'object' OR COALESCE(x.value->>'kind', '') NOT IN ('opening_entry', 'document_writer') LOOP
     IF jsonb_typeof(v_c) <> 'object' OR NULLIF(btrim(COALESCE(v_c->>'reason', '')), '') IS NULL
        OR NOT pg_input_is_valid(COALESCE(v_c->>'account_id', ''), 'uuid')
        OR NOT pg_input_is_valid(COALESCE(v_c->>'amount', ''), 'numeric')
@@ -1451,7 +1701,10 @@ BEGIN
     END IF;
   END LOOP;
   IF (SELECT count(*) <> count(DISTINCT COALESCE(x.value->>'kind', 'account_residual') || ':' || COALESCE(x.value->>'control_account_id', ''))
-      FROM jsonb_array_elements(v_cls) x)
+      FROM jsonb_array_elements(v_cls) x
+      WHERE jsonb_typeof(x.value) <> 'object' OR COALESCE(x.value->>'kind', '') NOT IN ('opening_entry', 'document_writer'))
+     OR (SELECT count(*) <> count(DISTINCT (x.value->>'source') || ':' || (x.value->>'doc_id'))
+         FROM jsonb_array_elements(v_attested) x)
      OR (SELECT count(*) <> count(DISTINCT x.value->>'bin_id') FROM jsonb_array_elements(v_dcls) x) THEN
     v_errors := v_errors || 'CUTOVER_CLASSIFICATION_INVALID'::text;
   END IF;
@@ -1484,18 +1737,22 @@ BEGIN
                               'control_account_id', x.value->>'control_account_id', 'reason', x.value->>'reason')
     FROM jsonb_array_elements(v_cls) x WHERE pg_input_is_valid(COALESCE(x.value->>'amount', ''), 'numeric')
                                          AND (x.value->>'amount')::numeric <> 0
+                                         -- attestations name evidence; they carry no line of their own
+                                         AND COALESCE(x.value->>'kind', '') NOT IN ('opening_entry', 'document_writer')
     UNION ALL
     SELECT jsonb_build_object('account_id', x.value->>'account_id', 'amount', -(x.value->>'amount')::numeric,
                               'role', 'drift_classification', 'bin_id', x.value->>'bin_id', 'reason', x.value->>'reason')
     FROM jsonb_array_elements(v_dcls) x WHERE pg_input_is_valid(COALESCE(x.value->>'amount', ''), 'numeric')
                                           AND (x.value->>'amount')::numeric <> 0
     UNION ALL
-    SELECT jsonb_build_object('account_id', d->>'posted_account', 'amount', -(d->>'posted')::numeric, 'role', 'document_reclass',
-                              'source', d->>'source', 'doc_id', d->>'doc_id')
-    FROM jsonb_array_elements(v_docs) d
-    WHERE d->>'status' = 'historical_rounding' AND (d->>'posted')::numeric <> 0
-      AND d->>'posted_account' IS DISTINCT FROM d->>'row_account'
-      AND NOT ((d->>'posted_account')::uuid = ANY (v_union))
+    SELECT jsonb_build_object('account_id', x.pa, 'amount', -x.moved, 'role', 'document_reclass',
+                              'source', x.source, 'doc_id', x.doc_id)
+    FROM (SELECT d->>'posted_account' AS pa, d->>'source' AS source, d->>'doc_id' AS doc_id,
+                 (SELECT COALESCE(sum((pt->>'share')::numeric), 0) FROM jsonb_array_elements(d->'parts') pt
+                  WHERE pt->>'account_id' IS DISTINCT FROM d->>'posted_account') AS moved
+          FROM jsonb_array_elements(v_docs) d
+          WHERE d->>'status' = 'historical_rounding' AND NOT ((d->>'posted_account')::uuid = ANY (v_union))) x
+    WHERE x.moved <> 0
   ) q;
   v_round := -(SELECT COALESCE(sum((l->>'amount')::numeric), 0) FROM jsonb_array_elements(v_lines) l);
   IF v_round <> 0 THEN
@@ -1527,6 +1784,11 @@ BEGIN
                               'sle_ids', d->'sle_ids', 'amount', (d->>'item')::numeric)
     FROM jsonb_array_elements(v_docs) d WHERE d->>'status' = 'historical_rounding' AND (d->>'item')::numeric <> 0
     UNION ALL
+    SELECT jsonb_build_object('kind', 'opening_entry_remainder', 'source_ref', 'opening_entry:' || (o->>'entry_id'),
+                              'sle_ids', o->'sle_ids', 'amount', (o->>'amount')::numeric - (o->>'svd_sum')::numeric)
+    FROM jsonb_array_elements(v_openings) o
+    WHERE o->>'status' = 'attested' AND (o->>'amount')::numeric <> (o->>'svd_sum')::numeric
+    UNION ALL
     SELECT jsonb_build_object('kind', 'manual_remainder', 'source_ref', 'manual:' || (m->>'control_account_id'),
                               'sle_ids', m->'sle_ids', 'amount', (m->>'amount')::numeric - (m->>'svd_sum')::numeric)
     FROM jsonb_array_elements(v_manual) m
@@ -1551,6 +1813,8 @@ BEGIN
     'accounts', v_accounts, 'bins_drift', v_bins, 'replay_order_conflicts', v_conflicts, 'wip', v_wip, 'wip_keys_unexplained', v_wip_keys,
     'accounts_missing_opening', v_missing,
     'historical_documents', v_docs, 'manual_movements', v_manual, 'issues', v_issues,
+    'opening_entries', v_openings, 'rows_not_replayed', v_unreplayed, 'history_after_cutover_date', v_late,
+    'journal', jsonb_build_object('journal_id', v_journal.id, 'code', v_journal.code, 'sequence_prefix', v_journal.sequence_prefix),
     'draft_control_entries', v_drafts,
     'planned_lines', v_lines, 'rounding', v_round, 'rounding_components', v_components,
     'rounding_components_sum', (SELECT COALESCE(sum((c->>'amount')::numeric), 0) FROM jsonb_array_elements(v_components) c));
@@ -1585,6 +1849,23 @@ BEGIN
 END
 $fn$;
 REVOKE ALL ON FUNCTION wardah_internal.inventory_gl_cutover_report_core_214(uuid, date) FROM PUBLIC, anon, authenticated, service_role;
+
+-- 8.1 The canonical form of a classification list for the request fingerprint (P2-2): elements sorted by their text,
+-- each one's sle_ids sorted. jsonb keeps object keys in one order already.
+CREATE FUNCTION wardah_internal.inventory_cutover_canon_216(p jsonb)
+RETURNS jsonb
+LANGUAGE sql
+IMMUTABLE
+SET search_path TO ''
+AS $fn$
+  SELECT COALESCE(jsonb_agg(q.e ORDER BY q.e::text), '[]'::jsonb)
+  FROM (SELECT CASE WHEN jsonb_typeof(x.value) = 'object' AND jsonb_typeof(x.value->'sle_ids') = 'array'
+                    THEN x.value || jsonb_build_object('sle_ids', (SELECT COALESCE(jsonb_agg(i.value ORDER BY i.value::text), '[]'::jsonb)
+                                                                    FROM jsonb_array_elements(x.value->'sle_ids') i))
+                    ELSE x.value END AS e
+        FROM jsonb_array_elements(CASE WHEN jsonb_typeof(p) = 'array' THEN p ELSE '[]'::jsonb END) x) q
+$fn$;
+REVOKE ALL ON FUNCTION wardah_internal.inventory_cutover_canon_216(jsonb) FROM PUBLIC, anon, authenticated, service_role;
 
 -- ---------------------------------------------------------------------------
 -- 9. The cutover writing body (design §4.1, §4.1أ, §4.4, §4.5). The only body; no grant to any role. It re-checks
@@ -1621,6 +1902,7 @@ DECLARE
   v_con text;
   v_n int;
   v_rebuilt jsonb;
+  v_hash text;
 BEGIN
   PERFORM public.wardah_assert_org_member(p_org);
   PERFORM wardah_internal.require_explicit_grant_214(p_org, 'accounting.inventory_cutover.execute');
@@ -1633,6 +1915,11 @@ BEGIN
   IF jsonb_typeof(v_cls) <> 'array' OR jsonb_typeof(v_dcls) <> 'array' THEN
     RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'CUTOVER_CLASSIFICATION_INVALID';
   END IF;
+  -- P2-2: the fingerprint of the financial request; arrays in a canonical order (elements and their sle_ids sorted), so
+  -- the same request in another order is the same request; any other date, amount, account, source or reason is not
+  v_hash := md5(jsonb_build_object('cutover_date', p_cutover_date,
+                                   'classifications', wardah_internal.inventory_cutover_canon_216(v_cls),
+                                   'drift_classifications', wardah_internal.inventory_cutover_canon_216(v_dcls))::text);
   -- one cutover per transaction: another organization's cutover in this transaction refuses before any lock
   IF EXISTS (SELECT 1 FROM wardah_internal.inventory_cutover_runs_216 r WHERE r.xact = v_x AND r.org_id <> p_org) THEN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'CUTOVER_ONE_PER_TRANSACTION';
@@ -1653,11 +1940,14 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'INVENTORY_GL_GATE_MISSING';
   END IF;
 
-  -- the key is recorded with success only: the same key replays the stored result; another key is refused
+  -- the key is recorded with success only: the same key with the same request replays the stored result (nothing
+  -- written); the same key with another request is a conflict (P2-2); another key is refused
   SELECT * INTO v_run FROM wardah_internal.inventory_cutover_runs_216 WHERE org_id = p_org;
   IF FOUND THEN
-    IF v_run.idempotency_key = v_key THEN
+    IF v_run.idempotency_key = v_key AND v_run.request_hash = v_hash THEN
       RETURN v_run.result || jsonb_build_object('idempotent_replay', true);
+    ELSIF v_run.idempotency_key = v_key THEN
+      RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'CUTOVER_IDEMPOTENCY_CONFLICT';
     END IF;
     RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'CUTOVER_ALREADY_EXECUTED';
   END IF;
@@ -1721,6 +2011,7 @@ BEGIN
     END LOOP;
     v_res := public.rpc_create_journal_entry(jsonb_build_object(
       'org_id', p_org, 'entry_date', p_cutover_date, 'idempotency_key', 'INVENTORY_CUTOVER:' || p_org::text,
+      'journal_id', v_state->'journal'->>'journal_id',
       'reference_type', 'INVENTORY_CUTOVER', 'reference_number', v_key,
       'description', 'Inventory GL cutover (P2, t10-b)',
       'lines', (SELECT jsonb_agg(jsonb_build_object('account_id', l->>'account_id',
@@ -1757,8 +2048,17 @@ BEGIN
     'cutover_seq', v_seq, 'entry_id', v_entry, 'rounding', v_round,
     'rounding_components', jsonb_array_length(v_state->'rounding_components'), 'lock_wait_ms', p_lock_wait_ms);
   INSERT INTO wardah_internal.inventory_cutover_runs_216(id, org_id, cutover_date, cutover_seq, entry_id, idempotency_key,
-                                                         lock_wait_ms, result, executed_by)
-  VALUES (v_run_id, p_org, p_cutover_date, v_seq, v_entry, v_key, p_lock_wait_ms, v_result, auth.uid());
+                                                         request_hash, lock_wait_ms, result, executed_by)
+  VALUES (v_run_id, p_org, p_cutover_date, v_seq, v_entry, v_key, v_hash, p_lock_wait_ms, v_result, auth.uid());
+  INSERT INTO wardah_internal.inventory_cutover_attestations_216(org_id, cutover_id, kind, control_account_id, entry_id, amount,
+                                                                 sle_ids, reason, approved_by)
+  SELECT p_org, v_run_id, 'opening_entry', (o->>'control_account_id')::uuid, (o->>'entry_id')::uuid, (o->>'amount')::numeric,
+         ARRAY(SELECT i::uuid FROM jsonb_array_elements_text(o->'sle_ids') i ORDER BY 1), o->>'reason', auth.uid()
+  FROM jsonb_array_elements(v_state->'opening_entries') o WHERE o->>'status' = 'attested';
+  INSERT INTO wardah_internal.inventory_cutover_attestations_216(org_id, cutover_id, kind, source, doc_id, writer, evidence,
+                                                                 reason, approved_by)
+  SELECT p_org, v_run_id, 'document_writer', x->>'source', (x->>'doc_id')::uuid, x->>'writer', x->>'evidence', x->>'reason', auth.uid()
+  FROM jsonb_array_elements(v_cls) x WHERE x->>'kind' = 'document_writer';
   INSERT INTO wardah_internal.inventory_cutover_manual_classifications_216(org_id, cutover_id, control_account_id, account_id,
                                                                            amount, sle_ids, reason, approved_by)
   SELECT p_org, v_run_id, (x->>'control_account_id')::uuid, (x->>'account_id')::uuid, (x->>'amount')::numeric,
