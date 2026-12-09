@@ -11433,6 +11433,10 @@ export type Database = {
       }
       rpc_get_mfg_cost_policy: { Args: { p_org_id: string }; Returns: Json }
       rpc_get_mfg_cost_policy_205: { Args: { p_org_id: string }; Returns: Json }
+      rpc_get_mfg_fg_receipt_rules_215: {
+        Args: { p_draft_id: string; p_org_id: string }
+        Returns: Json
+      }
       rpc_get_mo_completion_215: {
         Args: { p_mo_id: string; p_org_id: string }
         Returns: Json
