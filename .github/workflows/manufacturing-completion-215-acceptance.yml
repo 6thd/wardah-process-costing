@@ -120,6 +120,25 @@ jobs:
           dropdb red_397
           psql -v ON_ERROR_STOP=1 -q -d postgres -c 'DROP ROLE wardah_mfg_completion_215'
 
+      - name: RED on 4097223 (owner review 6 cases on the reviewed body), then the database and role are dropped
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 40972230add1b10e4038924ef03813a15fdc8066
+          git show 40972230add1b10e4038924ef03813a15fdc8066:sql/migrations/215_manufacturing_completion.sql > /tmp/215_4097223.sql
+          createdb -T wardah_214 red_409
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_409 -f /tmp/215_4097223.sql
+          if ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d red_409 -f acceptance_215_review6.sql ) > /tmp/red409.out 2>&1; then
+            echo "review 6 cases unexpectedly passed on 4097223"; exit 1
+          fi
+          grep '^R6_RED' /tmp/red409.out
+          grep -q 'MC215_REVIEW6_FAILED (5 of 8 cases)' /tmp/red409.out
+          for c in 'V1 approver reads' 'V2 read before the rules' 'V3 who may read' 'P1 replay with the original key' 'P4 replay after approval'; do
+            grep -q "^R6_RED $c" /tmp/red409.out || { echo "missing RED: $c"; exit 1; }
+          done
+          dropdb red_409
+          psql -v ON_ERROR_STOP=1 -q -d postgres -c 'DROP ROLE wardah_mfg_completion_215'
+
       - name: Apply 215 in one runner-owned transaction; re-apply is refused
         shell: bash
         run: |
@@ -139,12 +158,12 @@ jobs:
           psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_215 -c 'SET search_path TO pg_catalog' \
             -f scripts/ci/fresh-db/acceptance_215_fingerprints.sql > /tmp/fp_got.txt
           diff -u scripts/ci/fresh-db/acceptance_215_fingerprints.expected /tmp/fp_got.txt
-          # exactly two pre-215 bodies change: the WIP section of the p2 reconciliation, and the legacy stage_costs
-          # upsert core retired by a named refusal (review 5)
+          # exactly three pre-215 bodies change: the WIP section of the p2 reconciliation, the legacy stage_costs
+          # upsert core retired by a named refusal (review 5), and the replay comparison of the 205 draft creation (review 6)
           psql -X -At -q -v ON_ERROR_STOP=1 -d wardah_214 -c 'SET search_path TO pg_catalog' \
             -f scripts/ci/fresh-db/acceptance_215_fingerprints.sql > /tmp/fp_214.txt
           test "$(diff /tmp/fp_214.txt /tmp/fp_got.txt | grep '^<' | cut -d' ' -f2 | sort | tr '\n' ' ')" = \
-            'public.upsert_stage_cost_core(uuid,uuid,integer,uuid,numeric,numeric,text,numeric,numeric,numeric,text,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric) wardah_internal.inventory_gl_recon_p2_214(uuid,date) '
+            'public.rpc_create_mfg_cost_policy_draft_205(uuid,jsonb,integer,uuid) public.upsert_stage_cost_core(uuid,uuid,integer,uuid,numeric,numeric,text,numeric,numeric,numeric,text,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric,numeric) wardah_internal.inventory_gl_recon_p2_214(uuid,date) '
 
       - name: Run Migration 215 acceptance (GREEN) — W1–W7, N1–N5, A, R, M, D, readiness
         shell: bash
@@ -169,6 +188,14 @@ jobs:
           createdb -T wardah_215 acc_215_r5
           ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d acc_215_r5 -f acceptance_215_review5.sql ) 2>&1 | tee /tmp/acc215r5.out
           grep -q 'MC215 REVIEW5: ALL PASS (18 cases' /tmp/acc215r5.out
+
+      - name: Owner review 6 (approver reads the FG receipt rules; draft creation replay after the rules) GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_215 acc_215_r6
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d acc_215_r6 -f acceptance_215_review6.sql ) 2>&1 | tee /tmp/acc215r6.out
+          grep -q 'MC215 REVIEW6: ALL PASS (8 cases' /tmp/acc215r6.out
 
       - name: Real sessions and real COMMIT — K1–K4r, C1–C4
         shell: bash

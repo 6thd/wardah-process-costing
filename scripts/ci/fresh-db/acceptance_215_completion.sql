@@ -47,8 +47,8 @@ BEGIN
                        AND NOT has_function_privilege('service_role', v_fn, 'EXECUTE')
                        AND (SELECT prosecdef FROM pg_proc WHERE oid = v_fn), 'ACL ' || v_fn::text);
   END LOOP;
-  PERFORM pg_temp.eq('eight public RPCs', (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
-                                            WHERE n.nspname = 'public' AND p.proname ~ '^rpc_.*_215$'), 8::bigint);
+  PERFORM pg_temp.eq('nine public RPCs (review 6: the rules read)', (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                                            WHERE n.nspname = 'public' AND p.proname ~ '^rpc_.*_215$'), 9::bigint);
   PERFORM pg_temp.eq('internal functions closed', (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
     WHERE n.nspname = 'wardah_internal' AND p.proname ~ '_215$'
       AND (has_function_privilege('authenticated', p.oid, 'EXECUTE') OR has_function_privilege('anon', p.oid, 'EXECUTE')

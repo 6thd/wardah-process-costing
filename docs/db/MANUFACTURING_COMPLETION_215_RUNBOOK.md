@@ -20,6 +20,9 @@
 - **`stage_costs`:** صف تزايدي لكل حساب مرحّل (ك8)؛ الكتابة المباشرة مغلقة للعملاء، والصف المرحّل غير قابل للتعديل أو الحذف أو TRUNCATE.
 - **سياسة استلام التام (ك5):** قواعد على مسودة سياسة 205 (`rpc_set_mfg_fg_receipt_rules_215`) تنسخ إلى الإصدار عند اعتماده، وتثبيت لكل أمر
   عند حدث 204، وتثبيت لاحق صريح للأوامر الأقدم (`rpc_pin_mo_fg_receipt_policy_215`). `immediate_provisional` مرفوض حتى 217.
+- **قراءة المعتمِد للقواعد (المراجعة 6):** `rpc_get_mfg_fg_receipt_rules_215(org, draft)` لقرّاء سياسة التكلفة ومعتمديها (حارس
+  `rpc_get_mfg_cost_policy_205` نفسه): المراجعة، وبصمة الاعتماد (`payload_hash`)، والقواعد كما أُرفقت، و`rules_in_fingerprint`، ثم بعد الاعتماد
+  الإصدار وقواعده المنسوخة. كلها من الصف نفسه في لقطة واحدة.
 - **مخزن التام (ك7):** `rpc_set_mo_fg_warehouse_215`؛ مقفل بعد أول استلام.
 - **الجاهزية والقراءة:** `rpc_mfg_completion_readiness_215` و`rpc_get_mo_completion_215` (قراءة فقط، بلا إصلاح).
 - **المطابقة:** قسم WIP في `inventory_gl_recon_p2_214` صار: مادة السجلات حتى D + صفوف دفتر المراحل حتى D (تعديل مرتكز، بقية الجسم حرفي).
@@ -34,7 +37,7 @@
 | جداول (`wardah_internal`) | `mfg_wip_account_pin_215`، `mfg_idempotency_keys_215`، `mfg_stage_cost_postings_215`، `mfg_fg_receipts_215`، `mfg_fg_receipt_sources_215`، `mfg_fg_receipt_rules_215`، `mfg_fg_receipt_draft_rules_215`، `mo_fg_receipt_pins_215`، `mfg_completions_215`، `mfg_wip_stage_ledger_215`، `mfg_completion_txn_markers_215`، `mfg_legacy_done_orders_215` — كلها append-only (`ENABLE ALWAYS`) عدا الماركرات |
 | أعمدة إضافية | `manufacturing_orders.fg_warehouse_id`؛ `stage_costs.(stage_id, period_start, calc_id, posting_id, incremental_cost, abnormal_cost, period_variance_cost, ending_wip_cost, transferred_out_cost)` |
 | فهارس | `stage_costs_calc_215` (فريد على `calc_id`)، `stage_costs_legacy_stage_215` (القيد التاريخي جزئيًا على `calc_id IS NULL`)، `stock_ledger_entries_fg_receipt_215` (حركة واحدة لكل مستند) |
-| RPCs لـ`authenticated` فقط | الثمانية في §1 |
+| RPCs لـ`authenticated` فقط | التسعة في §1 (التاسعة `rpc_get_mfg_fg_receipt_rules_215`، المراجعة 6) |
 | مفاتيح | `manufacturing.costing.post` (منح صريح فقط، خارج توسيع القوالب)، `manufacturing.orders.complete` |
 | دور | `wardah_mfg_completion_215` (NOLOGIN) يملك دالة تسوية آثار 213 وحدها |
 | عقد 214 | CHECK سجل `inventory_gl_system_entries_214.source` موسّع بـ`mfg_stage_posting` و`mfg_fg_receipt` (بتعريف القيد الحرفي) |
@@ -67,6 +70,18 @@
     يُغلق (لا إدراج ولا تعديل ولا حذف ولا TRUNCATE). أمر مثبت على إصدار بلا قواعد ليس تاريخيًا يُرفض عند حدث التثبيت وفي التثبيت اللاحق
     (`MFG_FG_POLICY_VERSION_WITHOUT_RULES`)؛ والتثبيت اللاحق بخيار صريح للإصدارات التاريخية وحدها. مسار 204 المباشر
     (`rpc_create_mfg_cost_policy_version`) يُرفض بالقاعدة نفسها لأنه لا يحمل قواعد.
+13. **المراجعة 6 — قراءة المعتمِد:** 205 لا تعرض القواعد ولا البصمة (جداولها في `wardah_internal`)، فكان المعتمِد يعتمد مراجعةً لا يرى قواعدها.
+    الـRPC الجديدة تعيد المراجعة والبصمة والقواعد معًا؛ والمعتمِد يمرّر المراجعة نفسها إلى `rpc_approve_mfg_cost_policy_draft_205`، فأي قواعد تُرفق
+    بعد قراءته ترفع المراجعة وتُرفض موافقته (`COST_POLICY_DRAFT_REVISION_CONFLICT`). بعد الاعتماد تعيد قواعد الإصدار من
+    `mfg_fg_receipt_rules_215` لتُطابق بما قُرئ.
+14. **المراجعة 6 — عقد إعادة إنشاء المسودة:** إرفاق القواعد يغيّر `payload_hash`، و205 كانت تقارن الطلب بـ`payload_hash` فترفض إعادة الطلب الأصلي
+    بعد القواعد (`COST_POLICY_IDEMPOTENCY_CONFLICT`). العقد الآن (`CREATE OR REPLACE` على `rpc_create_mfg_cost_policy_draft_205` ببصمة
+    `1a800462…` في preflight، والتغيير في المقارنة وحدها):
+    - **إعادة** = المفتاح نفسه + المنشئ نفسه + مسودة إصدار + محتوى الطلب (payload، رقم آخر إصدار متوقع) = محتوى المسودة نفسه، يُقارن بـ
+      `md5([payload, expected])` المحسوب من المسودة لا بـ`payload_hash`. تعيد المسودة نفسها بحالتها ومراجعتها الحاليتين (`replayed: true`،
+      و`fg_receipt_rules_attached`)، بلا مسودة جديدة ولا سطر تدقيق، والقواعد والبصمة كما هي. تسري قبل الاعتماد وبعده.
+    - **تعارض** (`COST_POLICY_IDEMPOTENCY_CONFLICT`) = محتوى مختلف، أو منشئ آخر، أو محتوى أصلي بعد تعديل 205 غيّر payload (عقد 205 كما هو).
+    - القواعد ليست جزءًا من طلب الإنشاء، فلا تجعل الإعادة تعارضًا، والإعادة لا تغيّرها. بلا قواعد المقارنة مطابقة لـ205 حرفيًا.
 5. **الفحص المؤجل للإكمال** يُصفّ فقط لصف يصبح `done` (`WHEN (normalize_mo_status(NEW.status) IS NOT DISTINCT FROM 'done')`)؛ القاعدة
    نفسها (الدالة تعيد قراءة الصف عند COMMIT) بلا حدث مؤجل لكل تحديث أمر عادي (كان يمنع `ALTER TABLE` لاحقًا في المعاملة نفسها).
 6. **كاتب SLE الاستلام يأخذ بوابة 214 بنفسه** (قابلة لإعادة الدخول)، فيعدّه تقرير القطع 214 كاتبًا محوّلًا؛ ويثبت ذلك postflight
@@ -81,8 +96,10 @@
 
 `scripts/ci/fresh-db/acceptance_215_fingerprints.sql` → `acceptance_215_fingerprints.expected` (148 سطرًا): كل دالة `_215` (38)، وكل دوال
 209 و213 و214، والناشر المسجّل المشترك، و`rpc_subledger_gl_reconciliation` (`5427c7dd…`)، و`rpc_create_journal_entry`، والإكمال القديم،
-و`upsert_stage_cost_core` (151 سطرًا بعد المراجعة 5: +3 دوال `_215`). الـworkflow يثبت أن جسمين فقط من قبل 215 تغيّرا:
-`wardah_internal.inventory_gl_recon_p2_214(uuid,date)` و`public.upsert_stage_cost_core(...)` (من `c3db48c8…` إلى الرفض المسمّى).
+و`upsert_stage_cost_core` (151 سطرًا بعد المراجعة 5: +3 دوال `_215`؛ 153 بعد المراجعة 6: +`rpc_get_mfg_fg_receipt_rules_215` و
+`rpc_create_mfg_cost_policy_draft_205`). الـworkflow يثبت أن ثلاثة أجسام فقط من قبل 215 تغيّرت:
+`wardah_internal.inventory_gl_recon_p2_214(uuid,date)` و`public.upsert_stage_cost_core(...)` (من `c3db48c8…` إلى الرفض المسمّى) و
+`public.rpc_create_mfg_cost_policy_draft_205(...)` (من `1a800462…`، مقارنة الإعادة، المراجعة 6).
 
 ## 5) الجاهزية (`rpc_mfg_completion_readiness_215`)
 
@@ -94,10 +111,11 @@
 
 | الملف | المحتوى | النتيجة المحلية |
 |---|---|---|
-| `acceptance_215_completion.sql` | كتالوج وامتيازات؛ W1–W7 (13,500 = 11,800 + 1,400 + 300، لا عدّ مزدوج)؛ N1–N5؛ A1–A7؛ R؛ M؛ D؛ C (`on_completion`)؛ مسارات done؛ الجاهزية | 305 فحوص |
+| `acceptance_215_completion.sql` | كتالوج وامتيازات؛ W1–W7 (13,500 = 11,800 + 1,400 + 300، لا عدّ مزدوج)؛ N1–N5؛ A1–A7؛ R؛ M؛ D؛ C (`on_completion`)؛ مسارات done؛ الجاهزية | 306 فحوص |
 | `acceptance_215_fg_receipt_match.sql` | SQL-T1..T5، U1..U3، U2b على السياستين بحقن الأعطال داخل probe يُتراجع دائمًا، مع مقارنة البصمة والأجسام والفهرس؛ RED للجسمين المرفوضين (79/21 يمر و81 وحدة في bin) | 209 فحوص |
 | `acceptance_215_sessions.sh` | جلسات حقيقية: K1/K1s ترحيل الحساب نفسه، K2/K2s إكمال/إكمال، K3/K3r ترحيل/إكمال بالترتيبين؛ K4/K4r اعتماد عمالة ديسمبر/إكمال بالترتيبين (K4: الإكمال ينتظر ثم `MFG_COMPLETE_UNCOSTED_ENTRY`؛ K4r: العمالة تنتظر ثم تُرفض أو تُسجل أثرًا متأخرًا مفتوحًا، لا تضيع)؛ COMMIT فعلي: C1 done بلا إكمال، C2 (U2b) `INVENTORY_GL_POSTING_MISSING`، C3 TRUNCATE، C4 مطابقة متوازنة | OK |
 | `acceptance_215_review5.sql` | المراجعة 5: D1–D4 (P1-1)، L0–L5 (P1-2، منها عمالة ديسمبر 500.00)، E1–E4 (P2)، S1–S4 (upsert القديمة)؛ كل حالة في معاملة فرعية يُتراجع عنها | 18 حالة؛ على 397befc يفشل 13 منها (خطوة CI «RED on 397befc») |
+| `acceptance_215_review6.sql` | المراجعة 6: V1 قراءة المعتمِد لقواعد الشركة والفئة والصنف بالمراجعة والبصمة ثم الاعتماد ومطابقة قواعد الإصدار، V2 قراءة قبل القواعد ثم رفض اعتمادها، V3 من يقرأ (عضو عادي مرفوض، حامل مفتاح الاعتماد وحده يقرأ، مسؤول مؤسسة أخرى لا يجد المسودة)؛ P1–P5 عقد الإعادة | 8 حالات؛ على 4097223 يفشل 5 منها (V1–V3، P1، P4؛ خطوة CI «RED on 4097223») |
 | `acceptance_215_parity.py` | أرقام الحاسبة = الأرقام المثبتة في القبول (10 أرقام حتى الهللة) | OK |
 | `acceptance_215_regression_exceptions.sh` | §7 | OK محليًا عدا فرق ترتيب نصي في 209 (collation `C.UTF-8` محليًا) |
 
@@ -121,6 +139,9 @@ PG16) و195 (`auth_org_id`) على 214 و215 معًا — فرق بيئة لا �
 تزامن 211 و214 وجلسات 214. تجري دون تغيير على نسخة أعيد فيها سطر الرفض الوحيد في دالتي trigger الإصدار وحدث التثبيت إلى سلوك 397befc
 (`p2_patch`: استبدال جسم لا تعطيل trigger، لأن حزمة 213 تعيد تفعيل كل triggers المستخدم على الجدولين). وتُطبّق الرقعة كذلك على نسخة
 استثناءات 214 أعلاه.
+
+**قرار المالك (2026-12-09):** الاستثناء مقبول مؤقتًا على قواعد الاختبار المعزولة فقط. **متابعة مسجلة:** إزالته بتحديث fixtures تلك الحزم
+لترفق قاعدة الشركة بكل مسودة إصدار (`rpc_set_mfg_fg_receipt_rules_215`) قبل الاعتماد، ثم حذف `p2_patch` من السكربت — Issue #354.
 
 ## 8) قبل أي تطبيق (غير مفوّض)
 

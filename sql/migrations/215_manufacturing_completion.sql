@@ -68,7 +68,9 @@ BEGIN
     ('wardah_internal.inventory_gl_control_account_guard_214()', '6d0db63518019e81b897a393c7f8bc19', 'CONTROL_GUARD'),
     ('wardah_internal.inventory_gl_is_control_account_214(uuid,uuid)', 'b6034bb006c001d18f94a585f0770c0f', 'IS_CONTROL'),
     ('public.rpc_create_journal_entry(jsonb)', 'e7b43a41768475b457580a216cd18ea7', 'CREATE_JOURNAL_ENTRY'),
-    ('public.normalize_mo_status(text)', '3b1837fcdcdeffaf20068fec79353ffa', 'NORMALIZE_MO_STATUS')
+    ('public.normalize_mo_status(text)', '3b1837fcdcdeffaf20068fec79353ffa', 'NORMALIZE_MO_STATUS'),
+    -- owner review 6: the 205 draft creation whose replay comparison 215 replaces
+    ('public.rpc_create_mfg_cost_policy_draft_205(uuid,jsonb,integer,uuid)', '1a800462b768e47eaa24bb785ea891e2', 'CREATE_COST_POLICY_DRAFT')
   ) p(sig, md5, tag) LOOP
     IF (SELECT md5(prosrc) FROM pg_proc WHERE oid = to_regprocedure(v_pin.sig)) IS DISTINCT FROM v_pin.md5 THEN
       RAISE EXCEPTION 'M215_FROZEN_%_DRIFT', v_pin.tag;
@@ -1971,6 +1973,127 @@ CREATE TRIGGER zz_mfg_cost_policy_drafts_fg_hash_215
   FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_fg_draft_hash_keep_215();
 ALTER TABLE wardah_internal.mfg_cost_policy_drafts_205 ENABLE ALWAYS TRIGGER zz_mfg_cost_policy_drafts_fg_hash_215;
 
+-- Owner review 6 (1): what the approver approves, readable through one authorized RPC. Returns the draft's revision,
+-- its approval fingerprint (the 205 payload_hash, which covers the rules: review 5, P1-1) and the rules exactly as
+-- attached, read from the same row in one snapshot; once approved, the version and the rules copied into it. The 205
+-- approval takes the revision read here (p_expected_revision): rules attached after this read change the revision, so
+-- that approval is refused (COST_POLICY_DRAFT_REVISION_CONFLICT). Readers: the same as rpc_get_mfg_cost_policy_205
+-- (cost policy readers and approvers).
+CREATE FUNCTION public.rpc_get_mfg_fg_receipt_rules_215(p_org_id uuid, p_draft_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = public, pg_temp
+AS $fn$
+DECLARE
+  v_d wardah_internal.mfg_cost_policy_drafts_205;
+  v_rules jsonb;
+  v_version wardah_internal.mfg_cost_policy_versions;
+BEGIN
+  PERFORM public.wardah_assert_org_member(p_org_id);
+  IF NOT (wardah_internal.mfg_cost_policy_can_read_204(p_org_id)
+          OR COALESCE(public.has_permission(auth.uid(), p_org_id, 'manufacturing.cost_policy.approve'), false)) THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'MANUFACTURING_SETTINGS_READ_DENIED';
+  END IF;
+  SELECT * INTO v_d FROM wardah_internal.mfg_cost_policy_drafts_205 d WHERE d.id = p_draft_id AND d.org_id = p_org_id;
+  IF NOT FOUND OR v_d.kind <> 'version' THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0002', MESSAGE = 'MFG_COST_POLICY_DRAFT_NOT_FOUND';
+  END IF;
+  SELECT r.rules INTO v_rules FROM wardah_internal.mfg_fg_receipt_draft_rules_215 r WHERE r.draft_id = v_d.id;
+  IF v_d.result_version_id IS NOT NULL THEN
+    SELECT * INTO v_version FROM wardah_internal.mfg_cost_policy_versions v WHERE v.id = v_d.result_version_id;
+  END IF;
+  RETURN jsonb_build_object(
+    'draft_id', v_d.id,
+    'status', v_d.status,
+    'revision', v_d.revision,
+    'approval_fingerprint', v_d.payload_hash,
+    'rules', v_rules,
+    -- true when the fingerprint is the one of this payload with these rules: the rules shown are the rules approved
+    'rules_in_fingerprint', v_rules IS NOT NULL
+      AND v_d.payload_hash = wardah_internal.mfg_fg_draft_hash_215(v_d.payload, v_d.expected_latest_version_no, v_rules),
+    'policy_version_id', v_version.id,
+    'version_no', v_version.version_no,
+    'version_rules', CASE WHEN v_version.id IS NULL THEN NULL ELSE COALESCE((
+      SELECT jsonb_agg(jsonb_build_object('level', x.level, 'ref_id', x.ref_id, 'option', x.option)
+                       ORDER BY CASE x.level WHEN 'company' THEN 0 WHEN 'item_category' THEN 1 ELSE 2 END, x.ref_id)
+      FROM wardah_internal.mfg_fg_receipt_rules_215 x WHERE x.policy_version_id = v_version.id), '[]'::jsonb) END);
+END
+$fn$;
+
+-- Owner review 6 (2): the replay contract of the 205 draft creation once rules are attached. A replay is the same
+-- request: same key, same author, a version draft, and the same create content (payload and expected latest version)
+-- as the draft's own. It is compared with the draft's payload, not with payload_hash, because attaching rules changes
+-- payload_hash (review 5, P1-1) but not what the create request carried. A replay returns the existing draft with
+-- its current revision and state, creates nothing and writes no audit row; the attached rules stay as they are. A
+-- request whose content differs from the draft's payload (also after a 205 edit) stays COST_POLICY_IDEMPOTENCY_CONFLICT.
+-- Without rules the comparison is the 205 one (payload_hash = md5([payload, expected])). The rest of the body is 205's.
+CREATE OR REPLACE FUNCTION public.rpc_create_mfg_cost_policy_draft_205(
+  p_org_id uuid, p_draft jsonb, p_expected_latest_version_no integer, p_idempotency_key uuid
+) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp
+AS $fn$
+DECLARE
+  v_hash text;
+  v_existing wardah_internal.mfg_cost_policy_drafts_205%ROWTYPE;
+  v_latest_no integer;
+  v_id uuid;
+BEGIN
+  PERFORM public.wardah_assert_org_member(p_org_id);
+  IF NOT wardah_internal.manufacturing_settings_can_update_201(p_org_id) THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'MANUFACTURING_SETTINGS_UPDATE_DENIED';
+  END IF;
+  IF p_idempotency_key IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'COST_POLICY_IDEMPOTENCY_KEY_REQUIRED';
+  END IF;
+  IF jsonb_typeof(p_draft) IS DISTINCT FROM 'object' THEN
+    RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'COST_POLICY_INVALID';
+  END IF;
+  v_hash := md5(jsonb_build_array(p_draft, p_expected_latest_version_no)::text);
+  SELECT * INTO v_existing FROM wardah_internal.mfg_cost_policy_drafts_205
+  WHERE org_id = p_org_id AND idempotency_key = p_idempotency_key;
+  IF FOUND THEN
+    IF md5(jsonb_build_array(v_existing.payload, v_existing.expected_latest_version_no)::text) <> v_hash
+       OR v_existing.kind <> 'version' OR v_existing.created_by <> auth.uid() THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'COST_POLICY_IDEMPOTENCY_CONFLICT';
+    END IF;
+    RETURN jsonb_build_object('draft_id', v_existing.id, 'status', v_existing.status, 'revision', v_existing.revision, 'replayed', true,
+      'fg_receipt_rules_attached', EXISTS (SELECT 1 FROM wardah_internal.mfg_fg_receipt_draft_rules_215 r WHERE r.draft_id = v_existing.id));
+  END IF;
+  SELECT COALESCE(max(version_no), 0) INTO v_latest_no
+  FROM wardah_internal.mfg_cost_policy_versions WHERE org_id = p_org_id;
+  IF p_expected_latest_version_no IS NULL OR p_expected_latest_version_no <> v_latest_no THEN
+    RAISE EXCEPTION 'COST_POLICY_VERSION_CONFLICT: latest=%', v_latest_no;
+  END IF;
+  PERFORM wardah_internal.mfg_cost_policy_draft_v_205(p_org_id, p_draft);
+  INSERT INTO wardah_internal.mfg_cost_policy_drafts_205
+    (org_id, kind, payload, payload_hash, expected_latest_version_no, idempotency_key, created_by)
+  VALUES (p_org_id, 'version', p_draft, v_hash, p_expected_latest_version_no, p_idempotency_key, auth.uid())
+  ON CONFLICT (org_id, idempotency_key) DO NOTHING
+  RETURNING id INTO v_id;
+  IF v_id IS NULL THEN
+    -- A concurrent call with the same key committed first (the insert waited for it): a replay if it
+    -- is the same request, a conflict otherwise.
+    SELECT * INTO v_existing FROM wardah_internal.mfg_cost_policy_drafts_205
+    WHERE org_id = p_org_id AND idempotency_key = p_idempotency_key;
+    IF NOT FOUND OR md5(jsonb_build_array(v_existing.payload, v_existing.expected_latest_version_no)::text) <> v_hash
+       OR v_existing.kind <> 'version' OR v_existing.created_by <> auth.uid() THEN
+      RAISE EXCEPTION USING ERRCODE = '22023', MESSAGE = 'COST_POLICY_IDEMPOTENCY_CONFLICT';
+    END IF;
+    RETURN jsonb_build_object('draft_id', v_existing.id, 'status', v_existing.status, 'revision', v_existing.revision, 'replayed', true,
+      'fg_receipt_rules_attached', EXISTS (SELECT 1 FROM wardah_internal.mfg_fg_receipt_draft_rules_215 r WHERE r.draft_id = v_existing.id));
+  END IF;
+  INSERT INTO public.audit_logs(org_id, user_id, action, entity_type, entity_id, old_data, new_data, metadata)
+  VALUES (p_org_id, auth.uid(), 'manufacturing.cost_policy.draft_create', 'mfg_cost_policy_draft', v_id::text,
+          NULL, p_draft, jsonb_build_object('source', 'rpc_create_mfg_cost_policy_draft_205', 'migration', 205,
+                                            'idempotency_key', p_idempotency_key));
+  RETURN jsonb_build_object('draft_id', v_id, 'status', 'draft', 'revision', 1, 'replayed', false);
+END
+$fn$;
+REVOKE ALL ON FUNCTION public.rpc_create_mfg_cost_policy_draft_205(uuid, jsonb, integer, uuid)
+  FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.rpc_create_mfg_cost_policy_draft_205(uuid, jsonb, integer, uuid) TO authenticated;
+
 -- The 205 approval inserts the version with idempotency_key = the draft id. Rules attached to that draft become the
 -- version's rules in the same transaction; a refusal rolls the approval back.
 CREATE FUNCTION wardah_internal.mfg_fg_rules_on_version_215()
@@ -2472,6 +2595,8 @@ REVOKE ALL ON FUNCTION public.rpc_post_stage_cost_215(uuid,uuid,text,numeric) FR
 GRANT EXECUTE ON FUNCTION public.rpc_post_stage_cost_215(uuid,uuid,text,numeric) TO authenticated;
 REVOKE ALL ON FUNCTION public.rpc_set_mfg_fg_receipt_rules_215(uuid,uuid,jsonb) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.rpc_set_mfg_fg_receipt_rules_215(uuid,uuid,jsonb) TO authenticated;
+REVOKE ALL ON FUNCTION public.rpc_get_mfg_fg_receipt_rules_215(uuid,uuid) FROM PUBLIC, anon, authenticated, service_role;
+GRANT EXECUTE ON FUNCTION public.rpc_get_mfg_fg_receipt_rules_215(uuid,uuid) TO authenticated;
 REVOKE ALL ON FUNCTION public.rpc_set_mo_fg_warehouse_215(uuid,uuid,uuid,text) FROM PUBLIC, anon, authenticated, service_role;
 GRANT EXECUTE ON FUNCTION public.rpc_set_mo_fg_warehouse_215(uuid,uuid,uuid,text) TO authenticated;
 
