@@ -123,9 +123,22 @@ PASS Q6 SLE ids S1,S2 changed to S1,S9, same amount: CUTOVER_ROUNDING_COMPONENTS
 PASS Q7 kind manual_remainder changed to historical_document, same amount: the sum still equals the line (0)
 PASS Q7 kind manual_remainder changed to historical_document, same amount: CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
 PASS Q8 an empty list is accepted only when nothing is expected: a cutover with no rounding at all
-PASS Q9 positive control: the rows exactly as rebuilt are accepted (P1, P3)
+PASS Q9 positive control: the rows exactly as rebuilt are accepted (P1, P3, two cutovers in one table)
+== L link of every component to its organization, cutover and entry (owner review 5)
+PASS L1 P1 (no cutover entry): one component linked to another entry JE-OTHER: the rows still equal the rebuilt components and the sum the line
+PASS L1 P1 (no cutover entry): one component linked to another entry JE-OTHER: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L2 P2 (cutover entry JE-CUT-1): entry_id removed (NULL) from one component: the rows still equal the rebuilt components and the sum the line
+PASS L2 P2 (cutover entry JE-CUT-1): entry_id removed (NULL) from one component: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L3 P3 (cutover entry JE-CUT-1): entry_id of one component replaced by JE-OTHER: the rows still equal the rebuilt components and the sum the line
+PASS L3 P3 (cutover entry JE-CUT-1): entry_id of one component replaced by JE-OTHER: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L4 IS NOT DISTINCT FROM: P1 without an entry keeps entry_id NULL on both rows and is accepted
+RED  L4 a plain = would refuse the correct NULL = NULL (NULL = NULL is not true): today=False design=True
+PASS L5 isolation: ORG-B's committed cutover (7 rows) does not enter ORG-A's checks; ORG-A's P1 is accepted with its own 2 rows, and ORG-B's rows are unchanged
+PASS L6 isolation: ORG-A's components written under ORG-B: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L7 isolation: a copy of each ORG-A component also written into ORG-B's cutover (ORG-A's own rows complete): CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L8 a component written under another cutover id: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
 PASS P6 300 random cutovers (receipts and classified manual moves, positive and negative): every component at 4dp, sum = the 2dp rounding line, rows = rebuilt; two amounts swapped between sources (same sum) refused: cutovers without an entry 62
 RED  P6 components stored at 2dp (numeric(18,2)) no longer add up to the line (cutovers of 300): today=broken in 147 design=broken in 0
 == R random documents: recon and rounding identity after every document
 PASS R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity: largest rounding balance 0.06
-ALL PASS (118 checks)
+ALL PASS (130 checks)

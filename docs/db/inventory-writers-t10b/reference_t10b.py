@@ -30,6 +30,9 @@ Owner review 3 (2026-12-09):
   * I6/I7: a document posted before the cutover is replayed with the same key after p2 is enabled, read from the
     document itself, with no row, entry, register or audit row; I2/I8: the first call and the replay of an
     ALL_LINES_ZERO document return the same result object.
+Owner review 5 (2026-12-09):
+  * L: every component written by the cutover transaction belongs to its organization and cutover, and its entry_id
+    IS NOT DISTINCT FROM the cutover entry (NULL included); two organizations stay isolated.
 Owner review 4 (2026-12-09):
   * Q: the final check compares the stored components with the components rebuilt from the original sources, both
     ways with repetition (EXCEPT ALL), and keeps the sum check apart; a refusal rolls the whole cutover back.
@@ -843,51 +846,75 @@ def multiset_minus(a, b):
 
 
 class CutoverTx:
-    """The committed state of the cutover tables; a refused execution leaves it exactly as it was."""
+    """The committed state of the cutover tables of every organization; a refused execution leaves it exactly as it was.
+    `trigger` stands for a BEFORE INSERT trigger on the components table in a test DB (review 5): it gets each row and
+    returns the rows actually inserted (none, the row changed, or more rows)."""
 
     def __init__(self):
         self.cutovers, self.entries, self.components = [], [], []
+        self.xact = 0
+        self.trigger = None
 
     def snapshot(self):
-        return (list(self.cutovers), list(self.entries), list(self.components))
+        return (list(self.cutovers), list(self.entries), [dict(c) for c in self.components])
+
+    def insert_component(self, row):
+        rows = [row] if self.trigger is None else self.trigger(dict(row))
+        self.components.extend(rows)
 
 
-def execute_cutover(tx, bins, docs, manual, tamper=None, forged_line=None, cutover_id="CUT-1"):
-    """Writes the cutover row, its entry (if any) and the components, then the two independent final checks, in the
+def execute_cutover(tx, bins, docs, manual, tamper=None, forged_line=None, cutover_id="CUT-1", org="ORG-A"):
+    """Writes the cutover row, its entry (if any) and the components, then three independent final checks, in the
     same transaction. `tamper` stands for any defect between building and storing the rows (a bug, a trigger, a
-    hand edit in a test DB); `forged_line` for a wrong rounding line in the entry.
-      (a) components: stored EXCEPT ALL rebuilt and rebuilt EXCEPT ALL stored, on (kind, source, SLE ids, amount),
-          both empty, else CUTOVER_ROUNDING_COMPONENTS_MISMATCH;
+    hand edit in a test DB); `forged_line` for a wrong rounding line in the entry; tx.trigger for a row-level trigger.
+      (c) link: every component row written by this transaction (its xact) has org_id = the organization,
+          cutover_id = this cutover and entry_id IS NOT DISTINCT FROM the id of the cutover entry (NULL when the
+          cutover wrote none), else CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH (review 5);
+      (a) components of (org, cutover): stored EXCEPT ALL rebuilt and rebuilt EXCEPT ALL stored, on
+          (kind, source, SLE ids, amount), both empty, else CUTOVER_ROUNDING_COMPONENTS_MISMATCH (review 4);
       (b) sum: sum of stored amounts = the rounding line of the entry (0 without one), else CUTOVER_FINAL_CHECK_FAILED.
-    Either refusal rolls everything back: no cutover row, no entry, no component."""
+    Any refusal rolls everything back: no cutover row, no entry, no component."""
     expected_entry, expected = cutover_rounding(bins, docs, manual)
     entry = None if expected_entry is None else dict(expected_entry)
     if entry is not None and forged_line is not None:
         entry["rounding"] = forged_line
     stored = list(expected) if tamper is None else tamper(list(expected))
     keep = tx.snapshot()
+    tx.xact += 1
+    xact = tx.xact
+    entry_id = None if entry is None else "JE-" + cutover_id
     try:
-        tx.cutovers.append(cutover_id)
+        tx.cutovers.append((org, cutover_id))
         if entry is not None:
-            tx.entries.append(("JE-CUT", entry))
+            tx.entries.append((org, entry_id, entry))
         for kind, src, ids, amt in stored:
             if amt != r4(amt):
                 raise ValueError("CUTOVER_ROUNDING_COMPONENT_SCALE")
             if not src or (kind != "opening_rounding" and not ids):
                 raise ValueError("CUTOVER_ROUNDING_COMPONENT_SOURCE_MISSING")
-            tx.components.append(dict(cutover_id=cutover_id, entry_id=None if entry is None else "JE-CUT",
-                                      kind=kind, source=src, sle_ids=ids, amount=amt))
-        mine = [(c["kind"], c["source"], c["sle_ids"], c["amount"]) for c in tx.components if c["cutover_id"] == cutover_id]
+            tx.insert_component(dict(org_id=org, cutover_id=cutover_id, entry_id=entry_id, xact=xact,
+                                     kind=kind, source=src, sle_ids=ids, amount=amt))
+        for c in tx.components:
+            if c["xact"] == xact and (c["org_id"] != org or c["cutover_id"] != cutover_id
+                                      or not not_distinct(c["entry_id"], entry_id)):
+                raise ValueError("CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH")
+        own = [c for c in tx.components if c["org_id"] == org and c["cutover_id"] == cutover_id]
+        mine = [(c["kind"], c["source"], c["sle_ids"], c["amount"]) for c in own]
         rebuilt = cutover_rounding(bins, docs, manual)[1]
         if multiset_minus(mine, rebuilt) or multiset_minus(rebuilt, mine):
             raise ValueError("CUTOVER_ROUNDING_COMPONENTS_MISMATCH")
         line = D(0) if entry is None else entry["rounding"]
         if sum((c[3] for c in mine), D(0)) != line:
             raise ValueError("CUTOVER_FINAL_CHECK_FAILED")
-        return entry, [c for c in tx.components if c["cutover_id"] == cutover_id]
+        return entry, own
     except ValueError:
         tx.cutovers, tx.entries, tx.components = keep
         raise
+
+
+def not_distinct(a, b):
+    """a IS NOT DISTINCT FROM b: NULL equals NULL, NULL differs from any value."""
+    return a == b if a is not None and b is not None else a is None and b is None
 
 
 def store_214(entry, comps):
@@ -904,6 +931,16 @@ def refused(label, code, *args, **kw):
         check(label, False, "accepted")
     except ValueError as x:
         check(label + ": " + code + ", nothing kept", str(x) == code and tx.snapshot() == ([], [], []), str(x))
+
+
+def refused_tx(label, code, tx, *args, **kw):
+    """As refused(), on a tx that may already hold other cutovers: after the refusal it is exactly as before."""
+    before = tx.snapshot()
+    try:
+        execute_cutover(tx, *args, **kw)
+        check(label, False, "accepted")
+    except ValueError as x:
+        check(label + ": " + code + ", everything rolled back", str(x) == code and tx.snapshot() == before, str(x))
 
 
 P1 = ([("B", D("0.0030"))], [], [(("S1", "S2"), D("0.0030"), D("0.00"))])
@@ -929,7 +966,7 @@ check("P2 M7: control -12.35, classification +12.35, no rounding line; component
       entry == dict(control=D("-12.35"), classifications=[D("12.35")], rounding=D("0.00"))
       and [(r["kind"], r["amount"]) for r in rows] == [("opening_rounding", D("0.0044")),
                                                        ("manual_remainder", D("-0.0044"))]
-      and all(r["entry_id"] == "JE-CUT" for r in rows))
+      and all(r["entry_id"] == "JE-CUT-1" for r in rows))
 red("P2 numeric(18,2) keeps 0.00 for each of the two components", store_214(entry, cutover_rounding(*P2)[1]),
     [r["amount"] for r in rows])
 tx = CutoverTx()
@@ -992,10 +1029,82 @@ Q8 = ([("F", D("5.00"))], [("GR-8", D("5.00"), D("5.0000"), ("R8",))], [])
 tx = CutoverTx()
 entry, rows = execute_cutover(tx, *Q8)
 check("Q8 an empty list is accepted only when nothing is expected: a cutover with no rounding at all",
-      cutover_rounding(*Q8)[1] == [] and rows == [] and tx.cutovers == ["CUT-1"])
+      cutover_rounding(*Q8)[1] == [] and rows == [] and tx.cutovers == [("ORG-A", "CUT-1")])
 tx = CutoverTx()
-check("Q9 positive control: the rows exactly as rebuilt are accepted (P1, P3)",
+check("Q9 positive control: the rows exactly as rebuilt are accepted (P1, P3, two cutovers in one table)",
       len(execute_cutover(tx, *P1, cutover_id="C1")[1]) == 2 and len(execute_cutover(tx, *P3, cutover_id="C3")[1]) == 7)
+section("L link of every component to its organization, cutover and entry (owner review 5)")
+
+
+def set_entry_on_first(value):
+    done = []
+
+    def trig(row):
+        if not done:
+            done.append(1)
+            row["entry_id"] = value
+        return [row]
+    return trig
+
+
+for label, src, trig in (
+        ("L1 P1 (no cutover entry): one component linked to another entry JE-OTHER", P1, set_entry_on_first("JE-OTHER")),
+        ("L2 P2 (cutover entry JE-CUT-1): entry_id removed (NULL) from one component", P2, set_entry_on_first(None)),
+        ("L3 P3 (cutover entry JE-CUT-1): entry_id of one component replaced by JE-OTHER", P3,
+         set_entry_on_first("JE-OTHER"))):
+    tx = CutoverTx()
+    tx.trigger = trig
+    ent, comps = cutover_rounding(*src)
+    check(label + ": the rows still equal the rebuilt components and the sum the line", True)
+    refused_tx(label, "CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH", tx, *src)
+tx = CutoverTx()
+ent, rows = execute_cutover(tx, *P1)
+check("L4 IS NOT DISTINCT FROM: P1 without an entry keeps entry_id NULL on both rows and is accepted",
+      ent is None and all(r["entry_id"] is None for r in rows))
+red("L4 a plain = would refuse the correct NULL = NULL (NULL = NULL is not true)", sql_le(None, None),
+    not_distinct(None, None))
+# two organizations in one table
+tx = CutoverTx()
+execute_cutover(tx, *P3, cutover_id="CUT-B", org="ORG-B")
+before_b = [dict(c) for c in tx.components if c["org_id"] == "ORG-B"]
+ent, rows = execute_cutover(tx, *P1, cutover_id="CUT-A", org="ORG-A")
+check("L5 isolation: ORG-B's committed cutover (7 rows) does not enter ORG-A's checks; ORG-A's P1 is accepted "
+      "with its own 2 rows, and ORG-B's rows are unchanged",
+      len(rows) == 2 and all(r["org_id"] == "ORG-A" for r in rows)
+      and [dict(c) for c in tx.components if c["org_id"] == "ORG-B"] == before_b)
+tx = CutoverTx()
+execute_cutover(tx, *P3, cutover_id="CUT-B", org="ORG-B")
+
+
+def to_org_b(row):
+    row["org_id"] = "ORG-B"
+    return [row]
+
+
+tx.trigger = to_org_b
+refused_tx("L6 isolation: ORG-A's components written under ORG-B", "CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH",
+           tx, *P1, cutover_id="CUT-A", org="ORG-A")
+
+
+def leak_copy_to_b(row):
+    leak = dict(row, org_id="ORG-B", cutover_id="CUT-B", entry_id="JE-CUT-B")
+    return [row, leak]
+
+
+tx.trigger = leak_copy_to_b
+refused_tx("L7 isolation: a copy of each ORG-A component also written into ORG-B's cutover (ORG-A's own rows "
+           "complete)", "CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH", tx, *P1, cutover_id="CUT-A", org="ORG-A")
+
+
+def to_cut_b(row):
+    row["cutover_id"] = "CUT-B"
+    return [row]
+
+
+tx.trigger = to_cut_b
+refused_tx("L8 a component written under another cutover id", "CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH",
+           tx, *P1, cutover_id="CUT-A", org="ORG-A")
+
 lost, broken, no_entry = 0, False, 0
 for seed in range(300):
     rnd = Seq(1000 + seed)

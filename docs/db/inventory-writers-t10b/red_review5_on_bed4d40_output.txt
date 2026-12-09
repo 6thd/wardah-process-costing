@@ -1,0 +1,5 @@
+RED  L1 P1 (no cutover entry): one component linked to JE-OTHER: accepted; cutover entry None, stored entry_ids ['JE-OTHER', None], rows outside CUT-1 0
+RED  L2 P2: entry_id of one component removed (NULL): accepted; cutover entry JE-CUT, stored entry_ids [None, 'JE-CUT'], rows outside CUT-1 0
+RED  L3 P3: entry_id of one component replaced by JE-OTHER: accepted; cutover entry JE-CUT, stored entry_ids ['JE-OTHER', 'JE-CUT', 'JE-CUT', 'JE-CUT', 'JE-CUT', 'JE-CUT', 'JE-CUT'], rows outside CUT-1 0
+RED  L7 P1: a copy of one component leaked into cutover CUT-B: accepted; cutover entry None, stored entry_ids [None, None], rows outside CUT-1 1
+RED 4 of 4 on bed4d40
