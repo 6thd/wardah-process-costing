@@ -53,7 +53,7 @@ INSERT INTO public.items (id, org_id, code, name, category_id) VALUES
   ('52150215-0000-0000-0000-0000000003a1', '52150215-0000-0000-0000-0000000000a1', 'FG-X', 'Bag X (item)', NULL),
   ('52150215-0000-0000-0000-0000000003a3', '52150215-0000-0000-0000-0000000000a1', 'FG-Z', 'Bag Z (item)', '52150215-0000-0000-0000-0000000009c1');
 INSERT INTO public.products (id, org_id, code, name, base_uom_id, valuation_method, is_stockable, category_id)
-SELECT x.id::uuid, '52150215-0000-0000-0000-0000000000a1', x.code, x.code, (SELECT id FROM public.uoms WHERE code = 'PCS' AND org_id IS NULL),
+SELECT x.id::uuid, '52150215-0000-0000-0000-0000000000a1', x.code, x.code || ' (product)' AS name, (SELECT id FROM public.uoms WHERE code = 'PCS' AND org_id IS NULL),
        'Weighted Average', true, NULL
 FROM (VALUES ('52150215-0000-0000-0000-0000000003b1', 'FG-XP'), ('52150215-0000-0000-0000-0000000003b3', 'FG-ZP')) x(id, code);
 
