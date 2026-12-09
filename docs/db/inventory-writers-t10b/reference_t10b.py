@@ -14,7 +14,6 @@ RED rows show what today's bodies produce on the same data (one event-mapping ac
 Usage: python3 -I docs/db/inventory-writers-t10b/reference_t10b.py   (last line ALL PASS (n checks))
 """
 from decimal import Decimal as D, ROUND_HALF_UP
-import random
 import sys
 
 CHECKS = 0
@@ -170,6 +169,27 @@ class Book:
         return True
 
 
+class Seq:
+    """Reproducible test sequence (64-bit LCG, Knuth MMIX constants): the same seed gives the same documents on every
+    run. Test data only; nothing here needs or claims unpredictability."""
+
+    def __init__(self, seed):
+        self.s = (seed * 2654435761 + 1) % (1 << 64)
+
+    def _next(self):
+        self.s = (self.s * 6364136223846793005 + 1442695040888963407) % (1 << 64)
+        return self.s >> 11
+
+    def random(self):
+        return self._next() / float(1 << 53)
+
+    def randint(self, a, b):
+        return a + self._next() % (b - a + 1)
+
+    def choice(self, seq):
+        return seq[self._next() % len(seq)]
+
+
 def section(t):
     print("== " + t)
 
@@ -250,8 +270,9 @@ check("H3 receipt with no posted entry (draft): not rounding, a named unposted-d
 
 section("R random documents: recon and rounding identity after every document")
 worst = D(0)
+broken = False
 for seed in range(300):
-    rnd = random.Random(seed)
+    rnd = Seq(seed)
     b = Book({"W1": "1310", "W2": "1320", "W3": "1310"})
     for n in range(40):
         kind = rnd.random()
@@ -284,12 +305,13 @@ for seed in range(300):
         if not ok or not b.entries_ok() or b.ledger("ROUND") != b.rounding_identity():
             check("R seed %d doc %d" % (seed, n), False, "recon %s %s %s %s round %s id %s" % (
                 ok, acc, got, want, b.ledger("ROUND"), b.rounding_identity()))
+            broken = True
             break
         worst = max(worst, abs(b.ledger("ROUND")))
     else:
         continue
     break
-check("R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity", True,
+check("R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity", not broken,
       "largest rounding balance %s" % worst)
 
 print(("ALL PASS" if FAILS == 0 else "FAILED %d" % FAILS) + " (%d checks)" % CHECKS)
