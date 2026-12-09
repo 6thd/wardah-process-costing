@@ -30,6 +30,9 @@ Owner review 3 (2026-12-09):
   * I6/I7: a document posted before the cutover is replayed with the same key after p2 is enabled, read from the
     document itself, with no row, entry, register or audit row; I2/I8: the first call and the replay of an
     ALL_LINES_ZERO document return the same result object.
+Owner review 4 (2026-12-09):
+  * Q: the final check compares the stored components with the components rebuilt from the original sources, both
+    ways with repetition (EXCEPT ALL), and keeps the sum check apart; a refusal rolls the whole cutover back.
 RED rows show what today's bodies produce on the same data (one event-mapping account, one net line, draft entries).
 Usage: python3 -I docs/db/inventory-writers-t10b/reference_t10b.py   (last line ALL PASS (n checks))
 """
@@ -800,105 +803,200 @@ check("M8 the same classified at -12.34 or on the rounding account: refused",
       and manual_item(big, dict(account="ROUND", amount=D("-12.35"), sle_ids=["S3"]))[0]
       == "CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN")
 
-section("P rounding components of the cutover, kept at 4dp (owner review 3)")
+section("P rounding components of the cutover, kept at 4dp (owner reviews 3 and 4)")
 
 
 def cutover_rounding(bins, docs, manual):
     """One control account. bins: (bin, exact value) of its bins at the cutover; docs: historical documents explained
-    by replay (doc, posted line, sum svd); manual: classified manual items (sle ids, sum svd, classified amount).
+    by replay (doc, posted line, sum svd, SLE ids); manual: classified manual items (SLE ids, sum svd, classified amount).
     The entry (2dp): control line = opening - ledger, classification line per manual item, rounding line = the rest.
-    Components (4dp), each with its source, as their contribution to the rounding line:
-      opening_rounding  bin value - round2(bin value)
-      historical_doc    posted - sum svd (the H item)
-      manual_remainder  -(sum svd - classified amount)
+    Expected components, rebuilt from these sources only (never from the components table), each
+    (kind, source, sorted SLE ids, amount at 4dp) as its contribution to the rounding line:
+      opening_rounding     bin value - round2(bin value)       source = the bin, no SLE ids
+      historical_document  posted - sum svd (the H item)       source = the document, its SLE ids
+      manual_remainder     -(sum svd - classified amount)      source = the classification, its SLE ids
     Their exact sum is the rounding line; the entry exists only when a line is not zero."""
     opening = sum((r2(v) for _, v in bins), D(0))
-    ledger = sum((p for _, p, _ in docs), D(0))
+    ledger = sum((d[1] for d in docs), D(0))
     control = opening - ledger
     cls = [(-a) for _, _, a in manual]
     rnd = -control - sum(cls, D(0))
-    comps = [("opening_rounding", k, v - r2(v)) for k, v in bins]
-    comps += [("historical_doc", d, p - t) for d, p, t in docs]
-    comps += [("manual_remainder", tuple(ids), -(t - a)) for ids, t, a in manual]
-    comps = [c for c in comps if c[2] != 0]
+    comps = [("opening_rounding", k, (), v - r2(v)) for k, v in bins]
+    comps += [("historical_document", d, tuple(sorted(ids)), p - t) for d, p, t, ids in docs]
+    comps += [("manual_remainder", "CLS:" + ",".join(sorted(ids)), tuple(sorted(ids)), -(t - a)) for ids, t, a in manual]
+    comps = [c for c in comps if c[3] != 0]
     lines = [x for x in [control] + cls + [rnd] if x != 0]
     entry = None if not lines else dict(control=control, classifications=cls, rounding=rnd)
     return entry, comps
 
 
-def store_components(entry, comps, cutover_id="CUT-1"):
-    """inventory_cutover_rounding_components_216: append-only, amount numeric with CHECK amount = round(amount, 4),
-    source required, cutover_id NOT NULL, entry_id NULL when the cutover wrote no entry. The final check of the
-    cutover transaction: sum(amount) = the rounding line (0 without entry or line), else CUTOVER_FINAL_CHECK_FAILED."""
-    rows = []
-    for kind, src, amt in comps:
-        if amt != r4(amt):
-            raise ValueError("CUTOVER_ROUNDING_COMPONENT_SCALE")
-        if src in (None, (), ""):
-            raise ValueError("CUTOVER_ROUNDING_COMPONENT_SOURCE_MISSING")
-        rows.append(dict(cutover_id=cutover_id, entry_id=None if entry is None else "JE-CUT", kind=kind, source=src,
-                         amount=amt))
-    line = D(0) if entry is None else entry["rounding"]
-    if sum((r["amount"] for r in rows), D(0)) != line:
-        raise ValueError("CUTOVER_FINAL_CHECK_FAILED")
-    return rows
+def multiset_minus(a, b):
+    """a EXCEPT ALL b: every row of a, as many times as it occurs in a beyond its count in b."""
+    left = list(b)
+    out = []
+    for x in a:
+        if x in left:
+            left.remove(x)
+        else:
+            out.append(x)
+    return out
+
+
+class CutoverTx:
+    """The committed state of the cutover tables; a refused execution leaves it exactly as it was."""
+
+    def __init__(self):
+        self.cutovers, self.entries, self.components = [], [], []
+
+    def snapshot(self):
+        return (list(self.cutovers), list(self.entries), list(self.components))
+
+
+def execute_cutover(tx, bins, docs, manual, tamper=None, forged_line=None, cutover_id="CUT-1"):
+    """Writes the cutover row, its entry (if any) and the components, then the two independent final checks, in the
+    same transaction. `tamper` stands for any defect between building and storing the rows (a bug, a trigger, a
+    hand edit in a test DB); `forged_line` for a wrong rounding line in the entry.
+      (a) components: stored EXCEPT ALL rebuilt and rebuilt EXCEPT ALL stored, on (kind, source, SLE ids, amount),
+          both empty, else CUTOVER_ROUNDING_COMPONENTS_MISMATCH;
+      (b) sum: sum of stored amounts = the rounding line of the entry (0 without one), else CUTOVER_FINAL_CHECK_FAILED.
+    Either refusal rolls everything back: no cutover row, no entry, no component."""
+    expected_entry, expected = cutover_rounding(bins, docs, manual)
+    entry = None if expected_entry is None else dict(expected_entry)
+    if entry is not None and forged_line is not None:
+        entry["rounding"] = forged_line
+    stored = list(expected) if tamper is None else tamper(list(expected))
+    keep = tx.snapshot()
+    try:
+        tx.cutovers.append(cutover_id)
+        if entry is not None:
+            tx.entries.append(("JE-CUT", entry))
+        for kind, src, ids, amt in stored:
+            if amt != r4(amt):
+                raise ValueError("CUTOVER_ROUNDING_COMPONENT_SCALE")
+            if not src or (kind != "opening_rounding" and not ids):
+                raise ValueError("CUTOVER_ROUNDING_COMPONENT_SOURCE_MISSING")
+            tx.components.append(dict(cutover_id=cutover_id, entry_id=None if entry is None else "JE-CUT",
+                                      kind=kind, source=src, sle_ids=ids, amount=amt))
+        mine = [(c["kind"], c["source"], c["sle_ids"], c["amount"]) for c in tx.components if c["cutover_id"] == cutover_id]
+        rebuilt = cutover_rounding(bins, docs, manual)[1]
+        if multiset_minus(mine, rebuilt) or multiset_minus(rebuilt, mine):
+            raise ValueError("CUTOVER_ROUNDING_COMPONENTS_MISMATCH")
+        line = D(0) if entry is None else entry["rounding"]
+        if sum((c[3] for c in mine), D(0)) != line:
+            raise ValueError("CUTOVER_FINAL_CHECK_FAILED")
+        return entry, [c for c in tx.components if c["cutover_id"] == cutover_id]
+    except ValueError:
+        tx.cutovers, tx.entries, tx.components = keep
+        raise
 
 
 def store_214(entry, comps):
     """What inventory_gl_rounding_sources_214 can hold: entry_id NOT NULL, amount numeric(18,2)."""
     if entry is None:
         return None
-    return [r2(a) for _, _, a in comps]
+    return [r2(c[3]) for c in comps]
 
 
-# P1 = M2: manual 0.0030 (S1, S2) on bin B, classified 0.00: no line is non zero, so no cutover entry
-entry, comps = cutover_rounding([("B", D("0.0030"))], [], [(("S1", "S2"), D("0.0030"), D("0.00"))])
-rows = store_components(entry, comps)
+def refused(label, code, *args, **kw):
+    tx = CutoverTx()
+    try:
+        execute_cutover(tx, *args, **kw)
+        check(label, False, "accepted")
+    except ValueError as x:
+        check(label + ": " + code + ", nothing kept", str(x) == code and tx.snapshot() == ([], [], []), str(x))
+
+
+P1 = ([("B", D("0.0030"))], [], [(("S1", "S2"), D("0.0030"), D("0.00"))])
+P2 = ([("A", D("87.6544"))], [("GR-100", D("100.00"), D("100.0000"), ("R100",))], [(("S3",), D("-12.3456"), D("-12.35"))])
+P3 = ([("A", D("2.0098")), ("C", D("1.0050")), ("E", D("6.6667"))],
+      [("GR-1", D("1.00"), D("1.0049"), ("R1",)), ("GR-2", D("1.00"), D("1.0049"), ("R2",)),
+       ("GR-3", D("1.01"), D("1.0050"), ("R3",)), ("GR-4", D("10.00"), D("10.0000"), ("R4",)),
+       ("DN-5", D("-3.33"), D("-3.3333"), ("R5",))], [])
+
+tx = CutoverTx()
+entry, rows = execute_cutover(tx, *P1)
 check("P1 M2 without a cutover entry: components +0.0030 (opening of bin B) and -0.0030 (manual remainder, S1 S2) "
       "kept at 4dp, linked to the cutover, entry_id NULL, sum 0",
-      entry is None and [(r["kind"], r["amount"], r["entry_id"]) for r in rows]
-      == [("opening_rounding", D("0.0030"), None), ("manual_remainder", D("-0.0030"), None)])
-red("P1 inventory_gl_rounding_sources_214 cannot hold them (entry_id NOT NULL, no entry)", store_214(entry, comps),
-    [r["amount"] for r in rows])
-# P2 = M7: receipt 100.0000 posted 100.00, manual -12.3456 (S3) classified -12.35: an entry without a rounding line
-entry, comps = cutover_rounding([("A", D("87.6544"))], [("GR-100", D("100.00"), D("100.0000"))],
-                                [(("S3",), D("-12.3456"), D("-12.35"))])
-rows = store_components(entry, comps)
+      entry is None and [(r["kind"], r["source"], r["sle_ids"], r["amount"], r["entry_id"]) for r in rows]
+      == [("opening_rounding", "B", (), D("0.0030"), None),
+          ("manual_remainder", "CLS:S1,S2", ("S1", "S2"), D("-0.0030"), None)])
+red("P1 inventory_gl_rounding_sources_214 cannot hold them (entry_id NOT NULL, no entry)",
+    store_214(entry, cutover_rounding(*P1)[1]), [r["amount"] for r in rows])
+tx = CutoverTx()
+entry, rows = execute_cutover(tx, *P2)
 check("P2 M7: control -12.35, classification +12.35, no rounding line; components +0.0044 (opening) and -0.0044 "
       "(manual remainder, S3) kept at 4dp with the entry",
       entry == dict(control=D("-12.35"), classifications=[D("12.35")], rounding=D("0.00"))
       and [(r["kind"], r["amount"]) for r in rows] == [("opening_rounding", D("0.0044")),
                                                        ("manual_remainder", D("-0.0044"))]
       and all(r["entry_id"] == "JE-CUT" for r in rows))
-red("P2 numeric(18,2) keeps 0.00 for each of the two components", store_214(entry, comps),
+red("P2 numeric(18,2) keeps 0.00 for each of the two components", store_214(entry, cutover_rounding(*P2)[1]),
     [r["amount"] for r in rows])
-# P3: positive and negative fractions add up to a one-halala rounding line
-bins3 = [("A", D("2.0098")), ("C", D("1.0050")), ("E", D("6.6667"))]
-docs3 = [("GR-1", D("1.00"), D("1.0049")), ("GR-2", D("1.00"), D("1.0049")), ("GR-3", D("1.01"), D("1.0050")),
-         ("GR-4", D("10.00"), D("10.0000")), ("DN-5", D("-3.33"), D("-3.3333"))]
-entry, comps = cutover_rounding(bins3, docs3, [])
-rows = store_components(entry, comps)
+tx = CutoverTx()
+entry, rows = execute_cutover(tx, *P3)
 amts = [r["amount"] for r in rows]
 check("P3 components -0.0002, -0.0050, -0.0033, -0.0049, -0.0049, +0.0050, +0.0033 sum to the rounding line "
       "-0.0100 exactly (control +0.01)",
       entry == dict(control=D("0.01"), classifications=[], rounding=D("-0.01"))
       and sorted(amts) == sorted([D("-0.0002"), D("-0.0050"), D("-0.0033"), D("-0.0049"), D("-0.0049"),
                                   D("0.0050"), D("0.0033")]) and sum(amts, D(0)) == D("-0.0100"))
-red("P3 rounding each component to 2dp sums to 0.00, not the line -0.01", sum(store_214(entry, comps), D(0)),
-    entry["rounding"])
-try:
-    store_components(entry, comps + [("historical_doc", "GR-9", D("0.00005"))])
-    check("P4 a component beyond 4dp is refused", False)
-except ValueError as x:
-    check("P4 a component beyond 4dp is refused CUTOVER_ROUNDING_COMPONENT_SCALE (not rounded silently)",
-          str(x) == "CUTOVER_ROUNDING_COMPONENT_SCALE")
-try:
-    store_components(entry, comps[:-1])
-    check("P5 components that do not add up to the line are refused", False)
-except ValueError as x:
-    check("P5 components that do not add up to the rounding line: CUTOVER_FINAL_CHECK_FAILED",
-          str(x) == "CUTOVER_FINAL_CHECK_FAILED")
-broken, lost, no_entry = False, 0, 0
+red("P3 rounding each component to 2dp sums to 0.00, not the line -0.01",
+    sum(store_214(entry, cutover_rounding(*P3)[1]), D(0)), entry["rounding"])
+refused("P4 a component beyond 4dp is refused (not rounded silently)", "CUTOVER_ROUNDING_COMPONENT_SCALE",
+        *P3, tamper=lambda c: c + [("historical_document", "GR-9", ("R9",), D("0.00005"))])
+refused("P5 a missing component (sum no longer the line, rows no longer the sources)",
+        "CUTOVER_ROUNDING_COMPONENTS_MISMATCH", *P3, tamper=lambda c: c[:-1])
+refused("P5b components exactly as rebuilt but a forged rounding line -0.02 in the entry: the sum check stays "
+        "independent", "CUTOVER_FINAL_CHECK_FAILED", *P3, forged_line=D("-0.02"))
+
+section("Q evidence of the rounding components: stored vs rebuilt, both ways, with repetition (owner review 4)")
+# every tampering below keeps the sum equal to the line, so the sum check alone (b3b3bfc) accepts it
+
+
+def swap_source(c):
+    return [(k, "X" if s == "B" else s, i, a) for k, s, i, a in c]
+
+
+def flip(c):
+    return [(k, s, i, -a) for k, s, i, a in c]
+
+
+def drop_pair(c):
+    return [x for x in c if x[3] not in (D("-0.0050"), D("0.0050"))]
+
+
+def other_ids(c):
+    return [(k, s, ("S1", "S9") if i == ("S1", "S2") else i, a) for k, s, i, a in c]
+
+
+def other_kind(c):
+    return [("historical_document" if k == "manual_remainder" else k, s, i, a) for k, s, i, a in c]
+
+
+TAMPER = [
+    ("Q1 both P1 components deleted (empty list, expected not empty)", P1, lambda c: []),
+    ("Q2 source of bin B replaced by a fictitious bin X", P1, swap_source),
+    ("Q3 both P1 components stored twice", P1, lambda c: c + c),
+    ("Q4 both P1 signs reversed, sum still 0", P1, flip),
+    ("Q5 the opposite P3 pair -0.0050 / +0.0050 deleted, total still -0.0100", P3, drop_pair),
+    ("Q6 SLE ids S1,S2 changed to S1,S9, same amount", P1, other_ids),
+    ("Q7 kind manual_remainder changed to historical_document, same amount", P1, other_kind),
+]
+for label, src, t in TAMPER:
+    entry, comps = cutover_rounding(*src)
+    stored = t(list(comps))
+    line = D(0) if entry is None else entry["rounding"]
+    check(label + ": the sum still equals the line (" + str(line) + ")", sum((c[3] for c in stored), D(0)) == line)
+    refused(label, "CUTOVER_ROUNDING_COMPONENTS_MISMATCH", *src, tamper=t)
+Q8 = ([("F", D("5.00"))], [("GR-8", D("5.00"), D("5.0000"), ("R8",))], [])
+tx = CutoverTx()
+entry, rows = execute_cutover(tx, *Q8)
+check("Q8 an empty list is accepted only when nothing is expected: a cutover with no rounding at all",
+      cutover_rounding(*Q8)[1] == [] and rows == [] and tx.cutovers == ["CUT-1"])
+tx = CutoverTx()
+check("Q9 positive control: the rows exactly as rebuilt are accepted (P1, P3)",
+      len(execute_cutover(tx, *P1, cutover_id="C1")[1]) == 2 and len(execute_cutover(tx, *P3, cutover_id="C3")[1]) == 7)
+lost, broken, no_entry = 0, False, 0
 for seed in range(300):
     rnd = Seq(1000 + seed)
     bins, docs, manual = [], [], []
@@ -906,7 +1004,7 @@ for seed in range(300):
         v = D(0)
         for n in range(rnd.randint(0, 4)):
             q, c = D(rnd.randint(1, 9000)) / D(1000), D(rnd.randint(1, 99999)) / D(10000)
-            docs.append(("G%d.%d" % (k, n), r2(q * c), r4(q * c)))
+            docs.append(("G%d.%d" % (k, n), r2(q * c), r4(q * c), ("R%d.%d" % (k, n),)))
             v += r4(q * c)
         if rnd.random() < 0.4:
             m = D(rnd.randint(-9999, 9999)) / D(10000)
@@ -914,9 +1012,9 @@ for seed in range(300):
                 manual.append((("S%d" % k,), m, r2(m)))
                 v += m
         bins.append(("B%d" % k, v))
-    entry, comps = cutover_rounding(bins, docs, manual)
+    tx = CutoverTx()
     try:
-        store_components(entry, comps)
+        entry, rows = execute_cutover(tx, bins, docs, manual)
     except ValueError:
         broken = True
         break
@@ -925,10 +1023,22 @@ for seed in range(300):
         broken = True
         break
     no_entry += entry is None
-    lost += sum((r2(a) for _, _, a in comps), D(0)) != line
+    lost += sum((r2(r["amount"]) for r in rows), D(0)) != line
+    comps = cutover_rounding(bins, docs, manual)[1]
+    if len(comps) >= 2:
+        swapped = [comps[1][:3] + (comps[0][3],), comps[0][:3] + (comps[1][3],)] + comps[2:]
+        if comps[0][3] != comps[1][3]:
+            try:
+                execute_cutover(CutoverTx(), bins, docs, manual, tamper=lambda c, s=swapped: s)
+                broken = True
+                break
+            except ValueError as x:
+                if str(x) != "CUTOVER_ROUNDING_COMPONENTS_MISMATCH":
+                    broken = True
+                    break
 check("P6 300 random cutovers (receipts and classified manual moves, positive and negative): every component at "
-      "4dp, sum = the 2dp rounding line exactly, with or without a cutover entry", not broken,
-      "cutovers without an entry %d" % no_entry)
+      "4dp, sum = the 2dp rounding line, rows = rebuilt; two amounts swapped between sources (same sum) refused",
+      not broken, "cutovers without an entry %d" % no_entry)
 red("P6 components stored at 2dp (numeric(18,2)) no longer add up to the line (cutovers of 300)",
     "broken in %d" % lost, "broken in 0")
 
