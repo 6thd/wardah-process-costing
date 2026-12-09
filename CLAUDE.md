@@ -303,7 +303,7 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   عبر `has_permission`، وإعادة الفتح والإقفال النهائي **بمنح صريح فقط** (بلا تجاوز Org Admin أو Super Admin، وخارج توسيع القوالب
   بالـwildcard). الدالتان تُستبدلان ببصمة، وتفحصان صلاحية الحالة الهدف قبل قراءة الفترة، وتقفلان الصف، وتدقّقان كل تغيير. الكتابة
   المباشرة على `accounting_periods` مغلقة (`SELECT` فقط)، وحارس الجدول يمنع حتى المالك من إعادة `permanently_closed` أو حذف فترة غير
-  مفتوحة. **بصمات الدالتين بعد 210 في §3 من الـrunbook — 217 تضيف حارس الإغلاق فوقها.** الشرط التشغيلي (دور صريح لإعادة الفتح) في §5.
+  مفتوحة. **بصمات الدالتين بعد 210 في §3 من الـrunbook — 218 تضيف حارس الإغلاق فوقها (كانت 217 قبل قرار ب5).** الشرط التشغيلي (دور صريح لإعادة الفتح) في §5.
 - `sql/migrations/211_material_issue_local_wip_period.sql` +
   `docs/db/MATERIAL_ISSUE_LOCAL_WIP_211_RUNBOOK.md` +
   `.github/workflows/material-issue-local-wip-211-acceptance.yml` — **Migration 211 (مدموجة عبر PR #345 عند `b6565551`، غير

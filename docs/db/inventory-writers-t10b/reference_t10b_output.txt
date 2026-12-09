@@ -19,10 +19,35 @@ PASS A1 recon zero after the adjustment
 PASS A2 cancellation entry = exact negative of the original: {'1310': Decimal('-0.76'), '1320': Decimal('1.10'), 'ADJ_GAIN': Decimal('0.76'), 'ADJ_LOSS': Decimal('-1.10')}
 PASS A2 bins back to the state before the adjustment
 PASS A3 cancellation after a later movement is refused
-== H historical document rounding (cutover report item, separated from unexplained)
-PASS H1 posted 3.01 vs rows 3.0147: historical rounding -0.0047, explained
-PASS H2 forged 3.03: stays unexplained (0.0153), never absorbed
-PASS H3 receipt with no posted entry (draft): not rounding, a named unposted-document item
+== H historical documents: replay of the old writer from the exact document value (owner review 1)
+PASS H0 both exact values give the same recorded svd 1.0050
+PASS H1 exact 1.00500: the old writer posted 1.01; accepted with item +0.0050
+PASS H1 exact 1.00500 posted 1.00: refused (unexplained)
+RED  H1 bound-only rule on 1.00500 posted 1.00: today=explained design=unexplained
+PASS H2 exact 1.00496: the old writer posted 1.00; accepted with item -0.0050
+PASS H2 exact 1.00496 posted 1.01: refused (unexplained)
+RED  H2 bound-only rule on 1.00496 posted 1.01: today=explained design=unexplained
+PASS H3 a row whose recorded svd the declared price does not reproduce: not replayable, never explained
+PASS H4 delivery 1 of 3 at 10.0000: replay 3.33 (round6 cogs 3.333333), item 3.33 - 3.3333
+PASS H4 delivery posted 3.34: refused
+PASS H5 adjustment net -0.3433: replay 0.34 on each side; 0.35 refused
+PASS H6 cancellation: replay = the original's posted lines negated (0.34 back), anything else refused
+== C cancellation of a pre-cutover adjustment in p2 (owner review 1)
+RED  C1 plain cancellation in p2 leaves the P&L split wrong (loss, gain): today=(Decimal('-0.76'), Decimal('0.76')) design=(Decimal('0.34'), Decimal('0'))
+PASS C1 refused STOCK_ADJUSTMENT_CANCEL_BEFORE_CUTOVER
+PASS C2 linked correction posts as an ordinary P2 adjustment at today's values: {'1310': Decimal('-0.75'), '1320': Decimal('1.10'), 'ADJ_GAIN': Decimal('-1.10'), 'ADJ_LOSS': Decimal('0.75')}
+PASS C2 the correction is linked to the original, which stays as it is
+PASS C3 a correction of a non pre-cutover adjustment is refused
+== Z ALL_LINES_ZERO (214 contract) on a 0.0040 document (owner review 1)
+PASS Z1 receipt of 0.0040: svd 0.0040, gl_amount 0.00, GRNI 0.00, no rounding: no entry
+PASS Z1 registered once as ALL_LINES_ZERO and audited
+PASS Z1 recon zero and rounding identity zero
+PASS Z2 the same document cannot be posted twice
+RED  Z2 the 214 poster keeps no record of a zero posting (records): today=0 design=1
+PASS Z3 second 0.0040: bin 0.0080 rounds to 0.01: inventory 0.01, GRNI 0.00, rounding credit 0.01: {'1310': Decimal('0.01'), 'ROUND': Decimal('-0.01')}
+PASS Z3 recon zero and rounding identity zero
+PASS Z4 a zero document in a closed period is refused, with no trace
+PASS Z5 delivery of 1 of 2 units of the 0.0080 bin (0.0040): gl -0.01 (0.01 -> 0.00), COGS 0.01: [('1310', Decimal('-0.01')), ('COGS', Decimal('0.01'))]
 == R random documents: recon and rounding identity after every document
 PASS R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity: largest rounding balance 0.06
-ALL PASS (22 checks)
+ALL PASS (45 checks)
