@@ -1,28 +1,35 @@
 """Migration 215: parity between the reference calculator and the SQL acceptance.
 
-Runs docs/db/manufacturing-completion-215/reference_215.py, reads the figures it prints for the owner's example
-(sections W1-W7 and C), and requires each figure to be the value the SQL acceptance pins
+Reads the output of docs/db/manufacturing-completion-215/reference_215.py from standard input (the workflow runs the
+calculator once and passes the same output here), takes the figures it prints for the owner's example (sections W1-W7
+and C), and requires each figure to be the value the SQL acceptance pins
 (scripts/ci/fresh-db/acceptance_215_completion.sql). The SQL acceptance itself proves the database reaches those
-values; this script proves they are the calculator's, to the halala. Exit 1 on any difference.
-Usage: python3 -I scripts/ci/fresh-db/acceptance_215_parity.py
+values; this script proves they are the calculator's, to the halala. Exit 1 on any difference, on empty or truncated
+calculator output, or when the calculator did not end with ALL PASS. The calculator's own exit status is checked by
+the caller (set -o pipefail in the workflow).
+Usage: python3 -I docs/db/manufacturing-completion-215/reference_215.py > /tmp/ref.out
+       python3 -I scripts/ci/fresh-db/acceptance_215_parity.py < /tmp/ref.out
 """
 import os
-import re
-import subprocess
 import sys
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
-CALC = os.path.join(ROOT, "docs", "db", "manufacturing-completion-215", "reference_215.py")
 SQL = os.path.join(ROOT, "scripts", "ci", "fresh-db", "acceptance_215_completion.sql")
 
-out = subprocess.run([sys.executable, "-I", CALC], capture_output=True, text=True, check=True).stdout
-if not out.rstrip().splitlines()[-1].startswith("ALL PASS"):
+if sys.stdin.isatty():
+    sys.exit("PARITY215_USAGE: pipe the output of reference_215.py into this script on standard input")
+out = sys.stdin.read()
+lines = out.rstrip().splitlines()
+if not lines:
+    sys.exit("PARITY215_CALCULATOR_OUTPUT_MISSING")
+if not lines[-1].startswith("ALL PASS"):
     sys.exit("PARITY215_CALCULATOR_FAILED")
-sql = open(SQL, encoding="utf-8").read()
+with open(SQL, encoding="utf-8") as fh:
+    sql = fh.read()
 
 
 def calc(prefix):
-    for line in out.splitlines():
+    for line in lines:
         if line.startswith("PASS " + prefix):
             return line[len("PASS " + prefix):].strip()
     sys.exit("PARITY215_CALCULATOR_LINE_MISSING: " + prefix)

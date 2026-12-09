@@ -56,10 +56,27 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          # the calculator runs once; pipefail fails the step if it exits non-zero, and parity reads the same output
           python3 -I docs/db/manufacturing-completion-215/reference_215.py | tee /tmp/ref.out
           tail -n 1 /tmp/ref.out | grep -q '^ALL PASS'
-          python3 -I scripts/ci/fresh-db/acceptance_215_parity.py | tee /tmp/parity.out
+          python3 -I scripts/ci/fresh-db/acceptance_215_parity.py < /tmp/ref.out | tee /tmp/parity.out
           tail -n 1 /tmp/parity.out | grep -q '^PARITY215_OK'
+          # parity must refuse a failed, empty, truncated or altered calculator output
+          expect_refused() {  # $1 = label, $2 = input file, $3 = expected message
+            if python3 -I scripts/ci/fresh-db/acceptance_215_parity.py < "$2" > /tmp/neg.out 2>&1; then
+              echo "::error::parity accepted $1"; cat /tmp/neg.out; exit 1
+            fi
+            grep -q "$3" /tmp/neg.out || { echo "::error::parity refused $1 without $3"; cat /tmp/neg.out; exit 1; }
+            echo "refused as expected: $1 ($3)"
+          }
+          : > /tmp/neg_empty.out
+          expect_refused 'empty output' /tmp/neg_empty.out PARITY215_CALCULATOR_OUTPUT_MISSING
+          head -n -1 /tmp/ref.out > /tmp/neg_trunc.out
+          expect_refused 'output without the final ALL PASS' /tmp/neg_trunc.out PARITY215_CALCULATOR_FAILED
+          { grep -v '^PASS W3 GL WIP after posting' /tmp/ref.out; } > /tmp/neg_missing.out
+          expect_refused 'output missing a figure' /tmp/neg_missing.out 'PARITY215_CALCULATOR_LINE_MISSING: W3 GL WIP after posting'
+          sed 's/^\(PASS W1 forming: finished goods 500 u:\).*/\1 11,800.01/' /tmp/ref.out > /tmp/neg_value.out
+          expect_refused 'an altered figure' /tmp/neg_value.out 'PARITY215_FAIL (1)'
 
       - name: Resolve Baseline pair and the chain before 215
         shell: bash
