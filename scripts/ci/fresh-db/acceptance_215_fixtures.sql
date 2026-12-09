@@ -80,8 +80,8 @@ SELECT '52150215-0000-0000-0000-0000000000a1', v.e, v.d, v.c FROM (VALUES
   ('ABNORMAL_SCRAP', '5910', '1340'), ('MFG_PERIOD_VARIANCE', '5901', '1340'), ('FG_RECEIPT', '1330', '1340'),
   ('ROUNDING_DIFFERENCE', '5990', '5990')) v(e, d, c);
 INSERT INTO public.accounting_periods (org_id, period_code, period_name, period_type, start_date, end_date, fiscal_year, status)
-SELECT '52150215-0000-0000-0000-0000000000a1', to_char(d, 'YYYY-MM'), 'P ' || to_char(d, 'YYYY-MM'), 'month', d,
-       (d + interval '1 month' - interval '1 day')::date, extract(year FROM d)::int, 'open'
+SELECT '52150215-0000-0000-0000-0000000000a1', to_char(x.d, 'YYYY-MM'), 'P ' || to_char(x.d, 'YYYY-MM'), 'month', x.d,
+       (x.d + interval '1 month' - interval '1 day')::date, extract(year FROM x.d)::int, 'open'
 FROM generate_series(make_date(extract(year FROM now())::int - 1, 1, 1), make_date(extract(year FROM now())::int + 1, 12, 1), interval '1 month') g(t),
      LATERAL (SELECT g.t::date AS d) x;
 
