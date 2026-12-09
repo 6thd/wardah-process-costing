@@ -1,0 +1,10 @@
+RED  H5 correct entry -0.34 (credit on inventory) refused
+RED  H5 reversed entry +0.34 accepted as rounding 0.6833
+RED  H6b correct cancel -0.76 of an increase refused (replay = |original| = +0.76)
+RED  H4 delivery: the replay is positive, so the reversed +3.33 is accepted
+RED  H4 delivery: the correct -3.33 is refused
+RED  H8 delivery 3 of 6 at 10.0001 with recorded svd -5.0000 (214 order): called not replayable
+RED  H7 receipt without PO read from unit_cost 1.0050 (4dp): the correct +1.00 refused
+RED  I1 posted receipt: same-key re-request refused, no replay path (INVENTORY_DOC_ALREADY_POSTED)
+RED  I2 ALL_LINES_ZERO receipt: same-key re-request refused, no replay path (INVENTORY_DOC_ALREADY_POSTED)
+RED 9 of 9 on 1d48e6f

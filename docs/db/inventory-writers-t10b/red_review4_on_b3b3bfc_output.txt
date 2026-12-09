@@ -1,0 +1,8 @@
+RED  Q1 both P1 components deleted: accepted (sum 0 = line)
+RED  Q2 source of bin B replaced by X: accepted (sum 0.0000 = line)
+RED  Q3 both P1 components stored twice: accepted (sum 0.0000 = line)
+RED  Q4 both P1 signs reversed: accepted (sum 0.0000 = line)
+RED  Q5 the P3 pair -0.0050 / +0.0050 deleted: accepted (sum -0.0100 = line)
+RED  Q6 SLE ids S1,S2 changed to S1,S9: accepted (sum 0.0000 = line)
+RED  Q7 kind manual_remainder changed to historical_doc: accepted (sum 0.0000 = line)
+RED 7 of 7 on b3b3bfc

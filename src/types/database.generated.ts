@@ -7678,6 +7678,7 @@ export type Database = {
           cancelled_by: string | null
           canonical_gl_entry_id: string | null
           canonical_reversal_gl_entry_id: string | null
+          corrects_adjustment_id: string | null
           created_at: string
           created_by: string
           decrease_account_id: string | null
@@ -7715,6 +7716,7 @@ export type Database = {
           cancelled_by?: string | null
           canonical_gl_entry_id?: string | null
           canonical_reversal_gl_entry_id?: string | null
+          corrects_adjustment_id?: string | null
           created_at?: string
           created_by: string
           decrease_account_id?: string | null
@@ -7752,6 +7754,7 @@ export type Database = {
           cancelled_by?: string | null
           canonical_gl_entry_id?: string | null
           canonical_reversal_gl_entry_id?: string | null
+          corrects_adjustment_id?: string | null
           created_at?: string
           created_by?: string
           decrease_account_id?: string | null
@@ -7804,6 +7807,13 @@ export type Database = {
             columns: ["canonical_reversal_gl_entry_id"]
             isOneToOne: false
             referencedRelation: "v_gl_entries_full"
+            referencedColumns: ["id"]
+          },
+          {
+            foreignKeyName: "stock_adjustments_corrects_adjustment_id_fkey"
+            columns: ["corrects_adjustment_id"]
+            isOneToOne: false
+            referencedRelation: "stock_adjustments"
             referencedColumns: ["id"]
           },
           {
@@ -11394,16 +11404,28 @@ export type Database = {
         Returns: Json
       }
       rpc_delete_org_role: { Args: { p_payload: Json }; Returns: Json }
-      rpc_execute_inventory_gl_cutover_214: {
-        Args: {
-          p_classifications?: Json
-          p_cutover_date: string
-          p_drift_classifications?: Json
-          p_idempotency_key?: string
-          p_org_id: string
-        }
-        Returns: Json
-      }
+      rpc_execute_inventory_gl_cutover_214:
+        | {
+            Args: {
+              p_classifications?: Json
+              p_cutover_date: string
+              p_drift_classifications?: Json
+              p_idempotency_key?: string
+              p_org_id: string
+            }
+            Returns: Json
+          }
+        | {
+            Args: {
+              p_classifications: Json
+              p_cutover_date: string
+              p_drift_classifications: Json
+              p_idempotency_key: string
+              p_lock_wait_ms: number
+              p_org_id: string
+            }
+            Returns: Json
+          }
       rpc_generate_fiscal_periods: {
         Args: { p_tenant?: string; p_year: number }
         Returns: Json
@@ -11493,6 +11515,10 @@ export type Database = {
       }
       rpc_inventory_gl_cutover_report_214: {
         Args: { p_cutover_date?: string; p_org_id: string }
+        Returns: Json
+      }
+      rpc_link_stock_adjustment_correction_216: {
+        Args: { p_adjustment_id: string; p_corrects_adjustment_id: string }
         Returns: Json
       }
       rpc_list_closed_order_late_effects_213: {

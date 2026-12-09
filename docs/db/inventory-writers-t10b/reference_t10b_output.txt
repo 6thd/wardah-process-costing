@@ -1,0 +1,174 @@
+== G goods receipt (paper t5 examples, now through the receipt writer)
+PASS G1 0.8 x 1.2562: inventory 1.01: {'1310': Decimal('1.01'), 'GRNI': Decimal('-1.00'), 'ROUND': Decimal('-0.01')}
+PASS G1 GRNI counter 1.00 (rounded once, not round2 of 1.0050)
+PASS G1 rounding line credit 0.01
+PASS G2 three receipts at 1.0049: inventory 1.00 / 1.01 / 1.00
+PASS G2 rounding credit 0.01 on the second only
+PASS G3 three lines on two accounts: materials 2.00, packaging 1.00
+PASS G3 counter 3.01 (sum of exact amounts, rejected line excluded), rounding debit 0.01
+RED  G3 today: one line on the GR_RECEIPT debit account for both warehouses (draft): today=('131100', 'draft', Decimal('3.0147')) design=('1310+1320', 'posted', Decimal('3.00'))
+== S delivery note
+PASS S1 delivering the whole bin in three notes leaves value 0
+PASS S1 COGS = inventory credit per note, no rounding line: ({'1330': Decimal('-3.33'), 'COGS': Decimal('3.33')}, {'1330': Decimal('-3.34'), 'COGS': Decimal('3.34')}, {'1330': Decimal('-3.33'), 'COGS': Decimal('3.33')})
+PASS S1 inventory account back to 0.00
+RED  S1 today: COGS_DELIVERY amount = sum of 6dp cogs, draft, on 135100: today=('135100', 'draft') design=('1330', 'posted')
+== A stock adjustment and its cancellation
+PASS A1 increase and decrease keep their own accounts (no netting): {'1310': Decimal('0.76'), '1320': Decimal('-1.10'), 'ADJ_GAIN': Decimal('-0.76'), 'ADJ_LOSS': Decimal('1.10')}
+RED  A1 today: the net (-0.34) on the decrease account against the one header inventory account: today=('ADJ_LOSS', Decimal('0.34'), 'header account') design=('ADJ_GAIN+ADJ_LOSS', Decimal('-0.76'), Decimal('1.10'), '1310+1320')
+PASS A1 recon zero after the adjustment
+PASS A2 cancellation entry = exact negative of the original: {'1310': Decimal('-0.76'), '1320': Decimal('1.10'), 'ADJ_GAIN': Decimal('0.76'), 'ADJ_LOSS': Decimal('-1.10')}
+PASS A2 bins back to the state before the adjustment
+PASS A3 cancellation after a later movement is refused
+== H historical documents: replay of the old writer, signed (debit +, credit -) (owner reviews 1 and 2)
+PASS H0 both exact values give the same recorded svd 1.0050
+PASS H1 receipt exact 1.00500: posted +1.01 accepted, item +0.0050
+PASS H1 receipt posted +1.00: refused
+PASS H1 receipt reversed (-1.01, credit on inventory): refused
+RED  H1 bound-only rule on 1.00500 posted 1.00: today=explained design=unexplained
+PASS H2 receipt exact 1.00496: posted +1.00 accepted, item -0.0050
+PASS H2 receipt posted +1.01: refused
+PASS H2 receipt reversed (-1.00): refused
+RED  H2 bound-only rule on 1.00496 posted 1.01: today=explained design=unexplained
+PASS H3 a row whose recorded svd the declared price does not reproduce: not replayable, never explained
+PASS H7 receipt without a PO line: the writer passed round6(1.004970 / 1) = 1.004970, not unit_cost 1.0050; posted +1.00 accepted, item -0.0050
+RED  H7 replay from goods_receipt_lines.unit_cost (4dp) refuses the correct +1.00: today=unexplained design=historical_rounding
+PASS H4 delivery 1 of 3 at 10.0000: posted -3.33 accepted, item +0.0033 (svd -3.3333)
+PASS H4 delivery posted -3.34: refused
+PASS H4 delivery reversed (+3.33, debit on inventory): refused
+RED  H4 the 1d48e6f replay accepts the reversed +3.33 (item 6.6633): today=historical_rounding design=unexplained
+PASS H8 delivery 3 of 6 at 10.0001: 214 order gives rate 1.6666833333333333, cogs 5.0000499999999999, svd -5.0000; posted -5.00 accepted, item 0.0000
+RED  H8 the 1d48e6f order qty x value / qty gives svd -5.0001 and calls the genuine document not replayable: today=not_replayable design=historical_rounding
+PASS H5 adjustment net -0.3433: replay -0.34 (credit on inventory); posted -0.34 accepted, item +0.0033
+PASS H5 adjustment posted -0.35: refused
+PASS H5 adjustment reversed (+0.34): refused
+RED  H5 the 1d48e6f rule (abs) refused the correct -0.34: today=unexplained design=historical_rounding
+RED  H5 the 1d48e6f rule accepted the reversed +0.34 as rounding 0.6833: today=('historical_rounding', Decimal('0.6833')) design=unexplained
+PASS H5b adjustment net +0.7612: posted +0.76 accepted, item -0.0012; reversed -0.76 refused
+PASS H6 cancel of H5: posted +0.34 accepted, item -0.0033 (svd +0.3433); reversed -0.34 refused
+PASS H6b cancel of H5b: posted -0.76 accepted, item +0.0012; reversed +0.76 refused
+RED  H6b the 1d48e6f rule (replay = |original|) refused the correct -0.76: today=unexplained design=historical_rounding
+== E historical movement = entry_seq IS NULL OR entry_seq <= cutover_seq (owner review 2)
+PASS E1 entry_seq = cutover_seq (100) is historical
+RED  E1 the 1d48e6f wording 'before cutover_seq' (entry_seq < cutover_seq) leaves row 100 out: today=False design=True
+PASS E2 entry_seq NULL (row older than 212) is historical
+RED  E2 a plain SQL comparison (NULL <= 100 is NULL, not true) leaves the NULL row out: today=False design=True
+PASS E3 entry_seq 101 is not historical
+PASS E4 rows at entry_seq = cutover_seq: cancel refused STOCK_ADJUSTMENT_CANCEL_BEFORE_CUTOVER, no trace
+PASS E5 rows with entry_seq NULL: cancel refused STOCK_ADJUSTMENT_CANCEL_BEFORE_CUTOVER, no trace
+PASS E7 a document with rows on both sides of the cutover is refused INVENTORY_DOC_SPANS_CUTOVER
+PASS E6 an adjustment written after the cutover (entry_seq 102) cancels normally
+== C cancellation of a pre-cutover adjustment in p2 (owner review 1)
+RED  C1 plain cancellation in p2 leaves the P&L split wrong (loss, gain): today=(Decimal('-0.76'), Decimal('0.76')) design=(Decimal('0.34'), Decimal('0'))
+PASS C1 refused STOCK_ADJUSTMENT_CANCEL_BEFORE_CUTOVER
+PASS C2 linked correction posts as an ordinary P2 adjustment at today's values: {'1310': Decimal('-0.75'), '1320': Decimal('1.10'), 'ADJ_GAIN': Decimal('-1.10'), 'ADJ_LOSS': Decimal('0.75')}
+PASS C2 the correction is linked to the original, which stays as it is
+PASS C3 a correction of a non pre-cutover adjustment is refused
+== Z ALL_LINES_ZERO (214 contract) on a 0.0040 document (owner review 1)
+PASS Z1 receipt of 0.0040: svd 0.0040, gl_amount 0.00, GRNI 0.00, no rounding: no entry
+PASS Z1 registered once as ALL_LINES_ZERO and audited
+PASS Z1 recon zero and rounding identity zero
+PASS Z2 the same document cannot be posted twice
+RED  Z2 the 214 poster keeps no record of a zero posting (records): today=0 design=1
+PASS Z3 second 0.0040: bin 0.0080 rounds to 0.01: inventory 0.01, GRNI 0.00, rounding credit 0.01: {'1310': Decimal('0.01'), 'ROUND': Decimal('-0.01')}
+PASS Z3 recon zero and rounding identity zero
+PASS Z4 a zero document in a closed period is refused, with no trace
+PASS Z5 delivery of 1 of 2 units of the 0.0080 bin (0.0040): gl -0.01 (0.01 -> 0.00), COGS 0.01: [('1310', Decimal('-0.01')), ('COGS', Decimal('0.01'))]
+== I re-request with the same key vs a second posting of the same document (owner review 2)
+PASS I1 same key, same request, posted document: the first result is returned, nothing new written
+RED  I1 1d48e6f sent the re-request to the poster again (refused): today=INVENTORY_DOC_ALREADY_POSTED design=replay
+PASS I2 same key, same request, ALL_LINES_ZERO document: ALL_LINES_ZERO returned from the register, no new row, entry, register or audit row
+RED  I2 1d48e6f refused the ALL_LINES_ZERO re-request: today=INVENTORY_DOC_ALREADY_POSTED design=replay
+PASS I3 a second posting of a posted document is refused INVENTORY_DOC_ALREADY_POSTED, nothing written
+PASS I4 a second posting of an ALL_LINES_ZERO document is refused, no second audit row
+PASS I5 same key with another request is refused IDEMPOTENCY_KEY_REUSED (existing check), nothing written
+PASS I8 ALL_LINES_ZERO: the first call and the replay return the same result object (posted false, reason ALL_LINES_ZERO, entry None, side p2)
+RED  I8 92cd2af returned [] on the first call and the text ALL_LINES_ZERO on the replay (first, replay): today=('[]', 'ALL_LINES_ZERO') design=('same object', 'same object')
+PASS I6 receipt posted before the cutover, same key after p2: the legacy result from the document, side before_cutover; no SLE row, entry, register or audit row
+PASS I7 adjustment submitted before the cutover without an entry (|net| 0.0010 -> 0.00, row at entry_seq = cutover_seq), submitted again after p2: posted false, side before_cutover, nothing written
+PASS I9 a p2 document without a register row (impossible state) is refused INVENTORY_DOC_REGISTER_MISSING
+== M historical manual movements: never rounding by size; the source must be proven (owner review 2)
+PASS M1 two manual rows summing 0.0030 with no classification: blocking, not rounding
+RED  M1 1d48e6f put anything below 0.005 into historical rounding: today=historical_rounding design=CUTOVER_MANUAL_MOVEMENT_UNCLASSIFIED
+PASS M2 classified naming S1 and S2, amount 0.00 on 5190: rounding item 0.0030 sourced to S1, S2
+PASS M3 a classification naming only S1: refused (source not proven)
+PASS M4 0.0030 where one row is not reproduced by the 214 bin replay: unexplained, cannot be classified as manual
+RED  M4 1d48e6f treated the same 0.0030 as rounding: today=historical_rounding design=CUTOVER_UNEXPLAINED_DIFFERENCE
+PASS M5 a row of another writer inside the amount: unexplained (it is not a manual movement)
+PASS M6 a row after cutover_seq is not historical: unexplained
+PASS M7 -12.3456 classified -12.35 on 5190: remainder +0.0044 sourced to S3
+PASS M8 the same classified at -12.34 or on the rounding account: refused
+== P rounding components of the cutover, kept at 4dp (owner reviews 3 and 4)
+PASS P1 M2 without a cutover entry: components +0.0030 (opening of bin B) and -0.0030 (manual remainder, S1 S2) kept at 4dp, linked to the cutover, entry_id NULL, sum 0
+RED  P1 inventory_gl_rounding_sources_214 cannot hold them (entry_id NOT NULL, no entry): today=None design=[Decimal('0.0030'), Decimal('-0.0030')]
+PASS P2 M7: control -12.35, classification +12.35, no rounding line; components +0.0044 (opening) and -0.0044 (manual remainder, S3) kept at 4dp with the entry
+RED  P2 numeric(18,2) keeps 0.00 for each of the two components: today=[Decimal('0.00'), Decimal('-0.00')] design=[Decimal('0.0044'), Decimal('-0.0044')]
+PASS P3 components -0.0002, -0.0050, -0.0033, -0.0049, -0.0049, +0.0050, +0.0033 sum to the rounding line -0.0100 exactly (control +0.01)
+RED  P3 rounding each component to 2dp sums to 0.00, not the line -0.01: today=0.00 design=-0.01
+PASS P4 a component beyond 4dp is refused (not rounded silently): CUTOVER_ROUNDING_COMPONENT_SCALE, nothing kept: CUTOVER_ROUNDING_COMPONENT_SCALE
+PASS P5 a missing component (sum no longer the line, rows no longer the sources): CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS P5b components exactly as rebuilt but a forged rounding line -0.02 in the entry: the sum check stays independent: CUTOVER_FINAL_CHECK_FAILED, nothing kept: CUTOVER_FINAL_CHECK_FAILED
+== Q evidence of the rounding components: stored vs rebuilt, both ways, with repetition (owner review 4)
+PASS Q1 both P1 components deleted (empty list, expected not empty): the sum still equals the line (0)
+PASS Q1 both P1 components deleted (empty list, expected not empty): CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS Q2 source of bin B replaced by a fictitious bin X: the sum still equals the line (0)
+PASS Q2 source of bin B replaced by a fictitious bin X: CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS Q3 both P1 components stored twice: the sum still equals the line (0)
+PASS Q3 both P1 components stored twice: CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS Q4 both P1 signs reversed, sum still 0: the sum still equals the line (0)
+PASS Q4 both P1 signs reversed, sum still 0: CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS Q5 the opposite P3 pair -0.0050 / +0.0050 deleted, total still -0.0100: the sum still equals the line (-0.01)
+PASS Q5 the opposite P3 pair -0.0050 / +0.0050 deleted, total still -0.0100: CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS Q6 SLE ids S1,S2 changed to S1,S9, same amount: the sum still equals the line (0)
+PASS Q6 SLE ids S1,S2 changed to S1,S9, same amount: CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS Q7 kind manual_remainder changed to historical_document, same amount: the sum still equals the line (0)
+PASS Q7 kind manual_remainder changed to historical_document, same amount: CUTOVER_ROUNDING_COMPONENTS_MISMATCH, nothing kept: CUTOVER_ROUNDING_COMPONENTS_MISMATCH
+PASS Q8 an empty list is accepted only when nothing is expected: a cutover with no rounding at all
+PASS Q9 positive control: the rows exactly as rebuilt are accepted (P1, P3, two cutovers in one table)
+== L link of every component to its organization, cutover and entry (owner review 5)
+PASS L1 P1 (no cutover entry): one component linked to another entry JE-OTHER: the rows still equal the rebuilt components and the sum the line
+PASS L1 P1 (no cutover entry): one component linked to another entry JE-OTHER: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L2 P2 (cutover entry JE-CUT-1): entry_id removed (NULL) from one component: the rows still equal the rebuilt components and the sum the line
+PASS L2 P2 (cutover entry JE-CUT-1): entry_id removed (NULL) from one component: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L3 P3 (cutover entry JE-CUT-1): entry_id of one component replaced by JE-OTHER: the rows still equal the rebuilt components and the sum the line
+PASS L3 P3 (cutover entry JE-CUT-1): entry_id of one component replaced by JE-OTHER: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L4 IS NOT DISTINCT FROM: P1 without an entry keeps entry_id NULL on both rows and is accepted
+RED  L4 a plain = would refuse the correct NULL = NULL (NULL = NULL is not true): today=False design=True
+PASS L5 isolation: ORG-B's committed cutover (7 rows) does not enter ORG-A's checks; ORG-A's P1 is accepted with its own 2 rows, and ORG-B's rows are unchanged
+PASS L6 isolation: ORG-A's components written under ORG-B: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L7 isolation: a copy of each ORG-A component also written into ORG-B's cutover (ORG-A's own rows complete): CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS L8 a component written under another cutover id: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH, everything rolled back: CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH
+PASS P6 300 random cutovers (receipts and classified manual moves, positive and negative): every component at 4dp, sum = the 2dp rounding line, rows = rebuilt; two amounts swapped between sources (same sum) refused: cutovers without an entry 62
+RED  P6 components stored at 2dp (numeric(18,2)) no longer add up to the line (cutovers of 300): today=broken in 147 design=broken in 0
+== R random documents: recon and rounding identity after every document
+PASS R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity: largest rounding balance 0.06
+== W two delivery writers on one bin, the writer named per row, the alignment row (owner 2026-12-09 15:24, D1/D2)
+PASS W1 both arithmetics give svd -995.0100 but leave different bins: pre-214 995.0100, 214 995.0099: -995.0100 995.0100 995.0099
+PASS W2 the recorded stock_value names the writer: 995.0100 -> pre_214, 995.0099 -> 214
+PASS W3 no tolerance: svd -995.0101 or bin 995.0101 fits neither writer (unexplained)
+PASS W4 the bin holds 995.0100, the sum of svd is 995.0099: a drift of 0.0001 left by the real writer: 995.0100 995.0099
+RED  W5 without the alignment row the SLE sum is not the bin (cutover / after full issue / after receipt): today=['995.0099', '-0.0001', '29.9999'] design=['995.0100', '0.0000', '30.0000']
+PASS W6 with the alignment row every SLE-sum consumer equals the bin at the three points (995.0100, 0, 30): ['995.0100', '0.0000', '30.0000']
+PASS W7 mixed history on one bin: row 1 pre_214, row 2 214; both explained, bin 994.5099: 994.5099
+RED  W8 the 214 bin replay (one arithmetic, the pre-214 order) rejects the same history (replay 994.5100): today=False design=True
+PASS W9 a row both arithmetics reproduce is 'either'; between the eras it stays 'either'; after the first 214 row it is 214
+PASS W10 order conflict: a pre_214 row after a 214 row names no writer for either row (not explained)
+PASS W11 the delivery replay of a pre_214 row: posted -round2(round6(cogs)) = -995.01; item = -995.01 - (-995.0100) = 0
+PASS W12 issue_value_difference -0.000033 kept at 6dp (4dp would lose it); inventory kinds refuse a 5th decimal
+== X owner review of 2026-12-09 20:04Z on abf1813 (P1-1..P2-3) and decisions 1-3
+PASS X1 P1-1 both writers reproduce the row (svd -1.0050, bin 2.0099); their entries differ (-1.00 / -1.01): ((Decimal('-1.0050'), Decimal('2.0099'), Decimal('-1.00')), (Decimal('-1.0050'), Decimal('2.0099'), Decimal('-1.01')))
+RED  X2 P1-1 on abf1813 the entry under audit chose the formula: both -1.00 and -1.01 were accepted: today=['historical_rounding', 'historical_rounding'] design=['writer_ambiguous', 'writer_ambiguous']
+PASS X3 P1-1 neither entry is accepted by itself: writer_ambiguous (blocking) for -1.00 and for -1.01
+PASS X4 P1-1 2 of 3: both writers give -2.01: the whole document result agrees, explained automatically
+PASS X5 P1-1 with an attestation the named writer must give the entry: pre_214 + -1.00 explained, 214 + -1.00 not
+RED  X6 P1-2 on abf1813 an opening on day 1 carrying the day-10 receipt: GL 16.00 on days 1 and 5 against SLE 10: today=['6.00', '6.00'] design=['0.00', '0.00']
+PASS X7 P1-2 any movement dated on or after the cutover date blocks (CUTOVER_HISTORY_AFTER_CUTOVER_DATE)
+PASS X8 P1-2 valid order (cutover, then the receipt in p2): GL = SLE on days 1, 5, 10 and 15: {1: Decimal('10.00'), 5: Decimal('10.00'), 10: Decimal('16.00'), 15: Decimal('16.00')}
+PASS X9 P1-3 two accounts: shares 1.00 and 2.67 = the entry 3.67; item 0.0034 sourced to both rows
+RED  X10 P2-3 two offsetting rows (+0.5000 / -0.5000) net zero: abf1813 let them pass: today=False design=True
+PASS X11 P2-3 an account residual equal to the group's sum does not lift the block (the rows stay blocking)
+PASS X12 decision 1: amount = round2(rows) = the entry's net on the account (11.01); remainder 0.0050 on the rows
+PASS X13 decision 3: 2dp only, no tolerance: 11.0050 is not a halala amount, 11.02 is not the rows' amount
+RED  X14 P2-1 on abf1813 an order price edit after the receipt (1.0050 -> 2.0000) changed the replay (3.02 -> 6.00): today=6.00 design=3.02
+PASS X15 P2-1 the replay from the receipt line stays 3.02 after the edit; non-PO lines keep H7 (round6 / factor)
+PASS X16 P2-2 the request fingerprint: same request in another order = same; other date / amount / reason = other
+ALL PASS (158 checks)
