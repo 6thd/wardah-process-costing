@@ -1322,7 +1322,7 @@ check("W12 issue_value_difference -0.000033 kept at 6dp (4dp would lose it); inv
 section("X owner review of 2026-12-09 20:04Z on abf1813 (P1-1..P2-3) and decisions 1-3")
 
 
-def r6(x):
+def round6(x):
     return x.quantize(D("0.000001"), rounding=ROUND_HALF_UP)
 
 
@@ -1331,7 +1331,7 @@ def doc_replay_delivery(v, qty, q):
     pre-214 = -round2(round6(q x rate)); 214 = round2 of its own svd row (gl_amount, P2)."""
     s_pre, a_pre, cogs_pre = out_pre214(v, qty, q)
     s_214, a_214, _ = out_214(v, qty, q)
-    return (s_pre, a_pre, -r2(r6(cogs_pre))), (s_214, a_214, r2(s_214))
+    return (s_pre, a_pre, -r2(round6(cogs_pre))), (s_214, a_214, r2(s_214))
 
 
 def classify_either(posted, pre, b214, attested=None):
@@ -1419,7 +1419,7 @@ snap, qty = D("1.0050"), D(3)
 red("X14 P2-1 on abf1813 an order price edit after the receipt (1.0050 -> 2.0000) changed the replay (3.02 -> 6.00)",
     r2(qty * D("2.0000")), r2(qty * snap))
 check("X15 P2-1 the replay from the receipt line stays 3.02 after the edit; non-PO lines keep H7 (round6 / factor)",
-      r2(qty * snap) == D("3.02") and r6(D("1.004967") / D(1)) == D("1.004967"))
+      r2(qty * snap) == D("3.02") and round6(D("1.004967") / D(1)) == D("1.004967"))
 
 
 def canon(xs):
