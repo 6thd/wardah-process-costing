@@ -338,6 +338,20 @@ React 18 + TypeScript + Vite، shadcn/ui + Tailwind، Zustand + TanStack Query،
   `docs/db/late-costing-period-213/reference_213.py`. **المراجعة الثالثة (§9 من الـrunbook):** كل كمية تمر بـ213 منتهية
 (`MFG_QUANTITY_NOT_FINITE` على 206/209 والتسويات)، والنص الأبيض وحده مرفوض بتطبيع Unicode واحد (`mfg_text_norm_213`)، ومفتاح مرجع واحد
 `mfg_move_ref_key_213` للفهرس الفريد وفحص التكرار وإعادة الفحص عند الاعتماد (RED على `14b23b9e`). **قبل 214:** قرار OPEN-212-3 (شرط المالك).
+- `sql/migrations/215_manufacturing_completion.sql` +
+  `docs/db/MANUFACTURING_COMPLETION_215_RUNBOOK.md` +
+  `.github/workflows/manufacturing-completion-215-acceptance.yml` — **Migration 215 (في المستودع فقط على فرع Draft PR #353، غير مدموجة
+  وغير مطبّقة؛ بعد 214 بالترتيب فقط)**: إكمال محاسبة التصنيع #230 بتصميم معتمد نهائيًا عند `58f8a33`
+  (`docs/db/MANUFACTURING_COMPLETION_215_DESIGN.md`). ترحيل حسابات 209 المعتمدة (`manufacturing.costing.post` بمنح صريح فقط)، دفتر WIP لكل
+  (أمر، مرحلة)، استلام التام بمطابقة ثلاثية (المعتمد من الحسابات المصدرية = المستند = حركة SLE واحدة)، و`done` فقط عبر
+  `rpc_complete_manufacturing_order_215` (حراس صف وTRUNCATE وفحص مؤجل، كلها ENABLE ALWAYS)، و`stage_costs` تزايدي ومغلق للعملاء. الترحيل
+  يُرفض قبل قطع 214؛ بوابات ت10-ب وق9 قائمة. **اختيارات التنفيذ (منها قيد `stage_costs` الفريد المستبدل بفهرس جزئي و`upsert_stage_cost_core`
+  القديمة، الموقوفة برفض مسمّى `STAGE_COSTS_LEGACY_UPSERT_RETIRED_215` بقرار المالك) في §3 من الـrunbook، والبصمات في §4، والاستثناءات
+الموثقة (حارسا done في حزمة 206، و`posted` المباشر في 209، والحزم السابقة التي تعتمد إصدارات سياسة بلا قواعد استلام — المراجعة 5) في §7.**
+المراجعة 5: قواعد الاستلام جزء من مراجعة المسودة وبصمتها، والإكمال يُرفض مع مدخل معتمد بلا حساب مرحّل (`MFG_COMPLETE_UNCOSTED_ENTRY`)، وكل
+إصدار سياسة بعد 215 يحتاج قاعدة الشركة (الاستثناء للإصدارات المسجلة في `mfg_fg_historical_versions_215` عند التطبيق).
+المراجعة 6: المعتمِد يقرأ القواعد كاملة بالمراجعة وبصمة الاعتماد عبر `rpc_get_mfg_fg_receipt_rules_215`، وإعادة إنشاء المسودة بالمفتاح والمحتوى
+الأصليين بعد إرفاق القواعد إعادةٌ لا تعارض (المقارنة بمحتوى المسودة لا `payload_hash`؛ §3 بند 14). استثناء P2 مؤقت، وإزالته في #354.
 
 ## Baseline
 

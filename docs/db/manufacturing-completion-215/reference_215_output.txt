@@ -1,0 +1,258 @@
+PASS W1 roll: transferred to forming: 7,500.00
+PASS W1 roll: abnormal scrap (period loss): 300.00
+PASS W1 roll: ending WIP (100 u, material 100%, conversion 80%): 1,400.00
+PASS W1 forming: finished goods 500 u: 11,800.00
+PASS W1 forming: unit cost: 23.60
+PASS W2 forming posted before roll: refused MFG_POSTING_SOURCE_NOT_POSTED
+PASS W2 refusal left no trace (entries, SLE): (2, 0)
+PASS W3 Σ incremental inputs (RM + labor + OH): 13,500.00
+PASS W3 RM / labor / OH: ('10,000.00', '2,000.00', '1,500.00')
+PASS W3 outputs FG / ending WIP / abnormal: ('11,800.00', '1,400.00', '300.00')
+PASS W3 FG + WIP + abnormal = inputs: 13,500.00
+PASS W3 GL WIP after posting = ending WIP: 1,400.00
+PASS W3 GL FG = FG bin = SLE: ('11,800.00', '11800.0000', 1)
+PASS W3 GL abnormal loss / labor clearing / OH applied: ('300.00', '2,000.00', '1,500.00')
+PASS W3 the transfer of 7,500.00 writes no journal line (K4): False
+PASS W4 stage_costs incremental Σ = inputs: 13,500.00
+PASS W4 stage_costs transferred-in in its own column: ['0.00', '7,500.00']
+RED  W4 cumulative stage_costs (Σ stage totals) double counts the transfer: rejected=21,000.00 design=13,500.00
+PASS W4 double count = the transferred cost exactly: 7,500.00
+PASS W5 retry, same key: same result: True
+PASS W5 retry: no second SLE, no second journal: (5, 1)
+PASS W5 retry: FG bin unchanged: (Fraction(500, 1), '11800.0000')
+PASS W5 same key, other payload (501 u): refused MFG_POSTING_IDEMPOTENCY_CONFLICT
+PASS W5 new key on a posted calculation: refused STAGE_COST_ALREADY_POSTED
+PASS W5 a duplicate posting is also caught by the per-stage WIP check (second layer): refused MFG_WIP_STAGE_RECON_MISMATCH
+RED  W5 retry without an idempotency record: FG SLE rows: rejected=2 design=1
+RED  W5 retry without an idempotency record: FG value: rejected=23600.0000 design=11800.0000
+PASS W6 completion with 100 u in roll WIP: refused MFG_COMPLETE_WIP_REMAINS
+PASS W6 order stays in_progress: in_progress
+PASS W7 roll December transferred (1,400.00 carried + 100.00 added): 1,500.00
+PASS W7 forming December FG 100 u (1,500.00 + 760.00 + 100.00): 2,360.00
+PASS W7 completion by a member without orders.complete: refused MFG_ORDER_COMPLETE_DENIED
+PASS W7 order done; FG 600 u / 14,160.00: ('done', Fraction(600, 1), '14,160.00')
+PASS W7 GL WIP = 0 after the last receipt: 0
+PASS W7 all inputs = FG + abnormal: 14,460.00
+PASS W7 completion replay returns the same result: True
+PASS W7 second completion with a new key: refused MFG_ORDER_ALREADY_DONE
+PASS D1 non-inventory lines dated at the end of the costing period (Nov open): ['2026-11-30']
+PASS D1 FG receipt dated by its SLE (posting day): ('2026-12-08', '2026-12-08')
+PASS D1 inventory GL = SLE at every date (Nov 30: FG 0; Dec 8: 11,800.00): (0, '11,800.00')
+PASS D1 GL WIP at Nov 30: 13,200.00
+PASS D1 named item at Nov 30: Nov FG received Dec 8: 11,800.00
+PASS D1 named item gone after Dec 8: 0.00
+RED  D1 option (a): FG GL at Nov 30 vs SLE at Nov 30: rejected=11,800.00 design=0.00
+PASS D2 Nov closed: non-inventory lines move to the first open date: 2026-12-01
+PASS D3 no accounting period for the costing month (213 M4): refused ACCOUNTING_PERIOD_UNDEFINED
+PASS D3 refusal left no trace: (0, 'approved')
+PASS D4 FG receipt day in a closed period: whole posting refused: refused PERIOD_CLOSED
+PASS D4 nothing written (no labor lines, no SLE): (3, 0, 'approved')
+PASS A1 member without any key: refused MFG_COSTING_POST_DENIED
+PASS A2 org admin without an explicit grant (no bypass): refused MFG_COSTING_POST_DENIED
+PASS A3 the calculation's saver (R4): refused MFG_COSTING_POST_SELF_DENIED
+PASS A4 revoked grant: refused MFG_COSTING_POST_DENIED
+PASS A5 before the 214 inventory cutover: refused MFG_POSTING_REQUIRES_INVENTORY_CUTOVER
+PASS A6 calculation not approved: refused STAGE_COST_NOT_APPROVED
+PASS A7 approved but its live inputs changed: refused STAGE_COST_SOURCE_INPUTS_CHANGED
+PASS M1 legacy seed 77 (per-stage WIP 134100/134500, abnormal credit to FG): ['MFG_WIP_ACCOUNT_DIVERGENT']
+PASS M2 abnormal > 0 without ABNORMAL_SCRAP: ['ABNORMAL_SCRAP_MAPPING_MISSING']
+PASS M2 abnormal = 0 without ABNORMAL_SCRAP passes: []
+PASS M3 posting with the seed-77 mapping: refused MFG_WIP_ACCOUNT_DIVERGENT
+PASS C1 stage 1 transferred (good 90 + normal scrap 8 absorbed): 1,274.00
+PASS C1 stage 1 abnormal 2 u: 26.00
+PASS C1 FG 90 u: 1,620.00
+PASS C1 on_completion: posting the last stage receives nothing yet: (0, '1,620.00')
+PASS C1 completion by orders.complete alone (on_completion needs costing.post): refused MFG_COSTING_POST_DENIED
+PASS C1 FG SLE +90 @ 18.00: (Fraction(90, 1), '1620.0000')
+PASS C1 invariant FG + WIP + abnormal = 1,646.00: 1,646.00
+PASS C1 GL WIP 0, MO done: (0, 'done')
+RED  C1 legacy 186 completion total (Σ material only): rejected=1,090.00 design=1,620.00
+PASS C1-L variance not approved: refused STAGE_COST_PERIOD_VARIANCE_NOT_APPROVED
+PASS C1-L late labor 120.00: Dr WIP / Cr labor, Dr variance / Cr WIP, dated Dec 31: ('2026-12-31', '120.00', 0)
+PASS C1-L FG untouched, effect settled with its journal: ('1,620.00', 'settled', 'JE7')
+PASS C2 P1 receipt 80 u @ 13.00: (Fraction(80, 1), '1,040.00')
+PASS C2 P1 ending WIP stays valued: 230.00
+PASS C2 completion after P1: refused MFG_COMPLETE_WIP_REMAINS
+RED  C2 legacy completion at P1 (1,000 / 80 = 12.50 per unit, WIP lost): rejected=12.50 design=13.00
+PASS C2 P2 receipt 20 u = 260.00; total 1,300.00; done: ('260.00', '1,300.00', 'done')
+PASS C2 two receipt events, two SLE rows: 2
+PASS C2 on_completion: P1 posts labor/OH, receives nothing: (0, '1,270.00')
+PASS C2 on_completion: one receipt 100 u / 1,300.00 at completion: (1, Fraction(100, 1), '1300.0000')
+PASS C2 both policies end at the same FG value and WIP 0: (130000, 0)
+PASS N1 before any posting: stage 1 / stage 2 (subledger, engine) = material only: {1: ('6,200.00', '6,200.00'), 2: ('3,800.00', '3,800.00')}
+PASS N1 after roll only: stage 1 holds WIP 1,400.00 + transferred-not-yet-received 7,500.00: {1: ('8,900.00', '8,900.00'), 2: ('3,800.00', '3,800.00')}
+PASS N1 after roll only: GL WIP = Σ stages: 12,700.00
+RED  N1 after roll only: transfer taken out at the draw (first draft) vs GL WIP: rejected=5,200.00 design=12,700.00
+PASS N1 after forming: stage 1 = ending WIP, stage 2 = 0 (FG received): {1: ('1,400.00', '1,400.00'), 2: ('0.00', '0.00')}
+PASS N1 after roll December only: {1: ('1,500.00', '1,500.00'), 2: ('760.00', '760.00')}
+PASS N1 after forming December: both stages 0: {1: ('0.00', '0.00'), 2: ('0.00', '0.00')}
+PASS N1 single-stage order after P1: stage = ending WIP 230.00: {1: ('230.00', '230.00')}
+PASS N1 a WIP line on the wrong stage: the posting is refused: refused MFG_WIP_STAGE_RECON_MISMATCH
+PASS N1 refused posting left no trace (entries, state, stage rows): (2, 'approved', 2)
+RED  N1 total-only reconciliation hides the wrong stage (total difference vs stage differences): rejected=0.00 design=-1,700.00 / 1,700.00
+PASS N1 the hidden stage differences: ('-1,700.00', '1,700.00')
+PASS N2 the key record binds operation, target and actor: ('post', 'W-S1-NOV', 'u-poster')
+PASS N2 same key, same caller: replay: True
+PASS N2 replay by a member without the key: refused MFG_COSTING_POST_DENIED
+PASS N2 replay by another authorized poster: refused MFG_IDEMPOTENCY_KEY_REUSED
+PASS N2 same key on another calculation: refused MFG_IDEMPOTENCY_KEY_REUSED
+PASS N2 a posting key reused for a completion: refused MFG_IDEMPOTENCY_KEY_REUSED
+PASS N2 replay after the grant is revoked: refused MFG_COSTING_POST_DENIED
+PASS N2 refused calls reserved no key, wrote nothing: (['k1'], 3, 0)
+PASS N2 the same key text in another organization is its own key: True
+RED  N2 first draft (key looked up before authority): a member without the key gets the result: rejected=result returned design=MFG_COSTING_POST_DENIED
+PASS N2 completion key of MO-A reused for MO-B: refused MFG_IDEMPOTENCY_KEY_REUSED
+PASS N2 MO-B untouched: in_progress
+RED  N2 first draft: MO-B's completion silently returns MO-A's result: rejected=('MO-A', 'in_progress') design=('refused MFG_IDEMPOTENCY_KEY_REUSED', 'in_progress')
+PASS N2 completion replay re-checks the explicit costing.post its receipt needed: refused MFG_COSTING_POST_DENIED
+PASS N3 every entry on a control account is registered, 215 ones with a 215 source: ['material_issue', 'mfg_fg_receipt', 'mfg_stage_posting']
+PASS N3 no 214 pending source left at COMMIT: []
+PASS N3 215 WIP identity: GL WIP = Σ stage subledger: 0.00
+RED  N3 214's WIP identity (GL WIP = Σ cost_material) once 215 has posted: rejected=-8,600.00 design=0.00
+PASS N3 the 214 identity's gap = what 215 added to and took from WIP: -8,600.00
+PASS N3 manual entry on the WIP control (any user, also an org admin): refused INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY
+PASS N3 manual entry on the FG warehouse account: refused INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY
+PASS N3 214 registry CHECK not widened: the posting fails: refused CHECK_VIOLATION
+PASS N3 ... and leaves no trace: (2, 'approved')
+PASS N3 posting inside a transaction that holds another writer's pending SLE: refused MFG_POSTING_FOREIGN_PENDING
+RED  N3 FG receipt through 214's material-issue poster: rounding line: rejected=11,800.00 design=0.00
+RED  N3 seed 77: a manual entry on the packing WIP 134500 escapes the 214 guard (single WIP control: refused): rejected=accepted design=INVENTORY_CONTROL_ACCOUNT_MANUAL_ENTRY
+PASS N3 WIP control account changed after the first 215 posting: refused MFG_WIP_ACCOUNT_CHANGED
+RED  N3 without the pin: GL on the new WIP account vs the order's WIP: rejected=-11,300.00 design=1,400.00
+PASS N4 direct UPDATE status='done' (table owner): MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 rpc_transition_mo_status(...,'done') (grant revoked in 195, body still there): MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 work-order trigger writes 'COMPLETED': MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 legacy create_mo_with_reservation INSERT status 'completed': MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 leaving done: done -> in_progress: MFG_DONE_ORDER_IMMUTABLE
+PASS N4 leaving done: done -> cancelled: MFG_DONE_ORDER_IMMUTABLE
+PASS N4 completion columns on an open order (total_cost): MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 completion columns on a done order: MFG_DONE_ORDER_IMMUTABLE
+PASS N4 forged GUC marker (set_config) then UPDATE done: MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 the 215 marker of MO-3 used for MO-1 in the same transaction: MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 a marker left by an earlier transaction: MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 session_replication_role = replica: MFG_DONE_REQUIRES_COMPLETION_215
+PASS N4 DELETE of a done order: MFG_DONE_ORDER_IMMUTABLE
+PASS N4 TRUNCATE manufacturing_orders: MFG_DONE_ORDER_IMMUTABLE
+PASS N4 a later BEFORE trigger rewrites the status to 'done': MFG_DONE_REQUIRES_COMPLETION_215
+RED  N4 paths the first draft's guard lets through: rejected=11 design=0
+PASS N4 the first draft's open paths (of 15): 11
+PASS N4 the 215 completion itself (row marker + completion row of this transaction): allowed
+PASS N4 ... and the done row is frozen afterwards: MFG_DONE_ORDER_IMMUTABLE
+PASS N4 residual (owner disables the trigger): readiness lists done without a completion row: ['MO-1']
+PASS N5 a late stage move (+5 u) on a done order: refused MFG_LATE_QUANTITY_ON_DONE_ORDER
+PASS N5 nothing written; the quantity effect stays open: (5, 'open', 'approved')
+PASS N5 readiness reports it apart from cost effects: ['MFG_LATE_QUANTITY_ON_DONE_ORDER_OPEN']
+RED  N5 a quantity settled as a cost variance: units that vanish from the order (produced 95, FG 90): rejected=5 design=0
+PASS N5 late labor and a late quantity in the same stage and period: refused MFG_LATE_QUANTITY_ON_DONE_ORDER
+PASS N5 ... both stay open (one calculation per stage and period): ['open', 'open']
+PASS N5 ... readiness lists both kinds: ['MFG_CLOSED_ORDER_EFFECTS_OPEN', 'MFG_LATE_QUANTITY_ON_DONE_ORDER_OPEN']
+PASS N5 a calculation with units on a done order, no effect row: refused MFG_LATE_QUANTITY_ON_DONE_ORDER
+PASS N5 cost only (s4 as approved): settled as a period variance; FG and WIP unchanged: ('settled', '120.00', '1,620.00', 0, [])
+PASS R1 on_period_costing: 1 WIP unit at 0% completion: WIP units / value: (Fraction(1, 1), '0.00')
+PASS R1 on_period_costing: 1 WIP unit at 0% completion: completion refused: refused MFG_COMPLETE_WIP_REMAINS
+PASS R1 on_period_costing: 1 WIP unit at 0% completion: no partial effect: ('in_progress', 3, 1)
+RED  R1 on_period_costing: 1 WIP unit at 0% completion: first draft (WIP judged by value) closes the order with a unit still in WIP: rejected=('done', Fraction(1, 1)) design=('in_progress', Fraction(1, 1))
+PASS R1 on_period_costing: 1 WIP unit whose value rounds to 0.00: WIP units / value: (Fraction(1, 1), '0.00')
+PASS R1 on_period_costing: 1 WIP unit whose value rounds to 0.00: completion refused: refused MFG_COMPLETE_WIP_REMAINS
+PASS R1 on_period_costing: 1 WIP unit whose value rounds to 0.00: no partial effect: ('in_progress', 2, 1)
+RED  R1 on_period_costing: 1 WIP unit whose value rounds to 0.00: first draft (WIP judged by value) closes the order with a unit still in WIP: rejected=('done', Fraction(1, 1)) design=('in_progress', Fraction(1, 1))
+PASS R1 on_period_costing: value without units (50.00 issued after the last calculation): refused MFG_COMPLETE_WIP_VALUE_REMAINS
+PASS R1 on_period_costing: ... no partial effect: ('in_progress', 1, '50.00')
+PASS R1 on_completion: 1 WIP unit at 0% completion: WIP units / value: (Fraction(1, 1), '0.00')
+PASS R1 on_completion: 1 WIP unit at 0% completion: completion refused: refused MFG_COMPLETE_WIP_REMAINS
+PASS R1 on_completion: 1 WIP unit at 0% completion: no partial effect: ('in_progress', 2, 0)
+RED  R1 on_completion: 1 WIP unit at 0% completion: first draft (WIP judged by value) closes the order with a unit still in WIP: rejected=('done', Fraction(1, 1)) design=('in_progress', Fraction(1, 1))
+PASS R1 on_completion: 1 WIP unit whose value rounds to 0.00: WIP units / value: (Fraction(1, 1), '0.00')
+PASS R1 on_completion: 1 WIP unit whose value rounds to 0.00: completion refused: refused MFG_COMPLETE_WIP_REMAINS
+PASS R1 on_completion: 1 WIP unit whose value rounds to 0.00: no partial effect: ('in_progress', 1, 0)
+RED  R1 on_completion: 1 WIP unit whose value rounds to 0.00: first draft (WIP judged by value) closes the order with a unit still in WIP: rejected=('done', Fraction(1, 1)) design=('in_progress', Fraction(1, 1))
+PASS R1 on_completion: value without units (50.00 issued after the last calculation): refused MFG_COMPLETE_WIP_VALUE_REMAINS
+PASS R1 on_completion: ... no partial effect: ('in_progress', 0, '160.00')
+PASS R1 on_period_costing: two stages, last stage clean, stage 1 holds 1 u at 0.00 (units, value by stage): ({1: Fraction(1, 1), 2: Fraction(0, 1)}, 0)
+PASS R1 on_period_costing: two stages: completion refused on stage 1's unit: refused MFG_COMPLETE_WIP_REMAINS
+PASS R1 on_completion: two stages, last stage clean, stage 1 holds 1 u at 0.00 (units, value by stage): ({1: Fraction(1, 1), 2: Fraction(0, 1)}, 0)
+PASS R1 on_completion: two stages: completion refused on stage 1's unit: refused MFG_COMPLETE_WIP_REMAINS
+PASS R2 on_period_costing: period 2 = 100 u at 0.00: (Fraction(100, 1), 0)
+PASS R2 on_period_costing: posting a positive-quantity zero-value output: refused MFG_OUTPUT_ZERO_VALUE_UNSUPPORTED
+PASS R2 on_period_costing: no partial effect (entries, SLE, awaiting, stage_costs, state): (2, 1, 0, 1, 'approved')
+PASS R2 on_period_costing: completion meanwhile: refused MFG_COMPLETE_UNPOSTED_CALCULATION
+PASS R2 on_period_costing: general unit identity alone (output judged by value, zero-value gate off): refused MFG_COMPLETE_FG_UNITS_MISMATCH
+PASS R2 on_period_costing: ... order not done, nothing received for the 100 u: ('in_progress', Fraction(100, 1))
+RED  R2 on_period_costing: first draft completes with 100 u and loses the other 100: rejected=('done', Fraction(100, 1), 100) design=('in_progress', None, 0)
+PASS R2 on_completion: period 2 = 100 u at 0.00: (Fraction(100, 1), 0)
+PASS R2 on_completion: posting a positive-quantity zero-value output: refused MFG_OUTPUT_ZERO_VALUE_UNSUPPORTED
+PASS R2 on_completion: no partial effect (entries, SLE, awaiting, stage_costs, state): (1, 0, 1, 1, 'approved')
+PASS R2 on_completion: completion meanwhile: refused MFG_COMPLETE_UNPOSTED_CALCULATION
+PASS R2 on_completion: general unit identity alone (output judged by value, zero-value gate off): refused MFG_COMPLETE_FG_UNITS_MISMATCH
+PASS R2 on_completion: ... order not done, nothing received for the 100 u: ('in_progress', Fraction(0, 1))
+RED  R2 on_completion: first draft completes with 100 u and loses the other 100: rejected=('done', Fraction(100, 1), 100) design=('in_progress', None, 0)
+PASS R3 the owner's example: last-stage completed units = FG receipt units: (Fraction(500, 1), Fraction(500, 1))
+PASS T on_period_costing: GREEN approved 100 = document 100 = stock row 100 (same org, item, warehouse, reference): (Fraction(100, 1), Fraction(100, 1), Fraction(100, 1), True)
+PASS T on_period_costing: the owner's case: 100 produced, document 100, stock row 99 at the full value: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_period_costing: the owner's case: 100 produced, document 100, stock row 99 at the full value: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row 101 for a document of 100: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_period_costing: stock row 101 for a document of 100: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: document and journal without a stock row: refused MFG_FG_RECEIPT_SLE_MISSING
+PASS T on_period_costing: document and journal without a stock row: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row in another warehouse: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row in another warehouse: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row for another item: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row for another item: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row of another organization: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row of another organization: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: stock row with another reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: stock row with another reference: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'approved'}, 0, {'MO-T': 'in_progress'})
+PASS T on_period_costing: the stock row of another order's receipt reused: refused MFG_FG_RECEIPT_SLE_REUSED
+PASS T on_period_costing: the stock row of another order's receipt reused: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'approved'}, 1, {'MO-A': 'in_progress', 'MO-B': 'in_progress'})
+PASS T on_period_costing: a stock row carrying another receipt's reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_period_costing: a stock row carrying another receipt's reference: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'approved'}, 1, {'MO-A': 'in_progress', 'MO-B': 'in_progress'})
+PASS T on_period_costing: without the check every money identity still holds (GL FG = bin value = 100.00): ('100.00', '100.0000')
+RED  T on_period_costing: without the check the stock holds 99 units at the value of 100 (1.0101 a unit instead of 1.00): rejected=99 design=100
+PASS T on_completion: GREEN approved 100 = document 100 = stock row 100 (same org, item, warehouse, reference): (Fraction(100, 1), Fraction(100, 1), Fraction(100, 1), True)
+PASS T on_completion: the owner's case: 100 produced, document 100, stock row 99 at the full value: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_completion: the owner's case: 100 produced, document 100, stock row 99 at the full value: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row 101 for a document of 100: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS T on_completion: stock row 101 for a document of 100: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: document and journal without a stock row: refused MFG_FG_RECEIPT_SLE_MISSING
+PASS T on_completion: document and journal without a stock row: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row in another warehouse: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row in another warehouse: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row for another item: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row for another item: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row of another organization: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row of another organization: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: stock row with another reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: stock row with another reference: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (1, 0, 0, {}, {'MO-T-P1': 'posted'}, 1, {'MO-T': 'in_progress'})
+PASS T on_completion: the stock row of another order's receipt reused: refused MFG_FG_RECEIPT_SLE_REUSED
+PASS T on_completion: the stock row of another order's receipt reused: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'posted'}, 2, {'MO-A': 'done', 'MO-B': 'in_progress'})
+PASS T on_completion: a stock row carrying another receipt's reference: refused MFG_FG_RECEIPT_SLE_MISMATCH
+PASS T on_completion: a stock row carrying another receipt's reference: full rollback: (3, 1, 1, {('FG-MO-A', 'W-FG'): (Fraction(100, 1), '100.0000')}, {'MO-A-P1': 'posted', 'MO-B-P1': 'posted'}, 2, {'MO-A': 'done', 'MO-B': 'in_progress'})
+PASS T on_completion: without the check every money identity still holds (GL FG = bin value = 100.00): ('100.00', '100.0000')
+RED  T on_completion: without the check the stock holds 99 units at the value of 100 (1.0101 a unit instead of 1.00): rejected=99 design=100
+PASS U1 on_period_costing: GREEN 80 then 20: every document's approved units read from its source calculations: [(['U-P1'], Fraction(80, 1), Fraction(80, 1), Fraction(80, 1)), (['U-P2'], Fraction(20, 1), Fraction(20, 1), Fraction(20, 1))]
+PASS U1 on_period_costing: GREEN order done with 100 units at 100.00: ('done', Fraction(100, 1), 10000)
+PASS U1 on_period_costing: first receipt 79 against approved 80 (its source calculation), although the totals could match later: refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS U1 on_period_costing: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'approved', 'U-P2': 'approved'}, 0, {'MO-U': 'in_progress'})
+PASS U1 on_period_costing: with approved units taken from the document the totals match at completion (100 = 100 = 100): ('done', Fraction(100, 1), Fraction(100, 1))
+RED  U1 on_period_costing: ... and November's receipt carried 79 units at the cost of 80 (80.00, 1.0127 a unit): rejected=(Fraction(79, 1), 8000) design=(Fraction(80, 1), 8000)
+PASS U2 on_period_costing: a second SLE row for the same document (+1 unit at 0.00): refused MFG_FG_RECEIPT_SLE_NOT_UNIQUE
+PASS U2 on_period_costing: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'approved', 'U-P2': 'approved'}, 0, {'MO-U': 'in_progress'})
+PASS U2 on_period_costing: second layer: without the one-row rule, only the document's own pending row is consumed, the extra row's stays: refused INVENTORY_GL_POSTING_MISSING
+PASS U2 on_period_costing: second layer: full rollback: (2, 0, 0, {}, {'U-P1': 'approved', 'U-P2': 'approved'}, 0, {'MO-U': 'in_progress'})
+PASS U2 on_period_costing: with pending.clear() every money identity holds (GL FG = bin value): 80.00
+RED  U2 on_period_costing: ... and the bin holds 81 units for 80 produced: rejected=81 design=80
+PASS U1 on_completion: GREEN 80 then 20: every document's approved units read from its source calculations: [(['U-P1', 'U-P2'], Fraction(100, 1), Fraction(100, 1), Fraction(100, 1))]
+PASS U1 on_completion: GREEN order done with 100 units at 100.00: ('done', Fraction(100, 1), 10000)
+PASS U1 on_completion: the single receipt 99 against approved 100 (80 + 20 read from both source calculations): refused MFG_FG_RECEIPT_QTY_MISMATCH
+PASS U1 on_completion: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'posted', 'U-P2': 'posted'}, 2, {'MO-U': 'in_progress'})
+PASS U2 on_completion: a second SLE row for the same document (+1 unit at 0.00): refused MFG_FG_RECEIPT_SLE_NOT_UNIQUE
+PASS U2 on_completion: full rollback (entries, SLE, documents, bins, states, stage_costs, order): (2, 0, 0, {}, {'U-P1': 'posted', 'U-P2': 'posted'}, 2, {'MO-U': 'in_progress'})
+PASS U2 on_completion: second layer: without the one-row rule, only the document's own pending row is consumed, the extra row's stays: refused INVENTORY_GL_POSTING_MISSING
+PASS U2 on_completion: second layer: full rollback: (2, 0, 0, {}, {'U-P1': 'posted', 'U-P2': 'posted'}, 2, {'MO-U': 'in_progress'})
+PASS U2 on_completion: with pending.clear() every money identity holds (GL FG = bin value): 100.00
+RED  U2 on_completion: ... and the bin holds 101 units for 100 produced: rejected=101 design=100
+PASS P1 receipt of a halala value into a 4-dp bin: gl_amount = value exactly (10,000 random bins), so no rounding line: 0
+PASS P2 500 random two-stage orders: FG + WIP + abnormal = inputs; GL WIP = engine WIP; incremental Σ = inputs: 0
+PASS P2 the cumulative sum double counts in every one of them: True
+PASS P2 the per-stage WIP check ran at the end of every posting and completion: True
+ALL PASS (257 checks)

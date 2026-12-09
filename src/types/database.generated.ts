@@ -4065,6 +4065,7 @@ export type Database = {
           created_at: string | null
           created_by: string | null
           due_date: string | null
+          fg_warehouse_id: string | null
           id: string
           item_id: string | null
           maintenance_version: number
@@ -4091,6 +4092,7 @@ export type Database = {
           created_at?: string | null
           created_by?: string | null
           due_date?: string | null
+          fg_warehouse_id?: string | null
           id?: string
           item_id?: string | null
           maintenance_version?: number
@@ -4117,6 +4119,7 @@ export type Database = {
           created_at?: string | null
           created_by?: string | null
           due_date?: string | null
+          fg_warehouse_id?: string | null
           id?: string
           item_id?: string | null
           maintenance_version?: number
@@ -4135,6 +4138,13 @@ export type Database = {
           work_orders_generated?: boolean | null
         }
         Relationships: [
+          {
+            foreignKeyName: "manufacturing_orders_fg_warehouse_id_fkey"
+            columns: ["fg_warehouse_id"]
+            isOneToOne: false
+            referencedRelation: "warehouses"
+            referencedColumns: ["id"]
+          },
           {
             foreignKeyName: "manufacturing_orders_routing_id_fkey"
             columns: ["routing_id"]
@@ -7122,16 +7132,20 @@ export type Database = {
       }
       stage_costs: {
         Row: {
+          abnormal_cost: number | null
           abnormal_scrap_cost: number | null
           abnormal_scrap_qty: number | null
           batch_id: string | null
+          calc_id: string | null
           created_at: string | null
           created_by: string | null
           current_period_cost: number | null
           dl_cost: number | null
           dm_cost: number | null
+          ending_wip_cost: number | null
           good_qty: number | null
           id: string
+          incremental_cost: number | null
           input_qty: number | null
           is_final: boolean | null
           manufacturing_order_id: string
@@ -7141,13 +7155,18 @@ export type Database = {
           normal_scrap_qty: number | null
           notes: string | null
           org_id: string
+          period_start: string | null
+          period_variance_cost: number | null
+          posting_id: string | null
           regrind_cost: number | null
           regrind_proc_cost: number | null
           rework_qty: number | null
           scrap_qty: number | null
+          stage_id: string | null
           stage_number: number
           total_cost: number | null
           transferred_in: number | null
+          transferred_out_cost: number | null
           unit_cost: number | null
           updated_at: string | null
           updated_by: string | null
@@ -7163,16 +7182,20 @@ export type Database = {
           work_center_id: string | null
         }
         Insert: {
+          abnormal_cost?: number | null
           abnormal_scrap_cost?: number | null
           abnormal_scrap_qty?: number | null
           batch_id?: string | null
+          calc_id?: string | null
           created_at?: string | null
           created_by?: string | null
           current_period_cost?: number | null
           dl_cost?: number | null
           dm_cost?: number | null
+          ending_wip_cost?: number | null
           good_qty?: number | null
           id?: string
+          incremental_cost?: number | null
           input_qty?: number | null
           is_final?: boolean | null
           manufacturing_order_id: string
@@ -7182,13 +7205,18 @@ export type Database = {
           normal_scrap_qty?: number | null
           notes?: string | null
           org_id: string
+          period_start?: string | null
+          period_variance_cost?: number | null
+          posting_id?: string | null
           regrind_cost?: number | null
           regrind_proc_cost?: number | null
           rework_qty?: number | null
           scrap_qty?: number | null
+          stage_id?: string | null
           stage_number: number
           total_cost?: number | null
           transferred_in?: number | null
+          transferred_out_cost?: number | null
           unit_cost?: number | null
           updated_at?: string | null
           updated_by?: string | null
@@ -7204,16 +7232,20 @@ export type Database = {
           work_center_id?: string | null
         }
         Update: {
+          abnormal_cost?: number | null
           abnormal_scrap_cost?: number | null
           abnormal_scrap_qty?: number | null
           batch_id?: string | null
+          calc_id?: string | null
           created_at?: string | null
           created_by?: string | null
           current_period_cost?: number | null
           dl_cost?: number | null
           dm_cost?: number | null
+          ending_wip_cost?: number | null
           good_qty?: number | null
           id?: string
+          incremental_cost?: number | null
           input_qty?: number | null
           is_final?: boolean | null
           manufacturing_order_id?: string
@@ -7223,13 +7255,18 @@ export type Database = {
           normal_scrap_qty?: number | null
           notes?: string | null
           org_id?: string
+          period_start?: string | null
+          period_variance_cost?: number | null
+          posting_id?: string | null
           regrind_cost?: number | null
           regrind_proc_cost?: number | null
           rework_qty?: number | null
           scrap_qty?: number | null
+          stage_id?: string | null
           stage_number?: number
           total_cost?: number | null
           transferred_in?: number | null
+          transferred_out_cost?: number | null
           unit_cost?: number | null
           updated_at?: string | null
           updated_by?: string | null
@@ -7244,7 +7281,15 @@ export type Database = {
           wip_end_qty?: number | null
           work_center_id?: string | null
         }
-        Relationships: []
+        Relationships: [
+          {
+            foreignKeyName: "stage_costs_stage_id_fkey"
+            columns: ["stage_id"]
+            isOneToOne: false
+            referencedRelation: "manufacturing_stages"
+            referencedColumns: ["id"]
+          },
+        ]
       }
       stage_wip_log: {
         Row: {
@@ -10309,6 +10354,7 @@ export type Database = {
           created_at: string | null
           created_by: string | null
           due_date: string | null
+          fg_warehouse_id: string | null
           id: string
           item_id: string | null
           maintenance_version: number
@@ -11003,6 +11049,7 @@ export type Database = {
           created_at: string | null
           created_by: string | null
           due_date: string | null
+          fg_warehouse_id: string | null
           id: string
           item_id: string | null
           maintenance_version: number
@@ -11190,6 +11237,10 @@ export type Database = {
       rpc_close_stage_wip_194: { Args: { p_wip_id: string }; Returns: Json }
       rpc_complete_manufacturing_order: {
         Args: { p_payload: Json }
+        Returns: Json
+      }
+      rpc_complete_manufacturing_order_215: {
+        Args: { p_idempotency_key: string; p_mo_id: string; p_org_id: string }
         Returns: Json
       }
       rpc_consume_material_event: {
@@ -11382,6 +11433,14 @@ export type Database = {
       }
       rpc_get_mfg_cost_policy: { Args: { p_org_id: string }; Returns: Json }
       rpc_get_mfg_cost_policy_205: { Args: { p_org_id: string }; Returns: Json }
+      rpc_get_mfg_fg_receipt_rules_215: {
+        Args: { p_draft_id: string; p_org_id: string }
+        Returns: Json
+      }
+      rpc_get_mo_completion_215: {
+        Args: { p_mo_id: string; p_org_id: string }
+        Returns: Json
+      }
       rpc_get_mo_material_issue_207: {
         Args: { p_mo_id: string; p_org_id: string }
         Returns: Json
@@ -11488,7 +11547,20 @@ export type Database = {
         Returns: Json
       }
       rpc_manual_stock_movement_v2: { Args: { p_payload: Json }; Returns: Json }
+      rpc_mfg_completion_readiness_215: {
+        Args: { p_org_id: string }
+        Returns: Json
+      }
       rpc_permission_snapshot: { Args: { p_org_id: string }; Returns: Json }
+      rpc_pin_mo_fg_receipt_policy_215: {
+        Args: {
+          p_mo_id: string
+          p_option: string
+          p_org_id: string
+          p_reason: string
+        }
+        Returns: Json
+      }
       rpc_post_customer_receipt: {
         Args: { p_receipt_id: string }
         Returns: Json
@@ -11538,8 +11610,26 @@ export type Database = {
         }
         Returns: string
       }
+      rpc_post_mo_period_215: {
+        Args: {
+          p_idempotency_key: string
+          p_mo_id: string
+          p_org_id: string
+          p_period_start: string
+        }
+        Returns: Json
+      }
       rpc_post_payroll_run: { Args: { p_payload: Json }; Returns: Json }
       rpc_post_settlement: { Args: { p_payload: Json }; Returns: Json }
+      rpc_post_stage_cost_215: {
+        Args: {
+          p_calc_id: string
+          p_expected_units?: number
+          p_idempotency_key: string
+          p_org_id: string
+        }
+        Returns: Json
+      }
       rpc_post_supplier_payment: {
         Args: { p_payment_id: string }
         Returns: Json
@@ -11772,6 +11862,10 @@ export type Database = {
         }
         Returns: Json
       }
+      rpc_set_mfg_fg_receipt_rules_215: {
+        Args: { p_draft_id: string; p_org_id: string; p_rules: Json }
+        Returns: Json
+      }
       rpc_set_mfg_issue_policy_207: {
         Args: {
           p_allocation_mode: string
@@ -11785,6 +11879,15 @@ export type Database = {
       }
       rpc_set_mfg_late_entry_window_206: {
         Args: { p_days: number; p_org_id: string; p_reason: string }
+        Returns: Json
+      }
+      rpc_set_mo_fg_warehouse_215: {
+        Args: {
+          p_mo_id: string
+          p_org_id: string
+          p_reason: string
+          p_warehouse_id: string
+        }
         Returns: Json
       }
       rpc_set_mo_quality_hold: {
