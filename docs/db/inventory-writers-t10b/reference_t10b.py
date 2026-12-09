@@ -874,42 +874,61 @@ def execute_cutover(tx, bins, docs, manual, tamper=None, forged_line=None, cutov
           (kind, source, SLE ids, amount), both empty, else CUTOVER_ROUNDING_COMPONENTS_MISMATCH (review 4);
       (b) sum: sum of stored amounts = the rounding line of the entry (0 without one), else CUTOVER_FINAL_CHECK_FAILED.
     Any refusal rolls everything back: no cutover row, no entry, no component."""
-    expected_entry, expected = cutover_rounding(bins, docs, manual)
-    entry = None if expected_entry is None else dict(expected_entry)
-    if entry is not None and forged_line is not None:
-        entry["rounding"] = forged_line
-    stored = list(expected) if tamper is None else tamper(list(expected))
+    entry, stored = _cutover_rows(bins, docs, manual, tamper, forged_line)
     keep = tx.snapshot()
     tx.xact += 1
-    xact = tx.xact
     entry_id = None if entry is None else "JE-" + cutover_id
     try:
         tx.cutovers.append((org, cutover_id))
         if entry is not None:
             tx.entries.append((org, entry_id, entry))
         for kind, src, ids, amt in stored:
-            if amt != r4(amt):
-                raise ValueError("CUTOVER_ROUNDING_COMPONENT_SCALE")
-            if not src or (kind != "opening_rounding" and not ids):
-                raise ValueError("CUTOVER_ROUNDING_COMPONENT_SOURCE_MISSING")
-            tx.insert_component(dict(org_id=org, cutover_id=cutover_id, entry_id=entry_id, xact=xact,
+            _check_component(kind, src, ids, amt)
+            tx.insert_component(dict(org_id=org, cutover_id=cutover_id, entry_id=entry_id, xact=tx.xact,
                                      kind=kind, source=src, sle_ids=ids, amount=amt))
-        for c in tx.components:
-            if c["xact"] == xact and (c["org_id"] != org or c["cutover_id"] != cutover_id
-                                      or not not_distinct(c["entry_id"], entry_id)):
-                raise ValueError("CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH")
+        _check_links(tx, org, cutover_id, entry_id)
         own = [c for c in tx.components if c["org_id"] == org and c["cutover_id"] == cutover_id]
-        mine = [(c["kind"], c["source"], c["sle_ids"], c["amount"]) for c in own]
-        rebuilt = cutover_rounding(bins, docs, manual)[1]
-        if multiset_minus(mine, rebuilt) or multiset_minus(rebuilt, mine):
-            raise ValueError("CUTOVER_ROUNDING_COMPONENTS_MISMATCH")
-        line = D(0) if entry is None else entry["rounding"]
-        if sum((c[3] for c in mine), D(0)) != line:
-            raise ValueError("CUTOVER_FINAL_CHECK_FAILED")
+        _check_evidence_and_sum(own, cutover_rounding(bins, docs, manual)[1], entry)
         return entry, own
     except ValueError:
         tx.cutovers, tx.entries, tx.components = keep
         raise
+
+
+def _cutover_rows(bins, docs, manual, tamper, forged_line):
+    """The entry and the component rows the execution will write, with the test defects applied."""
+    expected_entry, expected = cutover_rounding(bins, docs, manual)
+    entry = None if expected_entry is None else dict(expected_entry)
+    if entry is not None and forged_line is not None:
+        entry["rounding"] = forged_line
+    return entry, (list(expected) if tamper is None else tamper(list(expected)))
+
+
+def _check_component(kind, src, ids, amt):
+    """Row checks before insert: four decimals and a source."""
+    if amt != r4(amt):
+        raise ValueError("CUTOVER_ROUNDING_COMPONENT_SCALE")
+    if not src or (kind != "opening_rounding" and not ids):
+        raise ValueError("CUTOVER_ROUNDING_COMPONENT_SOURCE_MISSING")
+
+
+def _check_links(tx, org, cutover_id, entry_id):
+    """(c) every row written by this transaction belongs to this org and cutover, entry_id IS NOT DISTINCT FROM."""
+    for c in tx.components:
+        if c["xact"] != tx.xact:
+            continue
+        if c["org_id"] != org or c["cutover_id"] != cutover_id or not not_distinct(c["entry_id"], entry_id):
+            raise ValueError("CUTOVER_ROUNDING_COMPONENT_LINK_MISMATCH")
+
+
+def _check_evidence_and_sum(own, rebuilt, entry):
+    """(a) stored = rebuilt both ways with duplicates; (b) sum = rounding line (0 without an entry)."""
+    mine = [(c["kind"], c["source"], c["sle_ids"], c["amount"]) for c in own]
+    if multiset_minus(mine, rebuilt) or multiset_minus(rebuilt, mine):
+        raise ValueError("CUTOVER_ROUNDING_COMPONENTS_MISMATCH")
+    line = D(0) if entry is None else entry["rounding"]
+    if sum((c[3] for c in mine), D(0)) != line:
+        raise ValueError("CUTOVER_FINAL_CHECK_FAILED")
 
 
 def not_distinct(a, b):
