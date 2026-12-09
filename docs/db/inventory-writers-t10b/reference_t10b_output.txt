@@ -1,0 +1,28 @@
+== G goods receipt (paper t5 examples, now through the receipt writer)
+PASS G1 0.8 x 1.2562: inventory 1.01: {'1310': Decimal('1.01'), 'GRNI': Decimal('-1.00'), 'ROUND': Decimal('-0.01')}
+PASS G1 GRNI counter 1.00 (rounded once, not round2 of 1.0050)
+PASS G1 rounding line credit 0.01
+PASS G2 three receipts at 1.0049: inventory 1.00 / 1.01 / 1.00
+PASS G2 rounding credit 0.01 on the second only
+PASS G3 three lines on two accounts: materials 2.00, packaging 1.00
+PASS G3 counter 3.01 (sum of exact amounts, rejected line excluded), rounding debit 0.01
+RED  G3 today: one line on the GR_RECEIPT debit account for both warehouses (draft): today=('131100', 'draft', Decimal('3.0147')) design=('1310+1320', 'posted', Decimal('3.00'))
+== S delivery note
+PASS S1 delivering the whole bin in three notes leaves value 0
+PASS S1 COGS = inventory credit per note, no rounding line: ({'1330': Decimal('-3.33'), 'COGS': Decimal('3.33')}, {'1330': Decimal('-3.34'), 'COGS': Decimal('3.34')}, {'1330': Decimal('-3.33'), 'COGS': Decimal('3.33')})
+PASS S1 inventory account back to 0.00
+RED  S1 today: COGS_DELIVERY amount = sum of 6dp cogs, draft, on 135100: today=('135100', 'draft') design=('1330', 'posted')
+== A stock adjustment and its cancellation
+PASS A1 increase and decrease keep their own accounts (no netting): {'1310': Decimal('0.76'), '1320': Decimal('-1.10'), 'ADJ_GAIN': Decimal('-0.76'), 'ADJ_LOSS': Decimal('1.10')}
+RED  A1 today: the net (-0.34) on the decrease account against the one header inventory account: today=('ADJ_LOSS', Decimal('0.34'), 'header account') design=('ADJ_GAIN+ADJ_LOSS', Decimal('-0.76'), Decimal('1.10'), '1310+1320')
+PASS A1 recon zero after the adjustment
+PASS A2 cancellation entry = exact negative of the original: {'1310': Decimal('-0.76'), '1320': Decimal('1.10'), 'ADJ_GAIN': Decimal('0.76'), 'ADJ_LOSS': Decimal('-1.10')}
+PASS A2 bins back to the state before the adjustment
+PASS A3 cancellation after a later movement is refused
+== H historical document rounding (cutover report item, separated from unexplained)
+PASS H1 posted 3.01 vs rows 3.0147: historical rounding -0.0047, explained
+PASS H2 forged 3.03: stays unexplained (0.0153), never absorbed
+PASS H3 receipt with no posted entry (draft): not rounding, a named unposted-document item
+== R random documents: recon and rounding identity after every document
+PASS R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity: largest rounding balance 0.06
+ALL PASS (22 checks)
