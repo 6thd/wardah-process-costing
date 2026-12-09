@@ -19,19 +19,44 @@ PASS A1 recon zero after the adjustment
 PASS A2 cancellation entry = exact negative of the original: {'1310': Decimal('-0.76'), '1320': Decimal('1.10'), 'ADJ_GAIN': Decimal('0.76'), 'ADJ_LOSS': Decimal('-1.10')}
 PASS A2 bins back to the state before the adjustment
 PASS A3 cancellation after a later movement is refused
-== H historical documents: replay of the old writer from the exact document value (owner review 1)
+== H historical documents: replay of the old writer, signed (debit +, credit -) (owner reviews 1 and 2)
 PASS H0 both exact values give the same recorded svd 1.0050
-PASS H1 exact 1.00500: the old writer posted 1.01; accepted with item +0.0050
-PASS H1 exact 1.00500 posted 1.00: refused (unexplained)
+PASS H1 receipt exact 1.00500: posted +1.01 accepted, item +0.0050
+PASS H1 receipt posted +1.00: refused
+PASS H1 receipt reversed (-1.01, credit on inventory): refused
 RED  H1 bound-only rule on 1.00500 posted 1.00: today=explained design=unexplained
-PASS H2 exact 1.00496: the old writer posted 1.00; accepted with item -0.0050
-PASS H2 exact 1.00496 posted 1.01: refused (unexplained)
+PASS H2 receipt exact 1.00496: posted +1.00 accepted, item -0.0050
+PASS H2 receipt posted +1.01: refused
+PASS H2 receipt reversed (-1.00): refused
 RED  H2 bound-only rule on 1.00496 posted 1.01: today=explained design=unexplained
 PASS H3 a row whose recorded svd the declared price does not reproduce: not replayable, never explained
-PASS H4 delivery 1 of 3 at 10.0000: replay 3.33 (round6 cogs 3.333333), item 3.33 - 3.3333
-PASS H4 delivery posted 3.34: refused
-PASS H5 adjustment net -0.3433: replay 0.34 on each side; 0.35 refused
-PASS H6 cancellation: replay = the original's posted lines negated (0.34 back), anything else refused
+PASS H7 receipt without a PO line: the writer passed round6(1.004970 / 1) = 1.004970, not unit_cost 1.0050; posted +1.00 accepted, item -0.0050
+RED  H7 replay from goods_receipt_lines.unit_cost (4dp) refuses the correct +1.00: today=unexplained design=historical_rounding
+PASS H4 delivery 1 of 3 at 10.0000: posted -3.33 accepted, item +0.0033 (svd -3.3333)
+PASS H4 delivery posted -3.34: refused
+PASS H4 delivery reversed (+3.33, debit on inventory): refused
+RED  H4 the 1d48e6f replay accepts the reversed +3.33 (item 6.6633): today=historical_rounding design=unexplained
+PASS H8 delivery 3 of 6 at 10.0001: 214 order gives rate 1.6666833333333333, cogs 5.0000499999999999, svd -5.0000; posted -5.00 accepted, item 0.0000
+RED  H8 the 1d48e6f order qty x value / qty gives svd -5.0001 and calls the genuine document not replayable: today=not_replayable design=historical_rounding
+PASS H5 adjustment net -0.3433: replay -0.34 (credit on inventory); posted -0.34 accepted, item +0.0033
+PASS H5 adjustment posted -0.35: refused
+PASS H5 adjustment reversed (+0.34): refused
+RED  H5 the 1d48e6f rule (abs) refused the correct -0.34: today=unexplained design=historical_rounding
+RED  H5 the 1d48e6f rule accepted the reversed +0.34 as rounding 0.6833: today=('historical_rounding', Decimal('0.6833')) design=unexplained
+PASS H5b adjustment net +0.7612: posted +0.76 accepted, item -0.0012; reversed -0.76 refused
+PASS H6 cancel of H5: posted +0.34 accepted, item -0.0033 (svd +0.3433); reversed -0.34 refused
+PASS H6b cancel of H5b: posted -0.76 accepted, item +0.0012; reversed +0.76 refused
+RED  H6b the 1d48e6f rule (replay = |original|) refused the correct -0.76: today=unexplained design=historical_rounding
+== E historical movement = entry_seq IS NULL OR entry_seq <= cutover_seq (owner review 2)
+PASS E1 entry_seq = cutover_seq (100) is historical
+RED  E1 the 1d48e6f wording 'before cutover_seq' (entry_seq < cutover_seq) leaves row 100 out: today=False design=True
+PASS E2 entry_seq NULL (row older than 212) is historical
+RED  E2 a plain SQL comparison (NULL <= 100 is NULL, not true) leaves the NULL row out: today=False design=True
+PASS E3 entry_seq 101 is not historical
+PASS E4 rows at entry_seq = cutover_seq: cancel refused STOCK_ADJUSTMENT_CANCEL_BEFORE_CUTOVER, no trace
+PASS E5 rows with entry_seq NULL: cancel refused STOCK_ADJUSTMENT_CANCEL_BEFORE_CUTOVER, no trace
+PASS E7 a document with rows on both sides of the cutover is refused INVENTORY_DOC_SPANS_CUTOVER
+PASS E6 an adjustment written after the cutover (entry_seq 102) cancels normally
 == C cancellation of a pre-cutover adjustment in p2 (owner review 1)
 RED  C1 plain cancellation in p2 leaves the P&L split wrong (loss, gain): today=(Decimal('-0.76'), Decimal('0.76')) design=(Decimal('0.34'), Decimal('0'))
 PASS C1 refused STOCK_ADJUSTMENT_CANCEL_BEFORE_CUTOVER
@@ -48,6 +73,25 @@ PASS Z3 second 0.0040: bin 0.0080 rounds to 0.01: inventory 0.01, GRNI 0.00, rou
 PASS Z3 recon zero and rounding identity zero
 PASS Z4 a zero document in a closed period is refused, with no trace
 PASS Z5 delivery of 1 of 2 units of the 0.0080 bin (0.0040): gl -0.01 (0.01 -> 0.00), COGS 0.01: [('1310', Decimal('-0.01')), ('COGS', Decimal('0.01'))]
+== I re-request with the same key vs a second posting of the same document (owner review 2)
+PASS I1 same key, same request, posted document: the first result is returned, nothing new written
+RED  I1 1d48e6f sent the re-request to the poster again (refused): today=INVENTORY_DOC_ALREADY_POSTED design=replay
+PASS I2 same key, same request, ALL_LINES_ZERO document: ALL_LINES_ZERO returned from the register, no new row, entry, register or audit row
+RED  I2 1d48e6f refused the ALL_LINES_ZERO re-request: today=INVENTORY_DOC_ALREADY_POSTED design=replay
+PASS I3 a second posting of a posted document is refused INVENTORY_DOC_ALREADY_POSTED, nothing written
+PASS I4 a second posting of an ALL_LINES_ZERO document is refused, no second audit row
+PASS I5 same key with another request is refused IDEMPOTENCY_KEY_REUSED (existing check), nothing written
+== M historical manual movements: never rounding by size; the source must be proven (owner review 2)
+PASS M1 two manual rows summing 0.0030 with no classification: blocking, not rounding
+RED  M1 1d48e6f put anything below 0.005 into historical rounding: today=historical_rounding design=CUTOVER_MANUAL_MOVEMENT_UNCLASSIFIED
+PASS M2 classified naming S1 and S2, amount 0.00 on 5190: rounding item 0.0030 sourced to S1, S2
+PASS M3 a classification naming only S1: refused (source not proven)
+PASS M4 0.0030 where one row is not reproduced by the 214 bin replay: unexplained, cannot be classified as manual
+RED  M4 1d48e6f treated the same 0.0030 as rounding: today=historical_rounding design=CUTOVER_UNEXPLAINED_DIFFERENCE
+PASS M5 a row of another writer inside the amount: unexplained (it is not a manual movement)
+PASS M6 a row after cutover_seq is not historical: unexplained
+PASS M7 -12.3456 classified -12.35 on 5190: remainder +0.0044 sourced to S3
+PASS M8 the same classified at -12.34 or on the rounding account: refused
 == R random documents: recon and rounding identity after every document
 PASS R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity: largest rounding balance 0.06
-ALL PASS (45 checks)
+ALL PASS (86 checks)
