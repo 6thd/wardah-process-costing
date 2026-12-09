@@ -204,19 +204,24 @@ describe('ProcessStage Entity', () => {
       expect(started.status).toBe(StageStatus.IN_PROGRESS);
     });
 
+    it('reports the current status when starting an already running stage', () => {
+      const stage = ProcessStage.create('stage-1', 'Test', 1).start();
+      expect(() => stage.start()).toThrow('Cannot start stage from status: IN_PROGRESS');
+    });
+
     it('should throw when completing non-IN_PROGRESS stage', () => {
       const stage = ProcessStage.create('stage-1', 'Test', 1);
-      expect(() => stage.complete()).toThrow();
+      expect(() => stage.complete()).toThrow('Cannot complete stage from status: NOT_STARTED');
     });
 
     it('should throw when putting non-IN_PROGRESS stage on hold', () => {
       const stage = ProcessStage.create('stage-1', 'Test', 1);
-      expect(() => stage.putOnHold()).toThrow();
+      expect(() => stage.putOnHold()).toThrow('Cannot put on hold from status: NOT_STARTED');
     });
 
     it('should throw when resuming non-ON_HOLD stage', () => {
       const stage = ProcessStage.create('stage-1', 'Test', 1);
-      expect(() => stage.resume()).toThrow();
+      expect(() => stage.resume()).toThrow('Cannot resume from status: NOT_STARTED');
     });
   });
 
