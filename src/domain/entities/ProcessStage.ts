@@ -103,26 +103,26 @@ export class ProcessStage {
 
   start(): ProcessStage {
     if (this._status !== StageStatus.NOT_STARTED && this._status !== StageStatus.ON_HOLD) {
-      throw new Error(+"Cannot start stage from status: "+this._status);
+      throw new Error(`Cannot start stage from status: ${this._status}`);
     }
     return new ProcessStage(this._id, this._name, this._sequence, StageStatus.IN_PROGRESS,
       this._unitsStarted, this._unitsCompleted, this._completionPercentage, this._accumulatedCost);
   }
 
   complete(): ProcessStage {
-    if (this._status !== StageStatus.IN_PROGRESS) throw new Error(+"Cannot complete stage from status: "+this._status);
+    if (this._status !== StageStatus.IN_PROGRESS) throw new Error(`Cannot complete stage from status: ${this._status}`);
     return new ProcessStage(this._id, this._name, this._sequence, StageStatus.COMPLETED,
       this._unitsStarted, this._unitsStarted, 100, this._accumulatedCost);
   }
 
   putOnHold(): ProcessStage {
-    if (this._status !== StageStatus.IN_PROGRESS) throw new Error(+"Cannot put on hold from status: "+this._status);
+    if (this._status !== StageStatus.IN_PROGRESS) throw new Error(`Cannot put on hold from status: ${this._status}`);
     return new ProcessStage(this._id, this._name, this._sequence, StageStatus.ON_HOLD,
       this._unitsStarted, this._unitsCompleted, this._completionPercentage, this._accumulatedCost);
   }
 
   resume(): ProcessStage {
-    if (this._status !== StageStatus.ON_HOLD) throw new Error(+"Cannot resume from status: "+this._status);
+    if (this._status !== StageStatus.ON_HOLD) throw new Error(`Cannot resume from status: ${this._status}`);
     return new ProcessStage(this._id, this._name, this._sequence, StageStatus.IN_PROGRESS,
       this._unitsStarted, this._unitsCompleted, this._completionPercentage, this._accumulatedCost);
   }
