@@ -23,6 +23,13 @@ Owner review 2 (2026-12-09):
   * I: same key + same request returns the first result (also ALL_LINES_ZERO) with nothing written; a second posting
     of the same document is refused; same key + other request keeps IDEMPOTENCY_KEY_REUSED;
   * M: a manual-movement residual is never rounding by size; its rows must be proven and named by the owner.
+Owner review 3 (2026-12-09):
+  * P: the cutover keeps every rounding component at 4dp in its own table linked to the cutover (also without a
+    cutover entry); the GL stays at 2dp and the 2dp rows of inventory_gl_rounding_sources_214 are untouched;
+    sum of components = the rounding line of the cutover entry exactly (0 when there is none);
+  * I6/I7: a document posted before the cutover is replayed with the same key after p2 is enabled, read from the
+    document itself, with no row, entry, register or audit row; I2/I8: the first call and the replay of an
+    ALL_LINES_ZERO document return the same result object.
 RED rows show what today's bodies produce on the same data (one event-mapping account, one net line, draft entries).
 Usage: python3 -I docs/db/inventory-writers-t10b/reference_t10b.py   (last line ALL PASS (n checks))
 """
@@ -106,7 +113,7 @@ class Book:
         self.rows = []                           # SLE rows: dict(doc, wh, product, qty, svd, gl)
         self.entries = []                        # (doc, [(account, amount)])
         self.docs = {}                           # doc -> dict(kind, counter, rows, entry, cancelled)
-        self.registry = {}                       # (source, doc) -> entry or ALL_LINES_ZERO (one per document)
+        self.registry = {}                       # (source, doc) -> result object (one per document), see result()
         self.audit = []                          # audit rows of zero postings
         self.closed = set()                      # closed periods ("YYYY-MM")
         self.legacy = {}                         # pre-cutover adjustments: doc -> legacy entry (they are in the openings)
@@ -125,16 +132,31 @@ class Book:
             raise ValueError("INVENTORY_DOC_SPANS_CUTOVER")
         return sides == {True}
 
+    @staticmethod
+    def result(posted, entry, side="p2"):
+        """The one result object a writer returns, on the first call and on every replay (review 3):
+        posted, reason (ALL_LINES_ZERO or None), the entry lines (None without an entry), and the side of the cutover."""
+        return dict(posted=posted, reason=None if posted else "ALL_LINES_ZERO",
+                    entry=tuple(entry) if posted else None, side=side)
+
     def request(self, key, payload, kind, doc, fn, *args):
         """The writer's existing replay branch, before the gate and before any write: same key and same request
-        returns the first result read from the posting register; same key and another request is refused."""
+        returns the first result; same key and another request is refused. The result comes from the posting register
+        when the document was posted in p2, and from the document itself (its legacy entry) when it was posted before
+        the cutover: such a document has no register row, and the replay writes none (review 3)."""
         if key in self.requests:
             if self.requests[key][0] != repr(payload):
                 raise ValueError("IDEMPOTENCY_KEY_REUSED")
-            return "replay", self.registry[(self.requests[key][1], self.requests[key][2])]
-        out = self.atomic(fn, *args)
+            k, d = self.requests[key][1], self.requests[key][2]
+            if (k, d) in self.registry:
+                return "replay", self.registry[(k, d)]
+            if d in self.docs and self.doc_is_historical(d):
+                legacy = self.legacy.get(d)
+                return "replay", self.result(bool(legacy), sorted(legacy.items()) if legacy else [], "before_cutover")
+            raise ValueError("INVENTORY_DOC_REGISTER_MISSING")
+        self.atomic(fn, *args)
         self.requests[key] = (repr(payload), kind, doc)
-        return "new", out
+        return "new", self.registry[(kind, doc)]
 
     def atomic(self, fn, *args):
         """One writer call is one transaction: a refusal leaves no row, no entry, no registry or audit row."""
@@ -192,11 +214,11 @@ class Book:
         self.docs[doc] = dict(kind=kind, counters=counters, rows=rows, entry=out, cancelled=False)
         if not out:
             # ALL_LINES_ZERO (214 contract): no entry, but the document is registered once and audited
-            self.registry[(kind, doc)] = "ALL_LINES_ZERO"
+            self.registry[(kind, doc)] = self.result(False, [])
             self.audit.append((kind, doc, "ALL_LINES_ZERO", [r["svd"] for r in rows]))
             return out
         self.entries.append((doc, out))
-        self.registry[(kind, doc)] = out
+        self.registry[(kind, doc)] = self.result(True, out)
         return out
 
     def goods_receipt(self, doc, lines):
@@ -599,7 +621,7 @@ e = b.goods_receipt("GR-Z1", [("RM", "A", D(1), D("0.0040"), True)])
 check("Z1 receipt of 0.0040: svd 0.0040, gl_amount 0.00, GRNI 0.00, no rounding: no entry",
       e == [] and b.rows[-1]["svd"] == D("0.0040") and b.rows[-1]["gl"] == 0 and b.entries == [])
 check("Z1 registered once as ALL_LINES_ZERO and audited",
-      b.registry.get(("goods_receipt", "GR-Z1")) == "ALL_LINES_ZERO" and len(b.audit) == 1)
+      b.registry.get(("goods_receipt", "GR-Z1"))["reason"] == "ALL_LINES_ZERO" and len(b.audit) == 1)
 ok, *_ = b.recon_zero()
 check("Z1 recon zero and rounding identity zero", ok and b.ledger("ROUND") == b.rounding_identity() == 0)
 try:
@@ -648,7 +670,8 @@ before = counts(b)
 kind2, again = b.request("K-2", pz, "goods_receipt", "GR-I2", b.goods_receipt, "GR-I2",
                          [("RM", "B", D(1), D("0.0040"), True)])
 check("I2 same key, same request, ALL_LINES_ZERO document: ALL_LINES_ZERO returned from the register, "
-      "no new row, entry, register or audit row", kind2 == "replay" and again == "ALL_LINES_ZERO" and counts(b) == before)
+      "no new row, entry, register or audit row", kind2 == "replay" and again["reason"] == "ALL_LINES_ZERO"
+      and again["posted"] is False and counts(b) == before)
 red("I2 1d48e6f refused the ALL_LINES_ZERO re-request", "INVENTORY_DOC_ALREADY_POSTED", kind2)
 before = counts(b)
 try:
@@ -670,6 +693,46 @@ try:
 except ValueError as x:
     check("I5 same key with another request is refused IDEMPOTENCY_KEY_REUSED (existing check), nothing written",
           str(x) == "IDEMPOTENCY_KEY_REUSED" and counts(b) == before)
+
+b = Book({"RM": "1310"})
+k8, first8 = b.request("K-8", pz, "goods_receipt", "GR-I8", b.goods_receipt, "GR-I8", [("RM", "B", D(1), D("0.0040"), True)])
+k8b, again8 = b.request("K-8", pz, "goods_receipt", "GR-I8", b.goods_receipt, "GR-I8", [("RM", "B", D(1), D("0.0040"), True)])
+check("I8 ALL_LINES_ZERO: the first call and the replay return the same result object "
+      "(posted false, reason ALL_LINES_ZERO, entry None, side p2)",
+      k8 == "new" and k8b == "replay" and first8 == again8
+      == dict(posted=False, reason="ALL_LINES_ZERO", entry=None, side="p2"))
+red("I8 92cd2af returned [] on the first call and the text ALL_LINES_ZERO on the replay (first, replay)",
+    ("[]", "ALL_LINES_ZERO"), ("same object", "same object") if first8 == again8 else ("differ", "differ"))
+b = Book({"RM": "1310", "PK": "1320"}, cut_seq=100)
+# GR-0 and ADJ-0 were posted before the cutover (mode none) with keys K-0 and SUBMITTED: no register row in 216
+b.docs["GR-0"] = dict(kind="goods_receipt", counters=[], entry=[], cancelled=False, rows=[
+    dict(doc="GR-0", wh="RM", p="A", qty=D(1), svd=D("1.0050"), gl=None, acc="1310", seq=None)])
+b.legacy["GR-0"] = {"131100": D("1.01"), "210150": D("-1.01")}
+b.requests["K-0"] = (repr({"lines": [("RM", "A", "1", "1.00500")]}), "goods_receipt", "GR-0")
+b.docs["ADJ-Z0"] = dict(kind="stock_adjustment", counters=[], entry=[], cancelled=False, rows=[
+    dict(doc="ADJ-Z0", wh="RM", p="A", qty=D("0.001"), svd=D("0.0010"), gl=None, acc="1310", seq=100)])
+b.requests["ADJ-Z0:submit"] = (repr("SUBMITTED"), "stock_adjustment", "ADJ-Z0")
+before = counts(b)
+k6, r6 = b.request("K-0", {"lines": [("RM", "A", "1", "1.00500")]}, "goods_receipt", "GR-0", b.goods_receipt, "GR-0",
+                   [("RM", "A", D(1), D("1.00500"), True)])
+check("I6 receipt posted before the cutover, same key after p2: the legacy result from the document, side "
+      "before_cutover; no SLE row, entry, register or audit row",
+      k6 == "replay" and r6 == dict(posted=True, reason=None, entry=(("131100", D("1.01")), ("210150", D("-1.01"))),
+                                    side="before_cutover") and counts(b) == before and ("goods_receipt", "GR-0") not in b.registry)
+k7, r7 = b.request("ADJ-Z0:submit", "SUBMITTED", "stock_adjustment", "ADJ-Z0", b.adjustment, "ADJ-Z0", [])
+check("I7 adjustment submitted before the cutover without an entry (|net| 0.0010 -> 0.00, row at entry_seq = "
+      "cutover_seq), submitted again after p2: posted false, side before_cutover, nothing written",
+      k7 == "replay" and r7 == dict(posted=False, reason="ALL_LINES_ZERO", entry=None, side="before_cutover")
+      and counts(b) == before)
+b.docs["GR-X"] = dict(kind="goods_receipt", counters=[], entry=[], cancelled=False, rows=[
+    dict(doc="GR-X", wh="RM", p="A", qty=D(1), svd=D(1), gl=D(1), acc="1310", seq=150)])
+b.requests["K-X"] = (repr("x"), "goods_receipt", "GR-X")
+try:
+    b.request("K-X", "x", "goods_receipt", "GR-X", b.goods_receipt, "GR-X", [])
+    check("I9 a p2 document without a register row is refused", False)
+except ValueError as x:
+    check("I9 a p2 document without a register row (impossible state) is refused INVENTORY_DOC_REGISTER_MISSING",
+          str(x) == "INVENTORY_DOC_REGISTER_MISSING" and counts(b) == before)
 
 section("M historical manual movements: never rounding by size; the source must be proven (owner review 2)")
 
@@ -736,6 +799,138 @@ check("M8 the same classified at -12.34 or on the rounding account: refused",
       == "CUTOVER_MANUAL_CLASSIFICATION_AMOUNT_MISMATCH"
       and manual_item(big, dict(account="ROUND", amount=D("-12.35"), sle_ids=["S3"]))[0]
       == "CUTOVER_CLASSIFICATION_ACCOUNT_FORBIDDEN")
+
+section("P rounding components of the cutover, kept at 4dp (owner review 3)")
+
+
+def cutover_rounding(bins, docs, manual):
+    """One control account. bins: (bin, exact value) of its bins at the cutover; docs: historical documents explained
+    by replay (doc, posted line, sum svd); manual: classified manual items (sle ids, sum svd, classified amount).
+    The entry (2dp): control line = opening - ledger, classification line per manual item, rounding line = the rest.
+    Components (4dp), each with its source, as their contribution to the rounding line:
+      opening_rounding  bin value - round2(bin value)
+      historical_doc    posted - sum svd (the H item)
+      manual_remainder  -(sum svd - classified amount)
+    Their exact sum is the rounding line; the entry exists only when a line is not zero."""
+    opening = sum((r2(v) for _, v in bins), D(0))
+    ledger = sum((p for _, p, _ in docs), D(0))
+    control = opening - ledger
+    cls = [(-a) for _, _, a in manual]
+    rnd = -control - sum(cls, D(0))
+    comps = [("opening_rounding", k, v - r2(v)) for k, v in bins]
+    comps += [("historical_doc", d, p - t) for d, p, t in docs]
+    comps += [("manual_remainder", tuple(ids), -(t - a)) for ids, t, a in manual]
+    comps = [c for c in comps if c[2] != 0]
+    lines = [x for x in [control] + cls + [rnd] if x != 0]
+    entry = None if not lines else dict(control=control, classifications=cls, rounding=rnd)
+    return entry, comps
+
+
+def store_components(entry, comps, cutover_id="CUT-1"):
+    """inventory_cutover_rounding_components_216: append-only, amount numeric with CHECK amount = round(amount, 4),
+    source required, cutover_id NOT NULL, entry_id NULL when the cutover wrote no entry. The final check of the
+    cutover transaction: sum(amount) = the rounding line (0 without entry or line), else CUTOVER_FINAL_CHECK_FAILED."""
+    rows = []
+    for kind, src, amt in comps:
+        if amt != r4(amt):
+            raise ValueError("CUTOVER_ROUNDING_COMPONENT_SCALE")
+        if src in (None, (), ""):
+            raise ValueError("CUTOVER_ROUNDING_COMPONENT_SOURCE_MISSING")
+        rows.append(dict(cutover_id=cutover_id, entry_id=None if entry is None else "JE-CUT", kind=kind, source=src,
+                         amount=amt))
+    line = D(0) if entry is None else entry["rounding"]
+    if sum((r["amount"] for r in rows), D(0)) != line:
+        raise ValueError("CUTOVER_FINAL_CHECK_FAILED")
+    return rows
+
+
+def store_214(entry, comps):
+    """What inventory_gl_rounding_sources_214 can hold: entry_id NOT NULL, amount numeric(18,2)."""
+    if entry is None:
+        return None
+    return [r2(a) for _, _, a in comps]
+
+
+# P1 = M2: manual 0.0030 (S1, S2) on bin B, classified 0.00: no line is non zero, so no cutover entry
+entry, comps = cutover_rounding([("B", D("0.0030"))], [], [(("S1", "S2"), D("0.0030"), D("0.00"))])
+rows = store_components(entry, comps)
+check("P1 M2 without a cutover entry: components +0.0030 (opening of bin B) and -0.0030 (manual remainder, S1 S2) "
+      "kept at 4dp, linked to the cutover, entry_id NULL, sum 0",
+      entry is None and [(r["kind"], r["amount"], r["entry_id"]) for r in rows]
+      == [("opening_rounding", D("0.0030"), None), ("manual_remainder", D("-0.0030"), None)])
+red("P1 inventory_gl_rounding_sources_214 cannot hold them (entry_id NOT NULL, no entry)", store_214(entry, comps),
+    [r["amount"] for r in rows])
+# P2 = M7: receipt 100.0000 posted 100.00, manual -12.3456 (S3) classified -12.35: an entry without a rounding line
+entry, comps = cutover_rounding([("A", D("87.6544"))], [("GR-100", D("100.00"), D("100.0000"))],
+                                [(("S3",), D("-12.3456"), D("-12.35"))])
+rows = store_components(entry, comps)
+check("P2 M7: control -12.35, classification +12.35, no rounding line; components +0.0044 (opening) and -0.0044 "
+      "(manual remainder, S3) kept at 4dp with the entry",
+      entry == dict(control=D("-12.35"), classifications=[D("12.35")], rounding=D("0.00"))
+      and [(r["kind"], r["amount"]) for r in rows] == [("opening_rounding", D("0.0044")),
+                                                       ("manual_remainder", D("-0.0044"))]
+      and all(r["entry_id"] == "JE-CUT" for r in rows))
+red("P2 numeric(18,2) keeps 0.00 for each of the two components", store_214(entry, comps),
+    [r["amount"] for r in rows])
+# P3: positive and negative fractions add up to a one-halala rounding line
+bins3 = [("A", D("2.0098")), ("C", D("1.0050")), ("E", D("6.6667"))]
+docs3 = [("GR-1", D("1.00"), D("1.0049")), ("GR-2", D("1.00"), D("1.0049")), ("GR-3", D("1.01"), D("1.0050")),
+         ("GR-4", D("10.00"), D("10.0000")), ("DN-5", D("-3.33"), D("-3.3333"))]
+entry, comps = cutover_rounding(bins3, docs3, [])
+rows = store_components(entry, comps)
+amts = [r["amount"] for r in rows]
+check("P3 components -0.0002, -0.0050, -0.0033, -0.0049, -0.0049, +0.0050, +0.0033 sum to the rounding line "
+      "-0.0100 exactly (control +0.01)",
+      entry == dict(control=D("0.01"), classifications=[], rounding=D("-0.01"))
+      and sorted(amts) == sorted([D("-0.0002"), D("-0.0050"), D("-0.0033"), D("-0.0049"), D("-0.0049"),
+                                  D("0.0050"), D("0.0033")]) and sum(amts, D(0)) == D("-0.0100"))
+red("P3 rounding each component to 2dp sums to 0.00, not the line -0.01", sum(store_214(entry, comps), D(0)),
+    entry["rounding"])
+try:
+    store_components(entry, comps + [("historical_doc", "GR-9", D("0.00005"))])
+    check("P4 a component beyond 4dp is refused", False)
+except ValueError as x:
+    check("P4 a component beyond 4dp is refused CUTOVER_ROUNDING_COMPONENT_SCALE (not rounded silently)",
+          str(x) == "CUTOVER_ROUNDING_COMPONENT_SCALE")
+try:
+    store_components(entry, comps[:-1])
+    check("P5 components that do not add up to the line are refused", False)
+except ValueError as x:
+    check("P5 components that do not add up to the rounding line: CUTOVER_FINAL_CHECK_FAILED",
+          str(x) == "CUTOVER_FINAL_CHECK_FAILED")
+broken, lost, no_entry = False, 0, 0
+for seed in range(300):
+    rnd = Seq(1000 + seed)
+    bins, docs, manual = [], [], []
+    for k in range(rnd.randint(1, 6)):
+        v = D(0)
+        for n in range(rnd.randint(0, 4)):
+            q, c = D(rnd.randint(1, 9000)) / D(1000), D(rnd.randint(1, 99999)) / D(10000)
+            docs.append(("G%d.%d" % (k, n), r2(q * c), r4(q * c)))
+            v += r4(q * c)
+        if rnd.random() < 0.4:
+            m = D(rnd.randint(-9999, 9999)) / D(10000)
+            if v + m >= 0:
+                manual.append((("S%d" % k,), m, r2(m)))
+                v += m
+        bins.append(("B%d" % k, v))
+    entry, comps = cutover_rounding(bins, docs, manual)
+    try:
+        store_components(entry, comps)
+    except ValueError:
+        broken = True
+        break
+    line = D(0) if entry is None else entry["rounding"]
+    if line != r2(line):
+        broken = True
+        break
+    no_entry += entry is None
+    lost += sum((r2(a) for _, _, a in comps), D(0)) != line
+check("P6 300 random cutovers (receipts and classified manual moves, positive and negative): every component at "
+      "4dp, sum = the 2dp rounding line exactly, with or without a cutover entry", not broken,
+      "cutovers without an entry %d" % no_entry)
+red("P6 components stored at 2dp (numeric(18,2)) no longer add up to the line (cutovers of 300)",
+    "broken in %d" % lost, "broken in 0")
 
 section("R random documents: recon and rounding identity after every document")
 worst = D(0)

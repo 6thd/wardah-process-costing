@@ -81,6 +81,11 @@ RED  I2 1d48e6f refused the ALL_LINES_ZERO re-request: today=INVENTORY_DOC_ALREA
 PASS I3 a second posting of a posted document is refused INVENTORY_DOC_ALREADY_POSTED, nothing written
 PASS I4 a second posting of an ALL_LINES_ZERO document is refused, no second audit row
 PASS I5 same key with another request is refused IDEMPOTENCY_KEY_REUSED (existing check), nothing written
+PASS I8 ALL_LINES_ZERO: the first call and the replay return the same result object (posted false, reason ALL_LINES_ZERO, entry None, side p2)
+RED  I8 92cd2af returned [] on the first call and the text ALL_LINES_ZERO on the replay (first, replay): today=('[]', 'ALL_LINES_ZERO') design=('same object', 'same object')
+PASS I6 receipt posted before the cutover, same key after p2: the legacy result from the document, side before_cutover; no SLE row, entry, register or audit row
+PASS I7 adjustment submitted before the cutover without an entry (|net| 0.0010 -> 0.00, row at entry_seq = cutover_seq), submitted again after p2: posted false, side before_cutover, nothing written
+PASS I9 a p2 document without a register row (impossible state) is refused INVENTORY_DOC_REGISTER_MISSING
 == M historical manual movements: never rounding by size; the source must be proven (owner review 2)
 PASS M1 two manual rows summing 0.0030 with no classification: blocking, not rounding
 RED  M1 1d48e6f put anything below 0.005 into historical rounding: today=historical_rounding design=CUTOVER_MANUAL_MOVEMENT_UNCLASSIFIED
@@ -92,6 +97,17 @@ PASS M5 a row of another writer inside the amount: unexplained (it is not a manu
 PASS M6 a row after cutover_seq is not historical: unexplained
 PASS M7 -12.3456 classified -12.35 on 5190: remainder +0.0044 sourced to S3
 PASS M8 the same classified at -12.34 or on the rounding account: refused
+== P rounding components of the cutover, kept at 4dp (owner review 3)
+PASS P1 M2 without a cutover entry: components +0.0030 (opening of bin B) and -0.0030 (manual remainder, S1 S2) kept at 4dp, linked to the cutover, entry_id NULL, sum 0
+RED  P1 inventory_gl_rounding_sources_214 cannot hold them (entry_id NOT NULL, no entry): today=None design=[Decimal('0.0030'), Decimal('-0.0030')]
+PASS P2 M7: control -12.35, classification +12.35, no rounding line; components +0.0044 (opening) and -0.0044 (manual remainder, S3) kept at 4dp with the entry
+RED  P2 numeric(18,2) keeps 0.00 for each of the two components: today=[Decimal('0.00'), Decimal('-0.00')] design=[Decimal('0.0044'), Decimal('-0.0044')]
+PASS P3 components -0.0002, -0.0050, -0.0033, -0.0049, -0.0049, +0.0050, +0.0033 sum to the rounding line -0.0100 exactly (control +0.01)
+RED  P3 rounding each component to 2dp sums to 0.00, not the line -0.01: today=0.00 design=-0.01
+PASS P4 a component beyond 4dp is refused CUTOVER_ROUNDING_COMPONENT_SCALE (not rounded silently)
+PASS P5 components that do not add up to the rounding line: CUTOVER_FINAL_CHECK_FAILED
+PASS P6 300 random cutovers (receipts and classified manual moves, positive and negative): every component at 4dp, sum = the 2dp rounding line exactly, with or without a cutover entry: cutovers without an entry 62
+RED  P6 components stored at 2dp (numeric(18,2)) no longer add up to the line (cutovers of 300): today=broken in 147 design=broken in 0
 == R random documents: recon and rounding identity after every document
 PASS R 300 seeds x 40 documents: entries balanced at 2dp, every account recon zero, rounding = identity: largest rounding balance 0.06
-ALL PASS (86 checks)
+ALL PASS (101 checks)

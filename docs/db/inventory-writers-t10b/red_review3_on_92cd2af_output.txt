@@ -1,0 +1,4 @@
+RED  I8 ALL_LINES_ZERO: first call [], replay 'ALL_LINES_ZERO' (not the same result)
+RED  I6 pre-cutover receipt replayed after p2: no result (the replay reads only the 216 register, KeyError ('goods_receipt', 'GR-0'))
+RED  I7 pre-cutover adjustment submitted again after p2: no result (KeyError ('stock_adjustment', 'ADJ-Z0'))
+RED 3 of 3 on 92cd2af
