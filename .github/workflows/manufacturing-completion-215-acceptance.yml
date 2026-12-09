@@ -139,6 +139,25 @@ jobs:
           dropdb red_409
           psql -v ON_ERROR_STOP=1 -q -d postgres -c 'DROP ROLE wardah_mfg_completion_215'
 
+      - name: RED on 58401406 (Codex review P2, FG receipt rule by item and product identity), then the database and role are dropped
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git fetch --no-tags --depth=1 origin 58401406e6fb22217c63b46c7ceaf45d165a798e
+          git show 58401406e6fb22217c63b46c7ceaf45d165a798e:sql/migrations/215_manufacturing_completion.sql > /tmp/215_5840140.sql
+          createdb -T wardah_214 red_584
+          psql -v ON_ERROR_STOP=1 --single-transaction -q -d red_584 -f /tmp/215_5840140.sql
+          if ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d red_584 -f acceptance_215_codex1.sql ) > /tmp/red584.out 2>&1; then
+            echo "Codex review cases unexpectedly passed on 58401406"; exit 1
+          fi
+          grep '^CX_RED' /tmp/red584.out
+          grep -q 'MC215_CODEX1_FAILED (5 of 6 cases)' /tmp/red584.out
+          for c in X1 X2 X3 X4 X5; do
+            grep -q "^CX_RED $c " /tmp/red584.out || { echo "missing RED: $c"; exit 1; }
+          done
+          dropdb red_584
+          psql -v ON_ERROR_STOP=1 -q -d postgres -c 'DROP ROLE wardah_mfg_completion_215'
+
       - name: Apply 215 in one runner-owned transaction; re-apply is refused
         shell: bash
         run: |
@@ -196,6 +215,14 @@ jobs:
           createdb -T wardah_215 acc_215_r6
           ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d acc_215_r6 -f acceptance_215_review6.sql ) 2>&1 | tee /tmp/acc215r6.out
           grep -q 'MC215 REVIEW6: ALL PASS (8 cases' /tmp/acc215r6.out
+
+      - name: Codex review of 58401406 (FG receipt rule by item and product identity) GREEN
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          createdb -T wardah_215 acc_215_cx
+          ( cd scripts/ci/fresh-db && psql -X -At -v ON_ERROR_STOP=1 -q -d acc_215_cx -f acceptance_215_codex1.sql ) 2>&1 | tee /tmp/acc215cx.out
+          grep -q 'MC215 CODEX1: ALL PASS (6 cases)' /tmp/acc215cx.out
 
       - name: Real sessions and real COMMIT — K1–K4r, C1–C4
         shell: bash

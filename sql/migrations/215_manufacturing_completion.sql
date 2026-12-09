@@ -2135,27 +2135,62 @@ CREATE TRIGGER zz_mfg_cost_policy_versions_fg_rules_215
   FOR EACH ROW EXECUTE FUNCTION wardah_internal.mfg_fg_rules_on_version_215();
 ALTER TABLE wardah_internal.mfg_cost_policy_versions ENABLE ALWAYS TRIGGER zz_mfg_cost_policy_versions_fg_rules_215;
 
--- The most specific rule of a version for an order's item: item > item_category > company.
+-- The most specific rule of a version for an order's finished good: item > item_category > company.
+-- Codex review of 58401406 (P2): an order carries two identities, its item (manufacturing_orders.item_id) and its stock
+-- product (product_id), which may differ (196 create_order maps one to the other). An item rule matches either identity,
+-- and an item_category rule matches the category of either. If two rules of the same level match with different
+-- options the order is refused (MFG_FG_POLICY_RULE_AMBIGUOUS) rather than one picked silently; with one option the
+-- rule of the order's item identity is the one recorded.
 CREATE FUNCTION wardah_internal.mfg_fg_rule_for_mo_215(p_version uuid, p_mo uuid)
 RETURNS wardah_internal.mfg_fg_receipt_rules_215
-LANGUAGE sql
+LANGUAGE plpgsql
 STABLE
 SECURITY DEFINER
 SET search_path = ''
 AS $fn$
-  WITH it AS (
-    SELECT COALESCE(m.product_id, m.item_id) AS item_id,
-           COALESCE((SELECT p.category_id FROM public.products p WHERE p.id = COALESCE(m.product_id, m.item_id)),
-                    (SELECT i.category_id FROM public.items i WHERE i.id = COALESCE(m.product_id, m.item_id))) AS category_id
-    FROM public.manufacturing_orders m WHERE m.id = p_mo
-  )
-  SELECT r.* FROM wardah_internal.mfg_fg_receipt_rules_215 r, it
-  WHERE r.policy_version_id = p_version
-    AND ((r.level = 'item' AND r.ref_id = it.item_id)
-         OR (r.level = 'item_category' AND r.ref_id = it.category_id)
-         OR r.level = 'company')
-  ORDER BY CASE r.level WHEN 'item' THEN 1 WHEN 'item_category' THEN 2 ELSE 3 END
-  LIMIT 1
+DECLARE
+  v_item uuid;
+  v_product uuid;
+  v_ids uuid[];
+  v_cats uuid[];
+  v_rule wardah_internal.mfg_fg_receipt_rules_215;
+BEGIN
+  SELECT m.item_id, m.product_id INTO v_item, v_product FROM public.manufacturing_orders m WHERE m.id = p_mo;
+  v_ids := array_remove(ARRAY[v_item, v_product], NULL);
+  SELECT COALESCE(array_agg(DISTINCT c), '{}') INTO v_cats
+  FROM (SELECT p.category_id AS c FROM public.products p WHERE p.id = ANY (v_ids)
+        UNION ALL
+        SELECT i.category_id FROM public.items i WHERE i.id = ANY (v_ids)) x
+  WHERE c IS NOT NULL;
+  IF (SELECT count(DISTINCT r.option) FROM wardah_internal.mfg_fg_receipt_rules_215 r
+      WHERE r.policy_version_id = p_version AND r.level = 'item' AND r.ref_id = ANY (v_ids)) > 1 THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_FG_POLICY_RULE_AMBIGUOUS: item',
+      DETAIL = 'the order''s item and product each have an item rule with a different option';
+  END IF;
+  SELECT r.* INTO v_rule FROM wardah_internal.mfg_fg_receipt_rules_215 r
+  WHERE r.policy_version_id = p_version AND r.level = 'item' AND r.ref_id = ANY (v_ids)
+  ORDER BY (r.ref_id IS NOT DISTINCT FROM v_item) DESC, r.id
+  LIMIT 1;
+  IF FOUND THEN
+    RETURN v_rule;
+  END IF;
+  IF (SELECT count(DISTINCT r.option) FROM wardah_internal.mfg_fg_receipt_rules_215 r
+      WHERE r.policy_version_id = p_version AND r.level = 'item_category' AND r.ref_id = ANY (v_cats)) > 1 THEN
+    RAISE EXCEPTION USING ERRCODE = '55000', MESSAGE = 'MFG_FG_POLICY_RULE_AMBIGUOUS: item_category',
+      DETAIL = 'the categories of the order''s item and product have rules with different options';
+  END IF;
+  SELECT r.* INTO v_rule FROM wardah_internal.mfg_fg_receipt_rules_215 r
+  WHERE r.policy_version_id = p_version AND r.level = 'item_category' AND r.ref_id = ANY (v_cats)
+  ORDER BY (r.ref_id IS NOT DISTINCT FROM (SELECT i.category_id FROM public.items i WHERE i.id = v_item)) DESC, r.id
+  LIMIT 1;
+  IF FOUND THEN
+    RETURN v_rule;
+  END IF;
+  SELECT r.* INTO v_rule FROM wardah_internal.mfg_fg_receipt_rules_215 r
+  WHERE r.policy_version_id = p_version AND r.level = 'company'
+  LIMIT 1;
+  RETURN v_rule;
+END
 $fn$;
 
 -- At the 204 pin event itself: the order takes the most specific rule of the version it is pinned to.

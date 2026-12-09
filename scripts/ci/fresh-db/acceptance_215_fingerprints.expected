@@ -76,7 +76,7 @@ wardah_internal.mfg_fg_receipt_check_215(uuid,uuid,uuid,uuid,uuid,numeric,uuid[]
 wardah_internal.mfg_fg_receipt_doc_units_215(uuid[]) 6712fa5d2703a3f92b0eeb3b754d8d0e
 wardah_internal.mfg_fg_receipt_write_sle_215(uuid,uuid,uuid,uuid,numeric,numeric,date,text) be4e1b1150c6154822fa527064c21568
 wardah_internal.mfg_fg_receive_215(uuid,uuid,text,uuid[],bigint,text,uuid) b8f6e0c43585848df88e60daf5f53776
-wardah_internal.mfg_fg_rule_for_mo_215(uuid,uuid) 6caeeea4386dbdaaa14ad1f36968b3a9
+wardah_internal.mfg_fg_rule_for_mo_215(uuid,uuid) d595b779dec5fbf2d256388c9a223c90
 wardah_internal.mfg_fg_rules_on_version_215() 522d1794e7de51c544c8f5d545ea25af
 wardah_internal.mfg_fg_rules_validate_215(uuid,jsonb) 6c712a2e484ab4a5310424dafc8ebdf0
 wardah_internal.mfg_has_explicit_215(uuid,text) 8575593b0b2ee29aaeda9c80f3b6742b
