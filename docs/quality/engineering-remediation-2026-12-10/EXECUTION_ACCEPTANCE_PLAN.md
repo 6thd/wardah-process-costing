@@ -49,3 +49,7 @@ One organization gate first, shared for writers and exclusive for cutover; atomi
 ## Decision at review time
 
 Static review complete; runtime BLOCKED in Muse environment; current hosted state unverified; full UI/accounting workflow and production release NO-GO. A narrow pilot is not authorized. All risk closures require independently reviewable evidence and owner decision.
+
+## Correction after Claude review (2026-12-11)
+
+Use [Claude reconciliation](CLAUDE_REVIEW_RECONCILIATION.md) for the controlling proposed gate scope. In particular WR-008 is review of #356/M216, not a new design. The lifecycle starts at 195–198, not 206; no regrant of old RPCs. Include M216 in transaction-ownership classification and isolated chain after approved merge, and prove actual migration ledger before any authorized rollout. The early Muse C2/C3 numeric examples are withdrawn from acceptance. Financial reports, privilege inventory, role decisions and applicable q9/#350 closure controls are explicit gates. No feature expansion, reserved numbering changes, implementation or hosted access authorized by this document.

@@ -28,3 +28,8 @@ Owner approval is required for implementation scope, policy changes, merge, host
 
 - [Wateen original Arabic report](reports/WATEEN_INDEPENDENT_CORROBORATION.md) — second reviewer, archived verbatim.
 - [Corroboration reconciliation note](WATEEN_CORROBORATION_RECONCILIATION.md) — bounded corrections, additional cache finding, report count discrepancies, provenance and revised acceptance requirements. Read this alongside the controlling Muse addendum; source reports remain historical.
+
+## Claude critical review (2026-12-11)
+
+- [Original Claude report](reports/CLAUDE_INDEPENDENT_ENGINEERING_REVIEW.md) — archived verbatim.
+- [Claude reconciliation / proposed register V2 overlay](CLAUDE_REVIEW_RECONCILIATION.md) — controlling proposal where earlier remediation text conflicts; MO lifecycle quarantine, existing #356, corrected accounting acceptance criteria, security/financial reporting and pilot gates. No authorization to implement or merge.

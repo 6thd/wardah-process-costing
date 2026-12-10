@@ -38,3 +38,7 @@ P0 is risk to organization/data integrity, not proof of an active production exp
 ## Independent corroboration addendum (2026-12-10)
 
 See [reconciliation](WATEEN_CORROBORATION_RECONCILIATION.md) for evidence and qualifications. No new WR IDs or closure decisions. WR-001 includes CACHE-ORG-01 (two work-center hooks share one key but differ in org source), the UI/service/database identity contract, and all 72 reported non-test references by fix or explicit containment, not a claim of 72 runtime consumers. WR-003 includes effective final-schema policy/grant verification and audit provenance. WR-010 distinguishes stock fail-closed from configurable credit fail-open; preserve owner credit policy. WR-007 retains the verified narrow 170/184 paths while the aggregate workflow subset count is reconciled. All priorities and gates unchanged. Actual hosted organization UUID is unverified; no hosted access authorized.
+
+## Claude review — proposed V2 overlay
+
+Read [Claude reconciliation](CLAUDE_REVIEW_RECONCILIATION.md) before assigning any work. It supersedes conflicting scope/ordering in this historical V1 proposal, without closing a finding or changing owner-approved contracts. WR-008 belongs to existing #356; WR-009 begins with 195–198 lifecycle; WR-003 expands to privilege review; WR-011 includes financial statements and q9/#350; WR-016 is a proposed environmental gate. Single-factory pilot deferrals need explicit scope/containment approval. No new implementation or issue authorized.
