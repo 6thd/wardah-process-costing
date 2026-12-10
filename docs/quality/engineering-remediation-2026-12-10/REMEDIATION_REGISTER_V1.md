@@ -34,3 +34,7 @@ Priority is a proposed risk/dependency ordering, not a new GitHub issue or assig
 ## Priority discipline
 
 P0 is risk to organization/data integrity, not proof of an active production exploit. P1 is critical verification or manufacturing release dependency. P2–P4 are ordered by risk and can be promoted if they block P0/P1. Work on a branch, with small reviewable Draft PRs, never directly on main or hosted databases without explicit authorization.
+
+## Independent corroboration addendum (2026-12-10)
+
+See [reconciliation](WATEEN_CORROBORATION_RECONCILIATION.md) for evidence and qualifications. No new WR IDs or closure decisions. WR-001 includes CACHE-ORG-01 (two work-center hooks share one key but differ in org source), the UI/service/database identity contract, and all 72 reported non-test references by fix or explicit containment, not a claim of 72 runtime consumers. WR-003 includes effective final-schema policy/grant verification and audit provenance. WR-010 distinguishes stock fail-closed from configurable credit fail-open; preserve owner credit policy. WR-007 retains the verified narrow 170/184 paths while the aggregate workflow subset count is reconciled. All priorities and gates unchanged. Actual hosted organization UUID is unverified; no hosted access authorized.

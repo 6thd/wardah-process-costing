@@ -24,3 +24,7 @@ Pinned reference: `9a58439897c29c0818687c77b06131813eda08f7`. The following targ
 - The baseline pair hashes and tool/script hashes are **reported by Muse**, not independently recalculated here. Verify against exact files before executing.
 - No test logs, CI artifact downloads, runtime SQL evidence or hosted state evidence were supplied/produced in this review. Do not label any acceptance PASS on this basis.
 - Historical CI or issue records are not present-runtime proof. Future evidence should include exact commit, baseline identity, environment/tool versions, commands, raw logs, exit codes, red/green and negative controls, exceptions, reconciliation reports and independent reviewer sign-off. Store sanitized artifacts only.
+
+## Second reviewer corroboration
+
+See [original Wateen report](reports/WATEEN_INDEPENDENT_CORROBORATION.md) and [reconciliation note](WATEEN_CORROBORATION_RECONCILIATION.md) for reviewer-reported eight matching hashes, targeted Afaq source confirmations, CACHE-ORG-01, W1 correction and unresolved summary counts. No new runtime evidence. Do not reinterpret the static import graph as actual execution or the baseline audit policy as a proven current hosted exploit.

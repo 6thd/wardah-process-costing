@@ -23,3 +23,8 @@ Date: 2026-12-10. Reviewed main: `9a58439897c29c0818687c77b06131813eda08f7`. Sta
 ## Governance
 
 Owner approval is required for implementation scope, policy changes, merge, hosted environment access and release. Keep all findings open until accepted evidence proves closure. Do not equate merged code, historical CI, static design, successful isolated execution and production readiness.
+
+## Independent corroboration (2026-12-10)
+
+- [Wateen original Arabic report](reports/WATEEN_INDEPENDENT_CORROBORATION.md) — second reviewer, archived verbatim.
+- [Corroboration reconciliation note](WATEEN_CORROBORATION_RECONCILIATION.md) — bounded corrections, additional cache finding, report count discrepancies, provenance and revised acceptance requirements. Read this alongside the controlling Muse addendum; source reports remain historical.
