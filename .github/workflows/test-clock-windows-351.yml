@@ -1,0 +1,182 @@
+name: Test Clock Windows (209, 212)
+
+# Issue #351: two acceptance scripts depended on the time of day of the run.
+#   209 concurrency: the production records were executed "50 to 40 minutes ago". The orders' cost policy is pinned on
+#     the org-local date they were created (204), and 206 refuses an execution before that date, so every run between
+#     00:00 and 00:50 Asia/Riyadh failed with MFG_PRODUCTION_EXECUTION_BEFORE_ORDER.
+#   212 org-local date: the DST ordering case set the later receipt to "adjustment time - 20 minutes". time arithmetic
+#     wraps at midnight, so every run between 00:00 and 00:20 America/New_York failed "Y-late sorts first by time".
+# This workflow runs a real PostgreSQL 17 whose clock is shifted with libfaketime (the database server only) and proves,
+# inside those windows, RED with the scripts of 27c32c0c57fc5f2a7736e76fd2f249c39e6efbaf (main before the fix) and GREEN with the fixed scripts, plus a
+# midday control and the 209 month-rollover wait. Test-only: no migration or product SQL is changed.
+# Nothing here touches a hosted environment.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/ci/fresh-db/acceptance_209_concurrency.sh'
+      - 'scripts/ci/fresh-db/acceptance_209_fixtures.sql'
+      - 'scripts/ci/fresh-db/acceptance_212_org_local_date.sql'
+      - '.github/workflows/test-clock-windows-351.yml'
+  workflow_dispatch:
+
+env:
+  PGHOST: /tmp/pgsock
+  PGPORT: '5433'
+  PGUSER: postgres
+  PGDATA: /tmp/pgdata
+
+jobs:
+  windows:
+    name: Time-of-day windows (209 concurrency, 212 acceptance)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scripts before the fix (RED reference, main before the fix)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          git worktree add --detach /tmp/red 27c32c0c57fc5f2a7736e76fd2f249c39e6efbaf
+          for f in acceptance_209_concurrency.sh acceptance_212_org_local_date.sql; do
+            if cmp -s "/tmp/red/scripts/ci/fresh-db/$f" "scripts/ci/fresh-db/$f"; then echo "$f is unchanged"; exit 1; fi
+          done
+
+      - name: Install PostgreSQL 17 and libfaketime
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-common
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y -qq postgresql-17 libfaketime
+          echo "/usr/lib/postgresql/17/bin" >> "$GITHUB_PATH"
+          ls /usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+
+      - name: Start a server on the real clock
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          mkdir -p "$PGHOST"
+          initdb -U postgres --auth=trust -D "$PGDATA" > /dev/null
+          pg_ctl -D "$PGDATA" -o "-p $PGPORT -k $PGHOST -c listen_addresses=''" -l /tmp/pg.log -w start
+          psql -X -At -d postgres -c 'SELECT version()'
+
+      - name: Build fresh databases through 209 and through 212
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          PAIR=$(bash scripts/ci/fresh-db/resolve_baseline_pair.sh sql/baseline 212)
+          pair_field() { printf '%s\n' "$PAIR" | sed -n "s/^$1=//p"; }
+          BASELINE=$(pair_field BASELINE_PATH); REFERENCE=$(pair_field REFERENCE_PATH)
+          CUTOFF=$(pair_field BASELINE_CUTOFF); CUTOFF=${CUTOFF:-0}
+          python3 scripts/ci/fresh-db/build_apply_order.py sql/migrations "$CUTOFF" > /tmp/order_full.txt
+          sed '/^210_accounting_period_rbac.sql$/,$d' /tmp/order_full.txt > /tmp/order_209.txt
+          sed -n '/^210_accounting_period_rbac.sql$/,/^212_org_local_posting_date.sql$/p' /tmp/order_full.txt > /tmp/order_210_212.txt
+          tail -n 1 /tmp/order_209.txt | grep -qx '209_stage_cost_engine.sql'
+          test "$(tr '\n' ' ' < /tmp/order_210_212.txt)" \
+            = '210_accounting_period_rbac.sql 211_material_issue_local_wip_period.sql 212_org_local_posting_date.sql '
+          createdb wardah_209
+          psql -v ON_ERROR_STOP=1 -d wardah_209 -f scripts/ci/fresh-db/supabase_shim.sql -q
+          psql -v ON_ERROR_STOP=1 -d wardah_209 -f "$BASELINE" -q
+          psql -v ON_ERROR_STOP=1 -d wardah_209 -f "$REFERENCE" -q
+          REPORT=/tmp/chain_209.txt PGDATABASE=wardah_209 bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/order_209.txt
+          createdb -T wardah_209 wardah_212
+          REPORT=/tmp/chain_212.txt PGDATABASE=wardah_212 bash scripts/ci/fresh-db/run_chain.sh sql/migrations /tmp/order_210_212.txt
+
+      - name: RED before the fix, GREEN after it, at shifted server times
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          LIB=/usr/lib/x86_64-linux-gnu/faketime/libfaketime.so.1
+          # Under libfaketime the second of two pending backend timers fires at once: a lock wait was cancelled by
+          # lock_timeout right after deadlock_timeout (1 s). The shifted server therefore runs with deadlock_timeout
+          # above lock_timeout (20 s in the scripts), so only one timer is pending; an actual deadlock still fails the
+          # script through lock_timeout. The probe below proves a 20 s lock_timeout waits out a 4 s holder.
+          at() { # $1 target instant (UTC): restart the server with its clock shifted to it
+            pg_ctl -D "$PGDATA" -m fast -w stop > /dev/null
+            local off; off=$(( $(date -u -d "$1" +%s) - $(date -u +%s) ))
+            LD_PRELOAD=$LIB FAKETIME="$( [ "$off" -ge 0 ] && echo "+$off" || echo "$off" )" \
+              pg_ctl -D "$PGDATA" -o "-p $PGPORT -k $PGHOST -c listen_addresses='' -c deadlock_timeout=60s" -l /tmp/pg.log -w start > /dev/null
+            local seen; seen=$(psql -X -At -d postgres -c "SELECT abs(extract(epoch FROM now() - '$1'::timestamptz))::int")
+            [ "$seen" -lt 120 ] || { echo "server clock not shifted to $1 (off by ${seen}s)"; exit 1; }
+            psql -X -q -d postgres -c 'CREATE TABLE IF NOT EXISTS clk_probe (i int)'
+            psql -X -q -d postgres -c 'BEGIN' -c 'LOCK clk_probe' -c 'SELECT pg_sleep(4)' -c 'COMMIT' > /dev/null &
+            sleep 1
+            local t0=$SECONDS
+            psql -X -q -v ON_ERROR_STOP=1 -d postgres -c "SET lock_timeout = '20s'" -c 'BEGIN' -c 'LOCK clk_probe' -c 'COMMIT' \
+              || { echo "lock wait broken under the shifted clock"; exit 1; }
+            wait
+            echo "lock wait under the shifted clock: $((SECONDS - t0))s"
+            echo "== server clock: $(psql -X -At -d postgres -c "SELECT format('UTC %s | Riyadh %s | New York %s',
+              (now() AT TIME ZONE 'UTC')::timestamp(0), (now() AT TIME ZONE 'Asia/Riyadh')::timestamp(0),
+              (now() AT TIME ZONE 'America/New_York')::timestamp(0))")"
+          }
+          n=0
+          check() { # $1 suite, $2 red|green, $3 expected (pass | error text), $4 exit code, $5 output file, $6 pass marker
+            if [ "$3" = pass ]; then
+              { [ "$4" -eq 0 ] && grep -q "$6" "$5"; } || { echo "$1 $2: expected GREEN"; tail -20 "$5"; exit 1; }
+            else
+              { [ "$4" -ne 0 ] && grep -q "$3" "$5"; } || { echo "$1 $2: expected RED with $3"; tail -20 "$5"; exit 1; }
+              grep -m1 "$3" "$5"
+            fi
+            echo "PASS $1 $2 -> $3"
+          }
+          dir() { if [ "$1" = red ]; then echo /tmp/red/scripts/ci/fresh-db; else echo "$GITHUB_WORKSPACE/scripts/ci/fresh-db"; fi; }
+          run209() { # $1 red|green, $2 expected
+            n=$((n + 1)); local db="c209_$n" rc=0
+            createdb -T wardah_209 "$db"
+            PGDATABASE=$db bash "$(dir "$1")/acceptance_209_concurrency.sh" > "/tmp/$db.out" 2>&1 || rc=$?
+            check 209 "$1" "$2" "$rc" "/tmp/$db.out" STAGE_COST_ENGINE_209_CONCURRENCY_OK
+            dropdb "$db"
+          }
+          run212() { # $1 red|green, $2 expected
+            n=$((n + 1)); local db="a212_$n" rc=0
+            createdb -T wardah_212 "$db"
+            ( cd "$(dir "$1")" && psql -X -v ON_ERROR_STOP=1 -d "$db" -f acceptance_212_org_local_date.sql ) > "/tmp/$db.out" 2>&1 || rc=$?
+            check 212 "$1" "$2" "$rc" "/tmp/$db.out" ORG_LOCAL_DATE_212_ACCEPTANCE_OK
+            dropdb "$db"
+          }
+
+          # 209 at 00:10 Riyadh (inside 00:00-00:50).
+          at '2026-12-06 21:10:00+00'
+          run209 red MFG_PRODUCTION_EXECUTION_BEFORE_ORDER
+          run209 green pass
+          # 209 at 00:10 Riyadh on day 1 of a month: the old window also falls in the previous period.
+          at '2026-12-31 21:10:00+00'
+          run209 red MFG_PRODUCTION_EXECUTION_BEFORE_ORDER
+          run209 green pass
+          # 209 near the end of the window (00:48:30 Riyadh).
+          at '2026-12-06 21:48:30+00'
+          run209 red MFG_PRODUCTION_EXECUTION_BEFORE_ORDER
+          run209 green pass
+          # 209 midday control: both pass.
+          at '2026-12-07 09:00:00+00'
+          run209 red pass
+          run209 green pass
+          # 209 at 23:58 Riyadh on the last day of a month: the fixed script waits for the rollover, then passes.
+          at '2027-01-31 20:58:00+00'
+          run209 green pass
+          grep -q 'SC209_CONC waiting' "/tmp/c209_$n.out"
+
+          # 212 at 00:10 New York (05:10 UTC in winter, inside 00:00-00:20).
+          at '2026-12-07 05:10:00+00'
+          run212 red 'Y-late sorts first by time'
+          run212 green pass
+          # 212 at 00:00:30 New York (the start of the window).
+          at '2026-12-07 05:00:30+00'
+          run212 red 'Y-late sorts first by time'
+          run212 green pass
+          # 212 midday control: both pass.
+          at '2026-12-07 17:00:00+00'
+          run212 red pass
+          run212 green pass
+          echo 'TEST_CLOCK_WINDOWS_351_OK'
+
+      - name: Server log on failure
+        if: failure()
+        run: tail -50 /tmp/pg.log || true

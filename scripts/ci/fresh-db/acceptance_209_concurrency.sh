@@ -32,6 +32,12 @@ as_user() { # $1 user key -> SQL prefix acting as that authenticated user inside
 q() { psql -X -At -v ON_ERROR_STOP=1 -c "$1"; }
 id() { q "SELECT id FROM public.sc209_conc_ids WHERE k = '$1'"; }
 
+# The fixtures fix P(0) at the current org month, and the calculations below recompute it from now(). A run that crossed
+# the org's local month end would split the two, so a run that starts within 10 minutes of it waits until it has passed.
+WAIT=$(q "SELECT CASE WHEN s < 600 THEN ceil(s)::int + 5 ELSE 0 END FROM (SELECT extract(epoch FROM
+  ((date_trunc('month', now() AT TIME ZONE 'Asia/Riyadh') + interval '1 month') AT TIME ZONE 'Asia/Riyadh') - now()) AS s) x")
+if [ "$WAIT" -gt 0 ]; then echo "SC209_CONC waiting ${WAIT}s for the org month to roll over"; sleep "$WAIT"; fi
+
 # ---- Fixtures (committed): the shared fixtures, then six orders in the current org month (P(0)).
 ( cd "$HERE" && psql -X -q -v ON_ERROR_STOP=1 > "$OUT/fixture.out" ) <<'SQL'
 BEGIN;
@@ -80,11 +86,19 @@ COMMIT;
 SQL
 echo 'SC209_CONC_FIXTURES_OK'
 
-# Submitted production records (206 RPCs), one per case, executed an hour ago in the current period.
+# Submitted production records (206 RPCs), one per case, executed earlier TODAY (org local date, Asia/Riyadh).
+# The orders' cost policy is pinned on the local date they were created (204, pin_event mo_created), and 206 refuses an
+# execution whose local date is before that pin (MFG_PRODUCTION_EXECUTION_BEFORE_ORDER). A fixed "50 to 40 minutes ago"
+# fell on the previous local day for any run between 00:00 and 00:50 Riyadh (#351), and on day 1 of a month also in the
+# previous period. So the window starts at the later of (now - 50 min) and local midnight today, and ends halfway to now
+# at most 10 minutes later: always today, always in the current period P(0), never in the future. The pins and the 206
+# guard are left as they are.
 submit_record() { # $1 order key, $2 good
   psql -X -q -At -v ON_ERROR_STOP=1 <<SQL | tail -1
 BEGIN; $(as_user counter)
-SELECT (public.rpc_record_production_206('$ORG', '$(id "$1")', 10, NULL, $2, 0, now() - interval '50 minutes', now() - interval '40 minutes',
+SELECT GREATEST(now() - interval '50 minutes', date_trunc('day', now() AT TIME ZONE 'Asia/Riyadh') AT TIME ZONE 'Asia/Riyadh') AS t_from \gset
+SELECT (public.rpc_record_production_206('$ORG', '$(id "$1")', 10, NULL, $2, 0, :'t_from'::timestamptz,
+  :'t_from'::timestamptz + LEAST(interval '10 minutes', (now() - :'t_from'::timestamptz) / 2),
   'conc $1', gen_random_uuid()))->>'id' AS id \gset
 SELECT public.rpc_transition_production_entry_206('$ORG', 'record', :'id', 'submit', NULL);
 COMMIT;

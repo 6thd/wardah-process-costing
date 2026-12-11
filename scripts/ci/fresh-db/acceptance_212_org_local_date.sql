@@ -327,9 +327,12 @@ SELECT pg_temp.inc('Y', 100, 10, '2026-11-01', 'Y-1');
 SELECT set_config('ap.adj_y', pg_temp.adjust('Y', 100, 10, 10, '2026-11-01')::text, true);
 SELECT pg_temp.inc('Y', 5, 10, '2026-11-01', 'Y-late');
 -- (a) the later movement shows an EARLIER local time (as after a fall-back): posting_datetime would put it first.
-UPDATE public.stock_ledger_entries s SET posting_time = a.posting_time - interval '20 minutes'
-FROM public.stock_ledger_entries a WHERE s.voucher_number = 'Y-late' AND a.voucher_id = current_setting('ap.adj_y')::uuid
-  AND a.voucher_type = 'Stock Adjustment';
+-- Both local times are fixed to the fall-back pair above (adjustment 01:30, later receipt 01:10). They used to be derived
+-- from the run time (`posting_time - interval '20 minutes'`), and time arithmetic wraps at midnight: a run between 00:00
+-- and 00:20 New York time (05:00-05:20 UTC in winter) gave the later receipt 23:4x, so the precondition below failed.
+UPDATE public.stock_ledger_entries SET posting_time = time '01:30'
+WHERE voucher_id = current_setting('ap.adj_y')::uuid AND voucher_type = 'Stock Adjustment';
+UPDATE public.stock_ledger_entries SET posting_time = time '01:10' WHERE voucher_number = 'Y-late';
 SELECT pg_temp.ok('Y-late sorts first by time', (SELECT s.posting_datetime < a.posting_datetime FROM public.stock_ledger_entries s,
   public.stock_ledger_entries a WHERE s.voucher_number = 'Y-late' AND a.voucher_id = current_setting('ap.adj_y')::uuid AND a.voucher_type = 'Stock Adjustment'));
 SELECT pg_temp.err('cancel refused (DST)', format('SELECT public.rpc_cancel_stock_adjustment(%L, ''ap212'')', current_setting('ap.adj_y')), 'LATER_STOCK_MOVEMENT_EXISTS');
