@@ -33,3 +33,7 @@ Owner approval is required for implementation scope, policy changes, merge, host
 
 - [Original Claude report](reports/CLAUDE_INDEPENDENT_ENGINEERING_REVIEW.md) — archived verbatim.
 - [Claude reconciliation / proposed register V2 overlay](CLAUDE_REVIEW_RECONCILIATION.md) — controlling proposal where earlier remediation text conflicts; MO lifecycle quarantine, existing #356, corrected accounting acceptance criteria, security/financial reporting and pilot gates. No authorization to implement or merge.
+
+## Astra closeout — 2026-12-12
+
+Read the [original report](reports/ASTRA_FINAL_INDEPENDENT_ENGINEERING_REVIEW.md), [Afaq reconciliation and open A1–A9](ASTRA_FINAL_REVIEW_RECONCILIATION.md) and [proposed V2 register and WR-005 handoff](REMEDIATION_REGISTER_V2.md) after the historical overlays. These preserve the owner’s accounting contracts. All work packages remain open. Draft, NO-GO, no hosted access or financial activation.
